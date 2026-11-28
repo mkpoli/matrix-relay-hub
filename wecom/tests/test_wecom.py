@@ -317,3 +317,9 @@ def test_aibot_auth_rejection_backs_off_and_raises():
         assert attempts == 2
 
     asyncio.run(scenario())
+
+
+def test_rate_limit_error_846607_is_transient():
+    err = WeComError(846607, "aibot send msg frequency limit exceeded")
+    assert err.rate_limited is True
+    assert err.transient is True

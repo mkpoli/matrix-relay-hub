@@ -32,12 +32,63 @@ def strip_bot_mention(text: str, bot_name: str = "", *, is_group: bool = True) -
     if not value or not is_group:
         return value
     if bot_name:
-        escaped = re.escape(bot_name.strip())
-        pattern = re.compile(rf"^(?:{_MENTION_SPACE}*@{escaped}(?:{_MENTION_SPACE}+|$))+")
-        stripped = pattern.sub("", value, count=1).strip()
-        if stripped != value:
-            return stripped
+        tokens = bot_name.strip().split()
+        if tokens:
+            escaped = rf"{_MENTION_SPACE}+".join(re.escape(tok) for tok in tokens)
+            pattern = re.compile(rf"^(?:{_MENTION_SPACE}*@{escaped}(?:{_MENTION_SPACE}+|$))+")
+            stripped = pattern.sub("", value, count=1).strip()
+            if stripped != value:
+                return stripped
     return _LEADING_AT_RE.sub("", value, count=1).strip()
+
+
+_CHANNEL_BRACKET_RE = re.compile(r"^\[([^\[\]]+)\](?:[:：]\s*|\s+|$)")
+_CHANNEL_HASH_RE = re.compile(r"^#([^\s:：]+)(?:[:：]\s*|\s+|$)")
+_QUOTED_RELAY_LABEL_RE = re.compile(r"^\[[MDTIQW]\]\s+\[([^\[\]]+)\]\s+")
+
+
+def extract_channel_route(
+    text: str,
+    rooms: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+    quote: dict | None = None,
+    *,
+    allow_empty_body: bool = False,
+) -> tuple[str | None, str]:
+    """Resolve an optional target room alias from a leading [label]/#channel prefix or relayed quote.
+
+    Returns ``(matched_alias, remaining_text)``. When a leading channel prefix matches a
+    configured room, the prefix is stripped from ``remaining_text``; quote-based routing
+    keeps ``text`` untouched.
+    """
+    by_key: dict[str, str] = {}
+    for alias, label in rooms:
+        localpart = alias.removeprefix("#").split(":", 1)[0]
+        by_key[label.strip().casefold()] = alias
+        by_key[localpart.strip().casefold()] = alias
+        by_key[alias.strip().casefold()] = alias
+
+    stripped = (text or "").strip()
+    if stripped:
+        match = _CHANNEL_BRACKET_RE.match(stripped) or _CHANNEL_HASH_RE.match(stripped)
+        if match:
+            key = match.group(1).strip().casefold()
+            alias = by_key.get(key)
+            if alias is not None:
+                rest = stripped[match.end() :].strip()
+                if rest or quote or allow_empty_body:
+                    return alias, rest
+
+    if quote is not None:
+        quoted = quote_summary(quote)
+        if quoted:
+            first_line = quoted.splitlines()[0].strip()
+            qmatch = _QUOTED_RELAY_LABEL_RE.match(first_line)
+            if qmatch:
+                alias = by_key.get(qmatch.group(1).strip().casefold())
+                if alias is not None:
+                    return alias, stripped
+
+    return None, stripped
 
 
 def strip_reply_fallback(body: str) -> str:

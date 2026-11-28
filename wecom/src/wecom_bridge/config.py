@@ -41,6 +41,7 @@ class WeComConfig:
     chat_id: str = ""
     bot_name: str = ""
     incoming: str = ""
+    allow_dm: bool = False
     ws_url: str = DEFAULT_WS_URL
     webhook_url: str = ""
     webhook_key: str = ""
@@ -53,8 +54,8 @@ class WeComConfig:
         if self.rate_limit_per_minute is not None:
             return self.rate_limit_per_minute
         # Group Robot Webhooks enforce 20 msg/min; keep headroom at 18/min.
-        # AI Bot WS does not publish a fixed per-minute cap; 50/min is a conservative default.
-        return 18 if self.mode == "webhook" else 50
+        # AI Bot WS enforces 30 msg/min per chat (1000/hour); keep headroom at 25/min.
+        return 18 if self.mode == "webhook" else 25
 
     @property
     def aibot_enabled(self) -> bool:
@@ -100,10 +101,11 @@ class WeComConfig:
 
 @dataclass(frozen=True)
 class RoomConfig:
-    """A Matrix room mirrored into the WeCom group, named by its label there."""
+    """A Matrix room mirrored into WeCom, optionally bound to its own group chat_id."""
 
     alias: str
     label: str
+    chat_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,28 @@ class Config:
     ignore_notices: bool
     state_path: Path
     relay_reactions: bool = True
+
+    def room_chat_id(self, room: RoomConfig) -> str:
+        """Resolved WeCom target chat_id for a Matrix room in aibot mode."""
+        return room.chat_id or self.wecom.chat_id
+
+    @property
+    def has_any_chat_id(self) -> bool:
+        return bool(self.wecom.chat_id) or any(bool(room.chat_id) for room in self.rooms)
+
+    def can_send_to(self, chat_id: str) -> bool:
+        if self.wecom.mode == "webhook":
+            return self.wecom.can_send
+        return self.wecom.aibot_enabled and bool(chat_id)
+
+    def shared_chat_ids(self) -> set[str]:
+        """Return chat_ids shared by more than one configured Matrix room."""
+        counts: dict[str, int] = {}
+        for room in self.rooms:
+            target = self.room_chat_id(room)
+            if target:
+                counts[target] = counts.get(target, 0) + 1
+        return {chat_id for chat_id, count in counts.items() if count > 1}
 
 
 def _require(section: dict, key: str, where: str) -> str:
@@ -174,6 +198,10 @@ def load(path: str | Path) -> Config:
         if isinstance(rate_limit_raw, bool) or not isinstance(rate_limit_raw, int) or rate_limit_raw < 1:
             raise ConfigError("wecom.rate_limit_per_minute must be an integer >= 1")
 
+    allow_dm = wecom_raw.get("allow_dm", False)
+    if not isinstance(allow_dm, bool):
+        raise ConfigError("wecom.allow_dm must be a boolean")
+
     wecom = WeComConfig(
         mode=mode,
         bot_id=_optional_str(wecom_raw, "bot_id", "wecom"),
@@ -181,6 +209,7 @@ def load(path: str | Path) -> Config:
         chat_id=_optional_str(wecom_raw, "chat_id", "wecom"),
         bot_name=_optional_str(wecom_raw, "bot_name", "wecom"),
         incoming=_optional_str(wecom_raw, "incoming", "wecom"),
+        allow_dm=allow_dm,
         ws_url=_optional_str(wecom_raw, "ws_url", "wecom", DEFAULT_WS_URL) or DEFAULT_WS_URL,
         webhook_url=_optional_str(wecom_raw, "webhook_url", "wecom"),
         webhook_key=_optional_str(wecom_raw, "webhook_key", "wecom"),
@@ -197,9 +226,7 @@ def load(path: str | Path) -> Config:
             if url_key and url_key != wecom.webhook_key:
                 raise ConfigError("wecom.webhook_url key does not match wecom.webhook_key")
     else:
-        if not wecom.incoming:
-            raise ConfigError("wecom.incoming is required in aibot mode")
-        if not wecom.incoming.startswith("#"):
+        if wecom.incoming and not wecom.incoming.startswith("#"):
             raise ConfigError("wecom.incoming must be a room alias")
 
     rooms_raw = raw.get("room")
@@ -208,20 +235,37 @@ def load(path: str | Path) -> Config:
     rooms: list[RoomConfig] = []
     seen_aliases: set[str] = set()
     seen_labels: set[str] = set()
+    seen_chat_ids: set[str] = set()
     for index, entry in enumerate(rooms_raw):
         if not isinstance(entry, dict):
             raise ConfigError(f"room[{index}] must be a table")
         alias = _require(entry, "alias", f"room[{index}]")
         label = _require(entry, "label", f"room[{index}]")
+        room_chat_id = _optional_str(entry, "chat_id", f"room[{index}]")
         if not alias.startswith("#"):
             raise ConfigError(f"room[{index}].alias must be a room alias")
         if alias in seen_aliases:
             raise ConfigError(f"duplicate room alias {alias!r}")
         if label in seen_labels:
             raise ConfigError(f"duplicate room label {label!r}")
+        if room_chat_id:
+            if mode == "webhook":
+                raise ConfigError(f"room[{index}].chat_id is only supported in aibot mode")
+            if room_chat_id in seen_chat_ids:
+                raise ConfigError(f"duplicate room chat_id {room_chat_id!r}")
+            seen_chat_ids.add(room_chat_id)
         seen_aliases.add(alias)
         seen_labels.add(label)
-        rooms.append(RoomConfig(alias=alias, label=label))
+        rooms.append(RoomConfig(alias=alias, label=label, chat_id=room_chat_id))
+    rooms_without_chat = [r for r in rooms if not r.chat_id]
+    if wecom.chat_id and wecom.chat_id in seen_chat_ids and rooms_without_chat:
+        raise ConfigError(
+            f"room chat_id {wecom.chat_id!r} collides with shared wecom.chat_id"
+        )
+    if mode == "aibot":
+        needs_incoming = bool(wecom.chat_id or wecom.allow_dm or rooms_without_chat)
+        if needs_incoming and not wecom.incoming:
+            raise ConfigError("wecom.incoming is required in aibot mode")
     if wecom.incoming and wecom.incoming not in seen_aliases:
         raise ConfigError("wecom.incoming must name one of the [[room]] aliases")
 

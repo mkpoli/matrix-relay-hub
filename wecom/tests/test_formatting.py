@@ -1,5 +1,6 @@
 from wecom_bridge.formatting import (
     chunk_utf8,
+    extract_channel_route,
     format_reaction_key,
     ghost_localpart,
     parse_content_disposition,
@@ -21,8 +22,30 @@ def test_chunk_utf8_respects_byte_limit_for_cjk():
 
 def test_strip_bot_mention_handles_four_per_em_space_and_dm():
     assert strip_bot_mention("@RelayBot\u2005hello world", "RelayBot", is_group=True) == "hello world"
+    assert strip_bot_mention("@Matrix\u2005橋接\u2005hello", "Matrix 橋接", is_group=True) == "hello"
+    assert strip_bot_mention("@Matrix 橋接 @Matrix 橋接 hi", "Matrix 橋接", is_group=True) == "hi"
     assert strip_bot_mention("@AnyBot hello", "", is_group=True) == "hello"
     assert strip_bot_mention("@alice keep in dm", "RelayBot", is_group=False) == "@alice keep in dm"
+
+
+def test_extract_channel_route_prefix_and_quote():
+    rooms = (
+        ("#zh:example.org", "中文"),
+        ("#dev:example.org", "開發"),
+        ("#en:example.org", "English"),
+    )
+    assert extract_channel_route("[開發] ship it", rooms) == ("#dev:example.org", "ship it")
+    assert extract_channel_route("[dev]: ship it", rooms) == ("#dev:example.org", "ship it")
+    assert extract_channel_route("#dev ship it", rooms) == ("#dev:example.org", "ship it")
+    assert extract_channel_route("#EN：hello", rooms) == ("#en:example.org", "hello")
+    # Unrecognized bracketed text stays unrouted and intact.
+    assert extract_channel_route("[photo] nice", rooms) == (None, "[photo] nice")
+    # Bare channel tag without body is not stripped unless attachments/quote are present.
+    assert extract_channel_route("[開發]", rooms) == (None, "[開發]")
+    assert extract_channel_route("[開發]", rooms, allow_empty_body=True) == ("#dev:example.org", "")
+    # Quoting a relayed `[X] [label]` message routes to that room without altering text.
+    quote = {"msgtype": "text", "text": {"content": "[D] [開發] Alice: build green"}}
+    assert extract_channel_route("nice!", rooms, quote) == ("#dev:example.org", "nice!")
 
 
 def test_strip_reply_fallback_preserves_markdown_quotes():

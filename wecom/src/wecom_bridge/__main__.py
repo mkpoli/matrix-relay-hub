@@ -68,7 +68,7 @@ async def run(cfg: config.Config) -> None:
         ws_task: asyncio.Task | None = None
         if isinstance(wecom, WeComAIBotClient):
             if cfg.wecom.aibot_enabled:
-                if not cfg.wecom.chat_id:
+                if not cfg.has_any_chat_id:
                     log.warning(
                         "wecom.chat_id is empty; incoming messages will log their chat_id without forwarding"
                     )
@@ -154,12 +154,13 @@ async def discover(cfg: config.Config) -> None:
 async def simulate(cfg: config.Config, args: argparse.Namespace) -> None:
     if cfg.wecom.mode != "aibot":
         raise SystemExit("simulate is only supported in mode = 'aibot'")
-    chat_id = args.chat or cfg.wecom.chat_id
+    chat_id = args.chat or cfg.wecom.chat_id or next((r.chat_id for r in cfg.rooms if r.chat_id), "")
     if not chat_id:
-        raise SystemExit("pass --chat or set wecom.chat_id in config")
-    if cfg.wecom.chat_id and chat_id != cfg.wecom.chat_id:
-        raise SystemExit(f"chat {chat_id} does not match configured wecom.chat_id {cfg.wecom.chat_id}")
-    if not cfg.wecom.chat_id:
+        raise SystemExit("pass --chat or set wecom.chat_id / room.chat_id in config")
+    known_chats = {c for c in (cfg.wecom.chat_id, *(r.chat_id for r in cfg.rooms)) if c}
+    if known_chats and chat_id not in known_chats:
+        raise SystemExit(f"chat {chat_id} does not match any configured chat_id")
+    if not known_chats:
         cfg = dataclasses.replace(cfg, wecom=dataclasses.replace(cfg.wecom, chat_id=chat_id))
     async with aiohttp.ClientSession() as session:
         store = Store(cfg.state_path)

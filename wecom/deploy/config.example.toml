@@ -19,13 +19,18 @@ mode = "aibot"
 # AI Bot WebSocket credentials (required for mode = "aibot"):
 bot_id = "CHANGE"
 secret = "CHANGE"
-# Group chatid (or user userid for a DM). Leave empty only when running
-# `python -m wecom_bridge discover --config /data/config.toml` to print incoming chatids.
+# Default group chatid (or user userid for a DM). Leave empty when running
+# `python -m wecom_bridge discover --config /data/config.toml` or when every
+# [[room]] defines its own dedicated chat_id.
 chat_id = "CHAT_ID"
 # Optional bot display name used to strip the leading @BotName prefix in groups.
 bot_name = ""
-# Matrix room that receives incoming WeCom messages (mode = "aibot").
+# Default Matrix room for incoming WeCom messages from the shared chat_id or DMs.
+# In shared groups and DMs, prefixing `[label]` or `#channel` (or quoting a
+# relayed `[X] [label]` message) routes directly to that Matrix room.
 incoming = "#wecom-test:example.org"
+# Set true to also bridge 1:1 DMs to the bot (no @mention needed in WeCom DMs).
+allow_dm = false
 
 # Group Robot Webhook credentials (used instead when mode = "webhook"):
 # webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=CHANGE"
@@ -36,11 +41,13 @@ incoming = "#wecom-test:example.org"
 [members]
 # zhangsan = "Zhang San"
 
-# Each room is mirrored into the WeCom group. The incoming room receives WeCom
-# messages in aibot mode; labels prefix messages when more than one room is listed.
+# Each room is mirrored into WeCom. Set an optional per-room `chat_id` (aibot
+# mode) to bind a Matrix room 1:1 to its own WeCom group; rooms without one
+# share [wecom].chat_id with `[label]` prefixes.
 [[room]]
 alias = "#wecom-test:example.org"
 label = "test"
+# chat_id = "DEDICATED_GROUP_CHAT_ID"
 
 [[room]]
 alias = "#welcome:example.org"

@@ -604,3 +604,157 @@ def test_media_upload_failure_does_not_duplicate_header(tmp_path: Path):
             store.close()
 
     asyncio.run(scenario())
+
+
+def test_per_room_chat_ids_and_shared_channel_routing_and_dm(tmp_path: Path):
+    async def scenario():
+        rooms = (
+            RoomConfig("#zh:example.org", "中文"),
+            RoomConfig("#en:example.org", "English"),
+            RoomConfig("#dev:example.org", "開發", chat_id="chat-dev"),
+        )
+        cfg = Config(
+            matrix=MatrixConfig(
+                homeserver="http://hs:8008",
+                domain="example.org",
+                as_token="as",
+                hs_token="hs",
+                bot_mxid="@wecombot:example.org",
+            ),
+            wecom=WeComConfig(
+                mode="aibot",
+                bot_id="b1",
+                secret="s1",
+                chat_id="chat-shared",
+                bot_name="Matrix 橋接",
+                incoming="#zh:example.org",
+                allow_dm=True,
+            ),
+            rooms=rooms,
+            members={"u1": "Alice"},
+            ignore_senders=(),
+            ignore_notices=True,
+            state_path=tmp_path / "state.sqlite3",
+            relay_reactions=True,
+        )
+        store = Store(cfg.state_path)
+        matrix = FakeMatrix(
+            {
+                "#zh:example.org": "!zh:example.org",
+                "#en:example.org": "!en:example.org",
+                "#dev:example.org": "!dev:example.org",
+            }
+        )
+        matrix.members[("!dev:example.org", "@bob:example.org")] = "Bob"
+        matrix.members[("!en:example.org", "@bob:example.org")] = "Bob"
+        wecom = FakeAIBot(cfg.wecom)
+        relay = Relay(cfg, store, matrix, wecom)
+        await relay.start()
+        try:
+            # Outbound: dedicated chat_id (#dev) omits [開發] label; shared chat_id (#en) keeps [English].
+            relay.incoming.put_nowait((None, {
+                "event_id": "$d1",
+                "room_id": "!dev:example.org",
+                "sender": "@bob:example.org",
+                "type": "m.room.message",
+                "content": {"msgtype": "m.text", "body": "deploy ready"},
+            }))
+            relay.incoming.put_nowait((None, {
+                "event_id": "$en1",
+                "room_id": "!en:example.org",
+                "sender": "@bob:example.org",
+                "type": "m.room.message",
+                "content": {"msgtype": "m.text", "body": "hello world"},
+            }))
+            await _drain(relay)
+            assert wecom.sent_markdowns == [
+                ("chat-dev", "[M] Bob: deploy ready"),
+                ("chat-shared", "[M] [English] Bob: hello world"),
+            ]
+
+            # Inbound 1: dedicated group chat-dev routes directly to !dev:example.org.
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-dev"},
+                    "body": {
+                        "msgid": "m-dev",
+                        "chattype": "group",
+                        "chatid": "chat-dev",
+                        "from": {"userid": "u1"},
+                        "msgtype": "text",
+                        "text": {"content": "@Matrix\u2005橋接 lgtm"},
+                    },
+                }
+            )
+            # Inbound 2: shared group with explicit [English] prefix routes to !en:example.org.
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-en"},
+                    "body": {
+                        "msgid": "m-en",
+                        "chattype": "group",
+                        "chatid": "chat-shared",
+                        "from": {"userid": "u1"},
+                        "msgtype": "text",
+                        "text": {"content": "@Matrix 橋接 [English] hi there"},
+                    },
+                }
+            )
+            # Inbound 3: shared group quoting a relayed [English] line auto-routes to !en:example.org.
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-quote"},
+                    "body": {
+                        "msgid": "m-quote",
+                        "chattype": "group",
+                        "chatid": "chat-shared",
+                        "from": {"userid": "u1"},
+                        "msgtype": "text",
+                        "text": {"content": "@Matrix 橋接 agreed"},
+                        "quote": {"msgtype": "text", "text": {"content": "[M] [English] Bob: hello world"}},
+                    },
+                }
+            )
+            # Inbound 4: 1:1 DM (allow_dm=True) requires no @mention and supports #dev routing.
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-dm1"},
+                    "body": {
+                        "msgid": "m-dm1",
+                        "chattype": "single",
+                        "from": {"userid": "u1"},
+                        "msgtype": "text",
+                        "text": {"content": "#dev shipped"},
+                    },
+                }
+            )
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-dm2"},
+                    "body": {
+                        "msgid": "m-dm2",
+                        "chattype": "single",
+                        "from": {"userid": "u1"},
+                        "msgtype": "text",
+                        "text": {"content": "plain dm"},
+                    },
+                }
+            )
+
+            assert [(r, c["body"]) for r, _u, c in matrix.sent] == [
+                ("!dev:example.org", "lgtm"),
+                ("!en:example.org", "hi there"),
+                ("!en:example.org", "> [M] [English] Bob: hello world\n\nagreed"),
+                ("!dev:example.org", "shipped"),
+                ("!zh:example.org", "plain dm"),
+            ]
+        finally:
+            await relay.stop()
+            store.close()
+
+    asyncio.run(scenario())

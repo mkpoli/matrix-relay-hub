@@ -30,7 +30,9 @@ bot_name = ""
 # relayed `[X] [label]` message) routes directly to that Matrix room.
 incoming = "#wecom-test:example.org"
 # Set true to also bridge 1:1 DMs to the bot (no @mention needed in WeCom DMs).
+# Optionally restrict which WeCom userids may bridge via DM with `dm_users`.
 allow_dm = false
+# dm_users = ["zhangsan"]
 
 # Group Robot Webhook credentials (used instead when mode = "webhook"):
 # webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=CHANGE"

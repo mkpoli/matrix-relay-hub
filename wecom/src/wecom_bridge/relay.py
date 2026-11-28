@@ -124,12 +124,15 @@ class Relay:
         self._joined_rooms: set[str] = set()
         self._labels: dict[str, str] = {}
         self._room_chat_ids: dict[str, str] = {}
+        self._dedicated_rooms: set[str] = set()
         self._dedicated_chat_aliases: dict[str, str] = {
             room.chat_id: room.alias for room in cfg.rooms if room.chat_id
         }
-        self._shared_chats: set[str] = cfg.shared_chat_ids()
         self._room_choices: tuple[tuple[str, str], ...] = tuple(
             (room.alias, room.label) for room in cfg.rooms
+        )
+        self._shared_room_choices: tuple[tuple[str, str], ...] = tuple(
+            (room.alias, room.label) for room in cfg.rooms if not room.chat_id
         )
         self._incoming_room: str | None = None
         self._tagged = len(cfg.rooms) > 1
@@ -139,7 +142,7 @@ class Relay:
         self._queue: asyncio.Queue[dict] = asyncio.Queue()
         self._images: asyncio.Queue[dict] = asyncio.Queue()
         self._videos: asyncio.Queue[dict] = asyncio.Queue()
-        self._limiter = RateLimiter(cfg.wecom.effective_rate_limit)
+        self._limiters: dict[str, RateLimiter] = {}
         self._inbound_busy: set[str] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._tasks: list[asyncio.Task] = []
@@ -222,6 +225,8 @@ class Relay:
             self._rooms[room.alias] = room_id
             self._labels[room_id] = room.label
             self._room_chat_ids[room_id] = self.cfg.room_chat_id(room)
+            if room.chat_id:
+                self._dedicated_rooms.add(room_id)
             if room.alias == self.cfg.wecom.incoming:
                 self._incoming_room = room_id
         if room.alias not in self._joined_rooms:
@@ -514,8 +519,29 @@ class Relay:
     def _uses_room_label(self, room_id: str) -> bool:
         if self.cfg.wecom.mode == "webhook":
             return self._tagged
-        target_chat = self._room_chat_ids.get(room_id, "")
-        return target_chat in self._shared_chats
+        if room_id in self._dedicated_rooms:
+            return False
+        return self._tagged
+
+    def _limiter_for(self, chat_id: str) -> RateLimiter:
+        key = chat_id or "webhook"
+        limiter = self._limiters.get(key)
+        if limiter is None:
+            limiter = RateLimiter(self.cfg.wecom.effective_rate_limit)
+            self._limiters[key] = limiter
+        return limiter
+
+    def _job_chat_id(self, job: dict | None) -> str:
+        if isinstance(self.wecom, WeComWebhookClient):
+            return "webhook"
+        if job is not None:
+            explicit = job.get("chat_id")
+            if explicit:
+                return explicit
+            room = job.get("room")
+            if room and room in self._room_chat_ids:
+                return self._room_chat_ids[room]
+        return self.cfg.wecom.chat_id
 
     async def _sender_prefix(self, room_id: str, sender: str, label: str) -> str:
         name = await self._display_name(room_id, sender)
@@ -632,7 +658,8 @@ class Relay:
     async def _send_text(
         self, text: str, *, chat_id: str = "", job: dict | None = None
     ) -> bool:
-        await self._limiter.acquire()
+        target = chat_id or self._job_chat_id(job)
+        await self._limiter_for(target).acquire()
         if job is not None and self._is_suppressed(job):
             return False
         if isinstance(self.wecom, WeComWebhookClient):
@@ -641,7 +668,8 @@ class Relay:
             else:
                 await self.wecom.send_markdown(sanitize_wecom_markdown(text))
         else:
-            target = chat_id or (job.get("chat_id") if job else "") or self.cfg.wecom.chat_id
+            if not target:
+                return False
             await self.wecom.send_markdown(target, sanitize_wecom_markdown(text))
         return True
 
@@ -657,7 +685,8 @@ class Relay:
     async def _deliver_media(
         self, prepared: Prepared, media_id: str | None, *, chat_id: str = ""
     ) -> None:
-        await self._limiter.acquire()
+        target = chat_id or ("webhook" if isinstance(self.wecom, WeComWebhookClient) else self.cfg.wecom.chat_id)
+        await self._limiter_for(target).acquire()
         if isinstance(self.wecom, WeComWebhookClient):
             if prepared.media_type == "image":
                 await self.wecom.send_image(prepared.data)
@@ -666,7 +695,6 @@ class Relay:
                 await self.wecom.send_file(media_id)
         else:
             assert media_id is not None
-            target = chat_id or self.cfg.wecom.chat_id
             await self.wecom.send_media(
                 target,
                 prepared.media_type,
@@ -676,7 +704,9 @@ class Relay:
 
     async def _send_media_job(self, job: dict, prepared: Prepared) -> None:
         event_id = job.get("event_id", "")
-        chat_id = job.get("chat_id") or self.cfg.wecom.chat_id or "webhook"
+        chat_id = self._job_chat_id(job)
+        if not isinstance(self.wecom, WeComWebhookClient) and not chat_id:
+            return
         if self._is_suppressed(job):
             return
         speaker = job["speaker"]
@@ -726,7 +756,9 @@ class Relay:
         ):
             # An earlier part of this event failed; leave later parts for the retry pass.
             return False
-        chat_id = job.get("chat_id") or self.cfg.wecom.chat_id or "webhook"
+        chat_id = self._job_chat_id(job)
+        if not isinstance(self.wecom, WeComWebhookClient) and not chat_id:
+            return False
         if kind in ("text", "edit"):
             if self._is_suppressed(job):
                 return False
@@ -774,7 +806,9 @@ class Relay:
                 if job.get("sticker")
                 else f"{job['speaker']}: [{job['content'].get('msgtype', 'media')} {exc}]"
             )
-            chat_id = job.get("chat_id") or self.cfg.wecom.chat_id or "webhook"
+            chat_id = self._job_chat_id(job)
+            if not isinstance(self.wecom, WeComWebhookClient) and not chat_id:
+                return
             try:
                 await self._send_text(notice, chat_id=chat_id)
             except Exception as send_exc:
@@ -807,7 +841,7 @@ class Relay:
         return mxid
 
     def _resolve_inbound_route(
-        self, chat_id: str, chattype: str, body: dict
+        self, chat_id: str, chattype: str, sender: str, body: dict
     ) -> tuple[str | None, str | None]:
         """Resolve (target_room_alias, stripped_first_text) for an incoming WeCom callback."""
         dedicated = self._dedicated_chat_aliases.get(chat_id)
@@ -815,10 +849,13 @@ class Relay:
             return dedicated, None
 
         allowed_shared = bool(self.cfg.wecom.chat_id and chat_id == self.cfg.wecom.chat_id)
-        allowed_dm = bool(chattype == "single" and self.cfg.wecom.allow_dm)
+        dm_allowed_user = not self.cfg.wecom.dm_users or sender in self.cfg.wecom.dm_users
+        allowed_dm = bool(chattype == "single" and self.cfg.wecom.allow_dm and dm_allowed_user)
         if not allowed_shared and not allowed_dm:
             return None, None
 
+        # Shared-group members may only route to rooms on the shared chat; authorized DMs may route to any configured room.
+        choices = self._shared_room_choices if allowed_shared else self._room_choices
         is_group = chattype == "group"
         quote = body.get("quote") if isinstance(body.get("quote"), dict) else None
         msgtype = str(body.get("msgtype") or "")
@@ -828,9 +865,7 @@ class Relay:
         if msgtype == "text":
             raw_text = str((body.get("text") or {}).get("content") or "")
             cleaned = strip_bot_mention(raw_text, self.cfg.wecom.bot_name, is_group=is_group)
-            routed_alias, stripped_first = extract_channel_route(
-                cleaned, self._room_choices, quote
-            )
+            routed_alias, stripped_first = extract_channel_route(cleaned, choices, quote)
         elif msgtype == "mixed":
             items = (body.get("mixed") or {}).get("msg_item") or []
             has_media = any(
@@ -845,10 +880,10 @@ class Relay:
                 first_text_raw, self.cfg.wecom.bot_name, is_group=is_group
             )
             routed_alias, stripped_first = extract_channel_route(
-                cleaned, self._room_choices, quote, allow_empty_body=has_media
+                cleaned, choices, quote, allow_empty_body=has_media
             )
         elif quote is not None:
-            routed_alias, _ = extract_channel_route("", self._room_choices, quote)
+            routed_alias, _ = extract_channel_route("", choices, quote)
 
         return routed_alias or self.cfg.wecom.incoming or None, stripped_first
 
@@ -872,7 +907,7 @@ class Relay:
                 sender,
             )
             return
-        target_alias, stripped_first = self._resolve_inbound_route(chat_id, chattype, body)
+        target_alias, stripped_first = self._resolve_inbound_route(chat_id, chattype, sender, body)
         if not target_alias:
             log.info(
                 "discovered WeCom %s chat_id=%s from userid=%s (not configured; ignoring)",

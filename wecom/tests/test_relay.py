@@ -629,6 +629,7 @@ def test_per_room_chat_ids_and_shared_channel_routing_and_dm(tmp_path: Path):
                 bot_name="Matrix 橋接",
                 incoming="#zh:example.org",
                 allow_dm=True,
+                dm_users=("u1",),
             ),
             rooms=rooms,
             members={"u1": "Alice"},
@@ -718,7 +719,35 @@ def test_per_room_chat_ids_and_shared_channel_routing_and_dm(tmp_path: Path):
                     },
                 }
             )
-            # Inbound 4: 1:1 DM (allow_dm=True) requires no @mention and supports #dev routing.
+            # Inbound 3b: shared group cannot route into a room bound to a dedicated group.
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-cross"},
+                    "body": {
+                        "msgid": "m-cross",
+                        "chattype": "group",
+                        "chatid": "chat-shared",
+                        "from": {"userid": "u1"},
+                        "msgtype": "text",
+                        "text": {"content": "@Matrix 橋接 [開發] should stay in shared"},
+                    },
+                }
+            )
+            # Inbound 4: 1:1 DM (allow_dm=True, dm_users=("u1",)) allows u1 and rejects u2.
+            await relay.on_wecom_frame(
+                {
+                    "cmd": "aibot_msg_callback",
+                    "headers": {"req_id": "r-dm-blocked"},
+                    "body": {
+                        "msgid": "m-dm-blocked",
+                        "chattype": "single",
+                        "from": {"userid": "u2"},
+                        "msgtype": "text",
+                        "text": {"content": "unauthorized dm"},
+                    },
+                }
+            )
             await relay.on_wecom_frame(
                 {
                     "cmd": "aibot_msg_callback",
@@ -750,6 +779,7 @@ def test_per_room_chat_ids_and_shared_channel_routing_and_dm(tmp_path: Path):
                 ("!dev:example.org", "lgtm"),
                 ("!en:example.org", "hi there"),
                 ("!en:example.org", "> [M] [English] Bob: hello world\n\nagreed"),
+                ("!zh:example.org", "[開發] should stay in shared"),
                 ("!dev:example.org", "shipped"),
                 ("!zh:example.org", "plain dm"),
             ]

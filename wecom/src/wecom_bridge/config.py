@@ -42,6 +42,7 @@ class WeComConfig:
     bot_name: str = ""
     incoming: str = ""
     allow_dm: bool = False
+    dm_users: tuple[str, ...] = ()
     ws_url: str = DEFAULT_WS_URL
     webhook_url: str = ""
     webhook_key: str = ""
@@ -201,6 +202,10 @@ def load(path: str | Path) -> Config:
     allow_dm = wecom_raw.get("allow_dm", False)
     if not isinstance(allow_dm, bool):
         raise ConfigError("wecom.allow_dm must be a boolean")
+    dm_users_raw = wecom_raw.get("dm_users", [])
+    if not isinstance(dm_users_raw, list) or not all(isinstance(x, str) and x.strip() for x in dm_users_raw):
+        raise ConfigError("wecom.dm_users must be a list of non-empty userid strings")
+    dm_users = tuple(x.strip() for x in dm_users_raw)
 
     wecom = WeComConfig(
         mode=mode,
@@ -210,6 +215,7 @@ def load(path: str | Path) -> Config:
         bot_name=_optional_str(wecom_raw, "bot_name", "wecom"),
         incoming=_optional_str(wecom_raw, "incoming", "wecom"),
         allow_dm=allow_dm,
+        dm_users=dm_users,
         ws_url=_optional_str(wecom_raw, "ws_url", "wecom", DEFAULT_WS_URL) or DEFAULT_WS_URL,
         webhook_url=_optional_str(wecom_raw, "webhook_url", "wecom"),
         webhook_key=_optional_str(wecom_raw, "webhook_key", "wecom"),
@@ -246,7 +252,8 @@ def load(path: str | Path) -> Config:
             raise ConfigError(f"room[{index}].alias must be a room alias")
         if alias in seen_aliases:
             raise ConfigError(f"duplicate room alias {alias!r}")
-        if label in seen_labels:
+        norm_label = label.casefold()
+        if norm_label in seen_labels:
             raise ConfigError(f"duplicate room label {label!r}")
         if room_chat_id:
             if mode == "webhook":
@@ -255,7 +262,7 @@ def load(path: str | Path) -> Config:
                 raise ConfigError(f"duplicate room chat_id {room_chat_id!r}")
             seen_chat_ids.add(room_chat_id)
         seen_aliases.add(alias)
-        seen_labels.add(label)
+        seen_labels.add(norm_label)
         rooms.append(RoomConfig(alias=alias, label=label, chat_id=room_chat_id))
     rooms_without_chat = [r for r in rooms if not r.chat_id]
     if wecom.chat_id and wecom.chat_id in seen_chat_ids and rooms_without_chat:
@@ -268,6 +275,16 @@ def load(path: str | Path) -> Config:
             raise ConfigError("wecom.incoming is required in aibot mode")
     if wecom.incoming and wecom.incoming not in seen_aliases:
         raise ConfigError("wecom.incoming must name one of the [[room]] aliases")
+    if (
+        mode == "aibot"
+        and wecom.chat_id
+        and wecom.incoming
+        and rooms_without_chat
+        and all(r.alias != wecom.incoming for r in rooms_without_chat)
+    ):
+        raise ConfigError(
+            "wecom.incoming must name a room sharing wecom.chat_id (without its own room.chat_id)"
+        )
 
     members_raw = raw.get("members", {})
     if not isinstance(members_raw, dict) or not all(

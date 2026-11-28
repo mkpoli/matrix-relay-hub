@@ -168,6 +168,16 @@ def test_invalid_configs_rejected(tmp_path: Path):
         ),
         ("bad rate limit", BASE_AIBOT.replace('mode = "aibot"', 'mode = "aibot"\nrate_limit_per_minute = 0')),
         ("bad allow_dm", BASE_AIBOT.replace('mode = "aibot"', 'mode = "aibot"\nallow_dm = "yes"')),
+        ("bad dm_users", BASE_AIBOT.replace('mode = "aibot"', 'mode = "aibot"\ndm_users = ["ok", ""]')),
+        (
+            "case-folded duplicate label",
+            BASE_AIBOT + '\n[[room]]\nalias = "#two:example.org"\nlabel = "MAIN"\n',
+        ),
+        (
+            "incoming bound to dedicated chat_id while shared chat exists",
+            BASE_AIBOT.replace('incoming = "#main:example.org"', 'incoming = "#dev:example.org"')
+            + '\n[[room]]\nalias = "#dev:example.org"\nlabel = "dev"\nchat_id = "wr_dev"\n',
+        ),
         (
             "duplicate room chat_id",
             BASE_AIBOT

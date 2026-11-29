@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import time
@@ -19,11 +20,29 @@ RATE_LIMIT_CODES = {1100100, 304044, 304045, 304046, 304047, 304048, 304049, 304
 TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=20)
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60)
+CHUNK_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
 HEARTBEAT_SEND_TIMEOUT = 15.0
+DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024
+MD5_10M_BYTES = 10_002_432
 
 
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
+
+
+def _md5_hex(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+def _file_hashes(data: bytes) -> tuple[str, str, str]:
+    md5 = hashlib.md5(data).hexdigest()
+    sha1 = hashlib.sha1(data).hexdigest()
+    md5_10m = (
+        md5
+        if len(data) <= MD5_10M_BYTES
+        else hashlib.md5(data[:MD5_10M_BYTES]).hexdigest()
+    )
+    return md5, sha1, md5_10m
 
 
 class QQError(Exception):
@@ -140,7 +159,11 @@ class QQClient:
     async def upload_group_media(
         self, group_openid: str, data: bytes, filename: str, file_type: int
     ) -> str:
-        """Upload a file and return its file_info. 5 MB is the binary limit."""
+        """Upload a file and return its file_info, using chunked upload above 5 MiB."""
+        if len(data) > DIRECT_UPLOAD_LIMIT:
+            return await self._upload_group_media_chunked(
+                group_openid, data, filename, file_type
+            )
         payload = {
             "file_type": file_type,
             "file_name": filename,
@@ -151,6 +174,74 @@ class QQClient:
             "POST",
             f"/v2/groups/{group_openid}/files",
             json=payload,
+            timeout=UPLOAD_TIMEOUT,
+        )
+        return response["file_info"]
+
+    async def _upload_group_media_chunked(
+        self, group_openid: str, data: bytes, filename: str, file_type: int
+    ) -> str:
+        md5, sha1, md5_10m = await asyncio.to_thread(_file_hashes, data)
+        prepared = await self.request(
+            "POST",
+            f"/v2/groups/{group_openid}/upload_prepare",
+            json={
+                "file_type": file_type,
+                "file_size": str(len(data)),
+                "file_name": filename,
+                "md5": md5,
+                "sha1": sha1,
+                "md5_10m": md5_10m,
+            },
+            timeout=UPLOAD_TIMEOUT,
+        )
+        if prepared.get("file_info"):
+            return prepared["file_info"]
+        upload_id = prepared.get("upload_id")
+        if not upload_id:
+            raise QQError("upload_prepare", "missing upload_id")
+        parts = prepared.get("parts") or []
+        default_block_size = int(prepared.get("block_size") or 0)
+        if parts and not prepared.get("skip_upload"):
+            if default_block_size <= 0:
+                raise QQError("upload_prepare", "invalid block_size")
+            for part in parts:
+                part_index = int(part["index"])
+                presigned_url = part["presigned_url"]
+                part_size = int(part.get("block_size") or default_block_size)
+                offset = part_index * default_block_size
+                chunk = data[offset : offset + part_size]
+                async with self.session.put(
+                    presigned_url, data=chunk, timeout=CHUNK_UPLOAD_TIMEOUT
+                ) as response:
+                    if response.status >= 400:
+                        text = await response.text()
+                        raise QQError(
+                            response.status,
+                            text or "chunk upload failed",
+                            status=response.status,
+                        )
+                chunk_md5 = await asyncio.to_thread(_md5_hex, chunk)
+                await self.request(
+                    "POST",
+                    f"/v2/groups/{group_openid}/upload_part_finish",
+                    json={
+                        "upload_id": upload_id,
+                        "part_index": part_index,
+                        "block_size": str(len(chunk)),
+                        "md5": chunk_md5,
+                    },
+                    timeout=UPLOAD_TIMEOUT,
+                )
+        response = await self.request(
+            "POST",
+            f"/v2/groups/{group_openid}/files",
+            json={
+                "file_type": file_type,
+                "file_name": filename,
+                "upload_id": upload_id,
+                "srv_send_msg": False,
+            },
             timeout=UPLOAD_TIMEOUT,
         )
         return response["file_info"]

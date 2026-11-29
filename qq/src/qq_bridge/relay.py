@@ -156,7 +156,7 @@ def _media_caption(content: dict) -> str:
 
 def _transient(exc: QQError) -> bool:
     """A refusal that may pass: QQ overloaded, rate limited or failing."""
-    return exc.rate_limited or (exc.status or 0) >= 500
+    return exc.retryable
 
 
 def _sticker_label(body: object, *, reason: str | None = None) -> str:

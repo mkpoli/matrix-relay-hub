@@ -409,3 +409,78 @@ def test_upload_group_media_chunked_handles_instant_upload_and_put_error():
         asyncio.run(client.upload_group_media("G", data, "err.pdf", 4))
     assert exc_info.value.status == 503
     assert session.puts == 1
+
+
+def test_upload_part_finish_retries_40093001_and_marks_error_retryable(monkeypatch):
+    data = b"R" * (DIRECT_UPLOAD_LIMIT + 1024)
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr("qq_bridge.qq.asyncio.sleep", no_sleep)
+
+    class OkPutResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def text(self):
+            return ""
+
+    class FakeSession:
+        def put(self, url, *, data, timeout):
+            return OkPutResponse()
+
+    client = QQClient(
+        QQConfig(app_id="", app_secret="", group="G", incoming="#in"), FakeSession()
+    )
+    finish_attempts = 0
+
+    async def flaky_finish(method, path, **kwargs):
+        nonlocal finish_attempts
+        if path.endswith("/upload_prepare"):
+            return {
+                "upload_id": "U_RETRY",
+                "block_size": str(len(data)),
+                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+            }
+        if path.endswith("/upload_part_finish"):
+            finish_attempts += 1
+            if finish_attempts < 2:
+                raise QQError(40093001, "upload failed, retry", status=400)
+            return {}
+        return {"file_info": "RECOVERED_INFO"}
+
+    client.request = flaky_finish
+    assert (
+        asyncio.run(client.upload_group_media("G", data, "flaky.pdf", 4))
+        == "RECOVERED_INFO"
+    )
+    assert finish_attempts == 2
+
+    # Persistent 40093001 propagates as a retryable QQError even with HTTP 400.
+    finish_attempts = 0
+
+    async def always_fail_finish(method, path, **kwargs):
+        nonlocal finish_attempts
+        if path.endswith("/upload_prepare"):
+            return {
+                "upload_id": "U_FAIL",
+                "block_size": str(len(data)),
+                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+            }
+        if path.endswith("/upload_part_finish"):
+            finish_attempts += 1
+            raise QQError(40093001, "upload failed, retry", status=400)
+        raise AssertionError("should not merge after failed finish")
+
+    client.request = always_fail_finish
+    with pytest.raises(QQError) as exc_info:
+        asyncio.run(client.upload_group_media("G", data, "fail.pdf", 4))
+    assert finish_attempts == 3
+    assert exc_info.value.code == 40093001
+    assert exc_info.value.retryable is True

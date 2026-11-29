@@ -17,6 +17,8 @@ from .config import QQConfig
 log = logging.getLogger(__name__)
 
 RATE_LIMIT_CODES = {1100100, 304044, 304045, 304046, 304047, 304048, 304049, 304050}
+# Retryable chunked-upload business error codes (40093001: upload failed, 850027: timeout).
+RETRYABLE_UPLOAD_CODES = {40093001, 850027}
 TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=20)
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60)
@@ -63,6 +65,14 @@ class QQError(Exception):
     @property
     def rate_limited(self) -> bool:
         return self.status == 429 or self.code in RATE_LIMIT_CODES
+
+    @property
+    def retryable(self) -> bool:
+        return (
+            self.rate_limited
+            or (self.status or 0) >= 500
+            or self.code in RETRYABLE_UPLOAD_CODES
+        )
 
 
 class QQClient:
@@ -222,17 +232,25 @@ class QQClient:
                             status=response.status,
                         )
                 chunk_md5 = await asyncio.to_thread(_md5_hex, chunk)
-                await self.request(
-                    "POST",
-                    f"/v2/groups/{group_openid}/upload_part_finish",
-                    json={
-                        "upload_id": upload_id,
-                        "part_index": part_index,
-                        "block_size": str(len(chunk)),
-                        "md5": chunk_md5,
-                    },
-                    timeout=UPLOAD_TIMEOUT,
-                )
+                for attempt in range(3):
+                    try:
+                        await self.request(
+                            "POST",
+                            f"/v2/groups/{group_openid}/upload_part_finish",
+                            json={
+                                "upload_id": upload_id,
+                                "part_index": part_index,
+                                "block_size": str(len(chunk)),
+                                "md5": chunk_md5,
+                            },
+                            timeout=UPLOAD_TIMEOUT,
+                        )
+                        break
+                    except QQError as exc:
+                        if exc.retryable and attempt < 2:
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                            continue
+                        raise
         response = await self.request(
             "POST",
             f"/v2/groups/{group_openid}/files",

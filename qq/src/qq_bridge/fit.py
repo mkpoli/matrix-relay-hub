@@ -1,8 +1,9 @@
 """Shrink Matrix media until QQ's group upload accepts it.
 
-QQ takes at most 10 MiB per direct upload: on 2026-11-13 a 10,215,531-byte JPEG
-was accepted and a 10,507,538-byte one refused with 40093011. It refuses WebM
-(40034002) and accepts JPEG, PNG, GIF, WebP, MP4 and MOV.
+Direct `file_data` uploads cap at 5–10 MiB (on 2026-11-13 a 10,215,531-byte JPEG
+was accepted and a 10,507,538-byte one refused with 40093011); larger uploads
+use QQ's chunked upload flow (up to 20 MB for audio and 200 MB for files). QQ
+refuses WebM (40034002) and accepts JPEG, PNG, GIF, WebP, MP4 and MOV.
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ log = logging.getLogger(__name__)
 QQ_UPLOAD_LIMIT = 10 * 1024 * 1024
 # Headroom so a file that lands just under the limit is not refused for rounding.
 TARGET = QQ_UPLOAD_LIMIT - 128 * 1024
+# Chunked upload limits (bot.q.qq.com rich media spec: 20 MB audio, 200 MB file).
+QQ_AUDIO_LIMIT = 20 * 1000 * 1000
+QQ_FILE_LIMIT = 200 * 1000 * 1000
 
 QQ_IMAGE, QQ_VIDEO, QQ_AUDIO, QQ_FILE = 1, 2, 3, 4
 QQ_FILE_TYPES = {"m.image": QQ_IMAGE, "m.video": QQ_VIDEO, "m.audio": QQ_AUDIO, "m.file": QQ_FILE}
@@ -359,7 +363,7 @@ async def prepare(
     filename: str,
     *,
     force: bool = False,
-    limit: int = TARGET,
+    limit: int | None = None,
 ) -> Prepared:
     """Return media QQ will take, or raise Unfit with the reason it cannot be.
 
@@ -367,26 +371,30 @@ async def prepare(
     """
     file_type = QQ_FILE_TYPES.get(msgtype, QQ_FILE)
     if file_type == QQ_IMAGE:
+        effective_limit = TARGET if limit is None else limit
         # QQ displays APNG as a static image or rejects it; convert to animated GIF so
         # stickers keep transparency and loop inline. When `force` is set after QQ
         # refused the GIF, skip GIF and fall back to MP4 or a still JPEG.
         if await asyncio.to_thread(_is_apng, data):
             return await _fit_animation(
-                data, filename, limit, prefer_gif=not force, allow_gif=not force
+                data, filename, effective_limit, prefer_gif=not force, allow_gif=not force
             )
-        if len(data) <= limit and not force:
+        if len(data) <= effective_limit and not force:
             return Prepared(data, filename, QQ_IMAGE)
         if await asyncio.to_thread(_is_animated, data):
-            return await _fit_animation(data, filename, limit)
-        image = await asyncio.to_thread(fit_image, data, limit)
+            return await _fit_animation(data, filename, effective_limit)
+        image = await asyncio.to_thread(fit_image, data, effective_limit)
         return Prepared(image, _renamed(filename, ".jpg"), QQ_IMAGE)
     if file_type == QQ_VIDEO:
-        if len(data) <= limit and mimetype in QQ_VIDEO_TYPES and not force:
+        effective_limit = TARGET if limit is None else limit
+        if len(data) <= effective_limit and mimetype in QQ_VIDEO_TYPES and not force:
             return Prepared(data, filename, QQ_VIDEO)
-        video = await fit_video(data, limit)
+        video = await fit_video(data, effective_limit)
         return Prepared(video, _renamed(filename, ".mp4"), QQ_VIDEO)
     if force:
         raise Unfit(UNREADABLE)
-    if len(data) > limit:
+    default_limit = QQ_AUDIO_LIMIT if file_type == QQ_AUDIO else QQ_FILE_LIMIT
+    effective_limit = default_limit if limit is None else limit
+    if len(data) > effective_limit:
         raise Unfit(TOO_LARGE)
     return Prepared(data, filename, file_type)

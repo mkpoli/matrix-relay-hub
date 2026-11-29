@@ -7,7 +7,7 @@ import subprocess
 import pytest
 from PIL import Image
 
-from qq_bridge.fit import QQ_IMAGE, QQ_VIDEO, Unfit, fit_image, prepare
+from qq_bridge.fit import QQ_AUDIO, QQ_AUDIO_LIMIT, QQ_FILE, QQ_IMAGE, QQ_VIDEO, TARGET, Unfit, fit_image, prepare
 
 needs_ffmpeg = pytest.mark.skipif(
     not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg missing"
@@ -69,6 +69,28 @@ def test_refused_image_is_reencoded_even_when_small():
 def test_oversized_file_does_not_fit():
     with pytest.raises(Unfit, match="too large"):
         asyncio.run(prepare(b"x" * 100, "m.file", "", "a.zip", limit=10))
+
+
+def test_file_and_audio_above_direct_limit_fit_for_chunked_upload():
+    file_data = b"f" * (TARGET + 2 * 1024 * 1024)
+    prepared_file = asyncio.run(
+        prepare(file_data, "m.file", "application/pdf", "paper.pdf")
+    )
+    assert prepared_file.data == file_data
+    assert prepared_file.filename == "paper.pdf"
+    assert prepared_file.file_type == QQ_FILE
+
+    audio_data = b"a" * (TARGET + 1024 * 1024)
+    prepared_audio = asyncio.run(
+        prepare(audio_data, "m.audio", "audio/mpeg", "voice.mp3")
+    )
+    assert prepared_audio.data == audio_data
+    assert prepared_audio.file_type == QQ_AUDIO
+
+    with pytest.raises(Unfit, match="too large"):
+        asyncio.run(
+            prepare(b"a" * (QQ_AUDIO_LIMIT + 1), "m.audio", "audio/mpeg", "long.mp3")
+        )
 
 
 def test_huge_image_is_refused_before_decoding():

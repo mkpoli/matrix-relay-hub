@@ -1,7 +1,10 @@
 import asyncio
+import hashlib
+
+import pytest
 
 from qq_bridge.config import QQConfig
-from qq_bridge.qq import QQClient
+from qq_bridge.qq import DIRECT_UPLOAD_LIMIT, MD5_10M_BYTES, QQClient, QQError
 
 
 def _client():
@@ -224,3 +227,260 @@ def test_gateway_closes_zombie_ws_on_missed_ack_and_handles_resume_and_server_pi
     assert ws2.heartbeats_acked >= 2
     # RESUMED was handled internally; only GROUP_MESSAGE_CREATE reached handler.
     assert received == [("GROUP_MESSAGE_CREATE", {"id": "M1"})]
+
+
+def test_upload_group_media_uses_direct_upload_within_limit():
+    client = _client()
+    calls = []
+
+    async def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return {"file_info": "DIRECT_INFO"}
+
+    client.request = request
+    info = asyncio.run(client.upload_group_media("G", b"hello", "a.pdf", 4))
+    assert info == "DIRECT_INFO"
+    assert len(calls) == 1
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == "/v2/groups/G/files"
+    assert calls[0][2]["json"]["file_name"] == "a.pdf"
+    assert calls[0][2]["json"]["file_type"] == 4
+    assert "file_data" in calls[0][2]["json"]
+
+
+def test_upload_group_media_uses_chunked_upload_above_direct_limit():
+    # Use a payload > MD5_10M_BYTES so md5_10m differs from full md5.
+    data = b"A" * 5_000_000 + b"B" * 5_002_432 + b"C" * 200_000
+    assert len(data) > DIRECT_UPLOAD_LIMIT
+    assert len(data) > MD5_10M_BYTES
+
+    puts = []
+
+    class FakePutResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def text(self):
+            return ""
+
+    class FakeSession:
+        def put(self, url, *, data, timeout):
+            puts.append((url, data))
+            return FakePutResponse()
+
+    client = QQClient(
+        QQConfig(app_id="", app_secret="", group="G", incoming="#in"), FakeSession()
+    )
+    calls = []
+
+    async def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if path.endswith("/upload_prepare"):
+            return {
+                "upload_id": "U123",
+                "block_size": "5000000",
+                "parts": [
+                    {"index": 0, "presigned_url": "https://cos.example/p0"},
+                    {"index": 1, "presigned_url": "https://cos.example/p1"},
+                    {"index": 2, "presigned_url": "https://cos.example/p2"},
+                ],
+            }
+        if path.endswith("/upload_part_finish"):
+            return {}
+        if path.endswith("/files"):
+            return {"file_info": "CHUNKED_INFO"}
+        raise AssertionError(f"unexpected path: {path}")
+
+    client.request = request
+    info = asyncio.run(client.upload_group_media("G", data, "archive.pdf", 4))
+    assert info == "CHUNKED_INFO"
+
+    # 1 prepare + 3 part_finish + 1 merge
+    assert [path for _, path, _ in calls] == [
+        "/v2/groups/G/upload_prepare",
+        "/v2/groups/G/upload_part_finish",
+        "/v2/groups/G/upload_part_finish",
+        "/v2/groups/G/upload_part_finish",
+        "/v2/groups/G/files",
+    ]
+    prep_body = calls[0][2]["json"]
+    assert prep_body == {
+        "file_type": 4,
+        "file_size": str(len(data)),
+        "file_name": "archive.pdf",
+        "md5": hashlib.md5(data).hexdigest(),
+        "sha1": hashlib.sha1(data).hexdigest(),
+        "md5_10m": hashlib.md5(data[:MD5_10M_BYTES]).hexdigest(),
+    }
+    assert prep_body["md5"] != prep_body["md5_10m"]
+
+    assert [url for url, _ in puts] == [
+        "https://cos.example/p0",
+        "https://cos.example/p1",
+        "https://cos.example/p2",
+    ]
+    assert b"".join(chunk for _, chunk in puts) == data
+    assert [len(chunk) for _, chunk in puts] == [5_000_000, 5_000_000, 202_432]
+
+    for idx, (_, chunk) in enumerate(puts):
+        assert calls[1 + idx][2]["json"] == {
+            "upload_id": "U123",
+            "part_index": idx,
+            "block_size": str(len(chunk)),
+            "md5": hashlib.md5(chunk).hexdigest(),
+        }
+
+    assert calls[-1][2]["json"] == {
+        "file_type": 4,
+        "file_name": "archive.pdf",
+        "upload_id": "U123",
+        "srv_send_msg": False,
+    }
+
+
+def test_upload_group_media_chunked_handles_instant_upload_and_put_error():
+    data = b"Z" * (DIRECT_UPLOAD_LIMIT + 1024)
+
+    class FailPutResponse:
+        status = 503
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def text(self):
+            return "unavailable"
+
+    class FakeSession:
+        def __init__(self):
+            self.puts = 0
+
+        def put(self, url, *, data, timeout):
+            self.puts += 1
+            return FailPutResponse()
+
+    # Case 1: prepare returns file_info directly (instant upload).
+    session = FakeSession()
+    client = QQClient(
+        QQConfig(app_id="", app_secret="", group="G", incoming="#in"), session
+    )
+    calls = []
+
+    async def instant_request(method, path, **kwargs):
+        calls.append(path)
+        return {"file_info": "INSTANT_INFO"}
+
+    client.request = instant_request
+    assert asyncio.run(client.upload_group_media("G", data, "fast.pdf", 4)) == "INSTANT_INFO"
+    assert calls == ["/v2/groups/G/upload_prepare"]
+    assert session.puts == 0
+
+    # Case 2: prepare sets skip_upload=True -> merges without PUT.
+    calls.clear()
+
+    async def skip_request(method, path, **kwargs):
+        calls.append(path)
+        if path.endswith("/upload_prepare"):
+            return {"upload_id": "U_SKIP", "skip_upload": True, "parts": []}
+        return {"file_info": "SKIP_INFO"}
+
+    client.request = skip_request
+    assert asyncio.run(client.upload_group_media("G", data, "skip.pdf", 4)) == "SKIP_INFO"
+    assert calls == ["/v2/groups/G/upload_prepare", "/v2/groups/G/files"]
+    assert session.puts == 0
+
+    # Case 3: COS PUT 503 raises transient QQError(status=503).
+    async def put_fail_request(method, path, **kwargs):
+        return {
+            "upload_id": "U_ERR",
+            "block_size": str(len(data)),
+            "parts": [{"index": 0, "presigned_url": "https://cos.example/err"}],
+        }
+
+    client.request = put_fail_request
+    with pytest.raises(QQError) as exc_info:
+        asyncio.run(client.upload_group_media("G", data, "err.pdf", 4))
+    assert exc_info.value.status == 503
+    assert session.puts == 1
+
+
+def test_upload_part_finish_retries_40093001_and_marks_error_retryable(monkeypatch):
+    data = b"R" * (DIRECT_UPLOAD_LIMIT + 1024)
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr("qq_bridge.qq.asyncio.sleep", no_sleep)
+
+    class OkPutResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def text(self):
+            return ""
+
+    class FakeSession:
+        def put(self, url, *, data, timeout):
+            return OkPutResponse()
+
+    client = QQClient(
+        QQConfig(app_id="", app_secret="", group="G", incoming="#in"), FakeSession()
+    )
+    finish_attempts = 0
+
+    async def flaky_finish(method, path, **kwargs):
+        nonlocal finish_attempts
+        if path.endswith("/upload_prepare"):
+            return {
+                "upload_id": "U_RETRY",
+                "block_size": str(len(data)),
+                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+            }
+        if path.endswith("/upload_part_finish"):
+            finish_attempts += 1
+            if finish_attempts < 2:
+                raise QQError(40093001, "upload failed, retry", status=400)
+            return {}
+        return {"file_info": "RECOVERED_INFO"}
+
+    client.request = flaky_finish
+    assert (
+        asyncio.run(client.upload_group_media("G", data, "flaky.pdf", 4))
+        == "RECOVERED_INFO"
+    )
+    assert finish_attempts == 2
+
+    # Persistent 40093001 propagates as a retryable QQError even with HTTP 400.
+    finish_attempts = 0
+
+    async def always_fail_finish(method, path, **kwargs):
+        nonlocal finish_attempts
+        if path.endswith("/upload_prepare"):
+            return {
+                "upload_id": "U_FAIL",
+                "block_size": str(len(data)),
+                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+            }
+        if path.endswith("/upload_part_finish"):
+            finish_attempts += 1
+            raise QQError(40093001, "upload failed, retry", status=400)
+        raise AssertionError("should not merge after failed finish")
+
+    client.request = always_fail_finish
+    with pytest.raises(QQError) as exc_info:
+        asyncio.run(client.upload_group_media("G", data, "fail.pdf", 4))
+    assert finish_attempts == 3
+    assert exc_info.value.code == 40093001
+    assert exc_info.value.retryable is True

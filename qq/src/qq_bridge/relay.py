@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 
 import aiohttp
@@ -392,11 +393,23 @@ class Relay:
             data = path.read_bytes()
         except OSError:
             return
+        digest = hashlib.sha256(data).hexdigest()
+        cached_mxc = self.store.meta("default_avatar_mxc")
+        if (
+            cached_mxc
+            and self.store.meta("default_avatar_sha256") == digest
+            and self.store.meta("default_avatar_mxid") == self.bot_mxid
+        ):
+            self._avatar = cached_mxc
+            return
         try:
             self._avatar = await self.matrix.upload(
                 data, "image/png", "qq.png", self.bot_mxid
             )
             await self.matrix.set_avatar(self.bot_mxid, self._avatar)
+            self.store.set_meta("default_avatar_mxc", self._avatar)
+            self.store.set_meta("default_avatar_sha256", digest)
+            self.store.set_meta("default_avatar_mxid", self.bot_mxid)
         except Exception as exc:
             log.warning("cannot install the bridge avatar: %s", exc)
             self._avatar = None
@@ -2107,15 +2120,15 @@ class Relay:
 
     async def _fetch_member_avatar(
         self, mxid: str, member_id: str, avatar_url: str
-    ) -> tuple[str, str, bool] | None:
-        """Return `(avatar_key, mxc, fresh)` for a trusted QQ avatar URL, or None."""
+    ) -> tuple[str, str, str, bool] | None:
+        """Return `(avatar_key, mxc, sha256, fresh)` for a trusted QQ avatar URL, or None."""
         if not is_trusted_qq_avatar_url(avatar_url):
             return None
         avatar_key = normalize_media_url_key(avatar_url)
         cached = self.store.member_avatar(member_id)
         now = time.time()
         if cached and cached[0] == avatar_key and (now - cached[2]) < AVATAR_TTL:
-            return avatar_key, cached[1], False
+            return avatar_key, cached[1], cached[3], False
         backoff_key = (member_id, avatar_key)
         if self._avatar_backoff.get(backoff_key, 0.0) > time.monotonic():
             return None
@@ -2167,6 +2180,27 @@ class Relay:
         if not data or len(data) > MAX_AVATAR_DOWNLOAD:
             self._avatar_backoff[backoff_key] = time.monotonic() + AVATAR_RETRY_BACKOFF
             return None
+        digest = hashlib.sha256(data).hexdigest()
+        if cached:
+            cached_mxc, cached_sha = cached[1], cached[3]
+            if not cached_sha:
+                try:
+                    existing = await asyncio.wait_for(
+                        self.matrix.download(cached_mxc, MAX_AVATAR_DOWNLOAD),
+                        timeout=10,
+                    )
+                    cached_sha = hashlib.sha256(existing).hexdigest()
+                except Exception as exc:
+                    log.debug(
+                        "cannot inspect cached avatar %s for %s: %s",
+                        cached_mxc,
+                        member_id,
+                        exc,
+                    )
+            if cached_sha == digest:
+                self.store.set_member_avatar(member_id, avatar_key, cached_mxc, digest)
+                self._avatar_backoff.pop(backoff_key, None)
+                return avatar_key, cached_mxc, digest, False
         ext = {
             "image/png": ".png",
             "image/webp": ".webp",
@@ -2179,7 +2213,7 @@ class Relay:
             self._avatar_backoff[backoff_key] = time.monotonic() + AVATAR_RETRY_BACKOFF
             return None
         self._avatar_backoff.pop(backoff_key, None)
-        return avatar_key, mxc, True
+        return avatar_key, mxc, digest, True
 
     async def _ghost(
         self,
@@ -2216,17 +2250,18 @@ class Relay:
         )
         applied = False
         if fetched:
-            avatar_key, mxc, fresh = fetched
-            if self._avatars.get(mxid) == mxc:
-                if fresh:
-                    self.store.set_member_avatar(str(member_id), avatar_key, mxc)
+            avatar_key, mxc, digest, fresh = fetched
+            if not fresh:
+                self._avatars[mxid] = mxc
+                applied = True
+            elif self._avatars.get(mxid) == mxc:
+                self.store.set_member_avatar(str(member_id), avatar_key, mxc, digest)
                 applied = True
             else:
                 try:
                     await self.matrix.set_avatar(mxid, mxc)
                     self._avatars[mxid] = mxc
-                    if fresh:
-                        self.store.set_member_avatar(str(member_id), avatar_key, mxc)
+                    self.store.set_member_avatar(str(member_id), avatar_key, mxc, digest)
                     applied = True
                 except Exception as exc:
                     log.debug("cannot set avatar for %s: %s", mxid, exc)
@@ -2235,11 +2270,12 @@ class Relay:
                     )
         if not applied:
             cached = self.store.member_avatar(str(member_id))
-            fallback = cached[1] if cached else (self._avatar if mxid not in self._avatars else None)
-            if fallback and self._avatars.get(mxid) != fallback:
+            if cached:
+                self._avatars[mxid] = cached[1]
+            elif self._avatar and mxid not in self._avatars:
                 try:
-                    await self.matrix.set_avatar(mxid, fallback)
-                    self._avatars[mxid] = fallback
+                    await self.matrix.set_avatar(mxid, self._avatar)
+                    self._avatars[mxid] = self._avatar
                 except Exception as exc:
                     log.debug("cannot set avatar for %s: %s", mxid, exc)
         key = (mxid, room_id)

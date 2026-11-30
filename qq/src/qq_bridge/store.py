@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS member_avatars (
     member_openid TEXT PRIMARY KEY,
     avatar_key TEXT NOT NULL,
     mxc TEXT NOT NULL,
-    updated INTEGER NOT NULL
+    updated INTEGER NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -108,6 +109,14 @@ class Store:
         # FULL, so a transaction acknowledged to the homeserver survives power loss.
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.executescript(SCHEMA)
+        avatar_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(member_avatars)").fetchall()
+        }
+        if "sha256" not in avatar_cols:
+            self.conn.execute(
+                "ALTER TABLE member_avatars ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''"
+            )
         # Bindings moved into the configuration; a state file from the single-room
         # layout keeps its reply map under a table this version never reads.
         self.conn.execute("DROP TABLE IF EXISTS bindings")
@@ -139,24 +148,31 @@ class Store:
         ).fetchone()
         return row["username"] if row else None
 
-    def member_avatar(self, member_openid: str) -> tuple[str, str, int] | None:
+    def member_avatar(self, member_openid: str) -> tuple[str, str, int, str] | None:
         row = self.conn.execute(
-            "SELECT avatar_key, mxc, updated FROM member_avatars WHERE member_openid = ?",
+            "SELECT avatar_key, mxc, updated, sha256 FROM member_avatars WHERE member_openid = ?",
             (member_openid,),
         ).fetchone()
-        return (row["avatar_key"], row["mxc"], int(row["updated"])) if row else None
+        return (
+            (row["avatar_key"], row["mxc"], int(row["updated"]), row["sha256"] or "")
+            if row
+            else None
+        )
 
-    def set_member_avatar(self, member_openid: str, avatar_key: str, mxc: str) -> None:
+    def set_member_avatar(
+        self, member_openid: str, avatar_key: str, mxc: str, sha256: str = ""
+    ) -> None:
         self.conn.execute(
             """
-            INSERT INTO member_avatars(member_openid, avatar_key, mxc, updated)
-            VALUES(?, ?, ?, ?)
+            INSERT INTO member_avatars(member_openid, avatar_key, mxc, updated, sha256)
+            VALUES(?, ?, ?, ?, ?)
             ON CONFLICT(member_openid) DO UPDATE SET
                 avatar_key = excluded.avatar_key,
                 mxc = excluded.mxc,
-                updated = excluded.updated
+                updated = excluded.updated,
+                sha256 = excluded.sha256
             """,
-            (member_openid, avatar_key, mxc, int(time.time())),
+            (member_openid, avatar_key, mxc, int(time.time()), sha256),
         )
 
     # -- messages ---------------------------------------------------------

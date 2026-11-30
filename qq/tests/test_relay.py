@@ -3972,6 +3972,12 @@ def test_qq_ghost_syncs_and_caches_member_avatar_without_overwriting_with_defaul
         )
     )
     assert len(session.calls) == 2
+    # Identical bytes on TTL refresh must not re-upload or emit another set_avatar.
+    assert uploaded == [("image/png", "avatar.png", "@qq_u1:example.org")]
+    assert avatars_set == [
+        ("@qq_u1:example.org", "mxc://example.org/av-1"),
+        ("@qq_u2:example.org", "mxc://example.org/default-qq"),
+    ]
 
     asyncio.run(
         relay.on_qq_event(
@@ -4004,6 +4010,198 @@ def test_qq_ghost_syncs_and_caches_member_avatar_without_overwriting_with_defaul
         )
     )
     assert session.calls.count("https://thirdqq.qlogo.cn/fail") == 1
+    store.close()
+
+
+def test_qq_ghost_skips_avatar_update_when_image_bytes_unchanged(tmp_path):
+    class FakeContent:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        async def iter_chunked(self, size: int):
+            yield self._body
+
+    class FakeResp:
+        def __init__(self, body: bytes, content_type: str = "image/png"):
+            self.status = 200
+            self.content = FakeContent(body)
+            self.content_length = len(body)
+            self.headers = {"content-type": content_type}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    img_v1 = b"\x89PNG\r\n\x1a\navatar-v1"
+    img_v2 = b"\x89PNG\r\n\x1a\navatar-v2"
+
+    class AvatarSession:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(url)
+            if "new-pic" in url:
+                return FakeResp(img_v2)
+            return FakeResp(img_v1)
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    session = AvatarSession()
+    relay.matrix.session = session
+    uploaded: list[tuple[bytes, str]] = []
+    avatars_set: list[tuple[str, str]] = []
+    downloads: list[str] = []
+
+    async def fake_upload(data, content_type, filename, user_id):
+        uploaded.append((data, user_id))
+        return f"mxc://example.org/av-{len(uploaded)}"
+
+    async def fake_set_avatar(user_id, mxc):
+        avatars_set.append((user_id, mxc))
+
+    async def fake_download(mxc, max_bytes=None):
+        downloads.append(mxc)
+        return img_v1
+
+    relay.matrix.upload = fake_upload
+    relay.matrix.set_avatar = fake_set_avatar
+    relay.matrix.download = fake_download
+
+    async def go():
+        # Initial message sets the ghost avatar once.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-1",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/tok1/100",
+                },
+                "content": "one",
+            },
+        )
+        # Different URL token returning the exact same image bytes must not upload or set_avatar.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-2",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/tok2/100",
+                },
+                "content": "two",
+            },
+        )
+        # Legacy DB row with empty sha256 backfills from Matrix media without re-uploading.
+        store.conn.execute("UPDATE member_avatars SET sha256 = '' WHERE member_openid = 'U1'")
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-3",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/tok3/100",
+                },
+                "content": "three",
+            },
+        )
+        # Genuinely new image bytes must upload and update the ghost avatar.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-4",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/new-pic/100",
+                },
+                "content": "four",
+            },
+        )
+
+    asyncio.run(go())
+    assert downloads == ["mxc://example.org/av-1"]
+    assert uploaded == [
+        (img_v1, "@qq_u1:example.org"),
+        (img_v2, "@qq_u1:example.org"),
+    ]
+    assert avatars_set == [
+        ("@qq_u1:example.org", "mxc://example.org/av-1"),
+        ("@qq_u1:example.org", "mxc://example.org/av-2"),
+    ]
+
+    # Simulated restart: fresh Relay with empty in-memory caches reuses persisted avatars without set_avatar.
+    relay2 = Relay(relay.cfg, store, relay.matrix, qq)
+    relay2._incoming = ROOM
+
+    async def after_restart():
+        await relay2._ensure_avatar()
+        relay3 = Relay(relay.cfg, store, relay.matrix, qq)
+        assert relay3._avatar is None
+        await relay3._ensure_avatar()
+        assert relay3._avatar == relay2._avatar
+        await relay2.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-5",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/new-pic/100",
+                },
+                "content": "five",
+            },
+        )
+        # Legacy backfill download failure falls back cleanly to re-uploading and storing sha256.
+        store.conn.execute("UPDATE member_avatars SET sha256 = '' WHERE member_openid = 'U1'")
+
+        async def failing_download(mxc, max_bytes=None):
+            raise RuntimeError("media purged")
+
+        relay2.matrix.download = failing_download
+        await relay2.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-6",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/new-pic-2/100",
+                },
+                "content": "six",
+            },
+        )
+
+    asyncio.run(after_restart())
+    # _ensure_avatar uploaded qq.png once and cached it across restarts; DEDUP-5 skipped set_avatar;
+    # DEDUP-6 recovered from a failed legacy backfill download by uploading and persisting sha256.
+    assert [u for _, u in uploaded] == [
+        "@qq_u1:example.org",
+        "@qq_u1:example.org",
+        relay2.bot_mxid,
+        "@qq_u1:example.org",
+    ]
+    assert avatars_set == [
+        ("@qq_u1:example.org", "mxc://example.org/av-1"),
+        ("@qq_u1:example.org", "mxc://example.org/av-2"),
+        (relay2.bot_mxid, "mxc://example.org/av-3"),
+        ("@qq_u1:example.org", "mxc://example.org/av-4"),
+    ]
+    row = store.member_avatar("U1")
+    assert row is not None and row[1] == "mxc://example.org/av-4" and row[3] != ""
     store.close()
 
 

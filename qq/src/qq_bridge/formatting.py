@@ -138,6 +138,9 @@ _FORWARD_HEADER_RE = re.compile(r"^\[([^\[\]\n]{1,60}聊天记录)\]$")
 _FORWARD_ITEM_RE = re.compile(r"^===\s*消息\s*(\d+)\s*===$")
 _FORWARD_FIELD_RE = re.compile(r"^\[(消息内容|发送者|时间)\]\s?(.*)$")
 _FORWARD_ATTACHMENT_RE = re.compile(r"^\[附件\d+\]\s*(.+)$")
+_FORWARD_RELATED_HEADER_RE = re.compile(r"^\[关联消息\]$")
+_FORWARD_RELATED_ITEM_RE = re.compile(r"^---\s*第\d+条\s*---$")
+_FORWARD_RELATED_FIELD_RE = re.compile(r"^\[([^\]\n]{1,20})\]\s?(.*)$")
 _FORWARD_ATT_URL_RE = re.compile(r"(?:^|\s)URL:(https://\S+)", re.IGNORECASE)
 _FORWARD_ATT_KIND_RE = re.compile(r"(?:^|\s)类型:(\S+)")
 _FORWARD_ATT_NAME_RE = re.compile(r"(?:^|\s)文件名:(.+?)(?=\s+(?:尺寸|大小|URL):|$)", re.IGNORECASE)
@@ -212,6 +215,8 @@ def normalize_media_url_key(url: str) -> str:
 
 def _guess_forwarded_mime(kind: str, filename: str) -> str:
     guessed, _ = mimetypes.guess_type(filename)
+    if kind == "动图":
+        return guessed if guessed and guessed.startswith("image/") else "image/gif"
     if kind == "图片":
         return guessed if guessed and guessed.startswith("image/") else "image/jpeg"
     if kind == "视频":
@@ -261,13 +266,76 @@ def _attachment_dedupe_key(att: ForwardedAttachment) -> tuple:
     )
 
 
+def _peel_forwarded_related(block: list[str]) -> tuple[str, ...] | None:
+    """Peel a trailing `[关联消息]` section from a forwarded-record item block.
+
+    Returns a tuple of quoted content snippets if a valid `[关联消息]` tail was
+    removed, or None if the block does not end with a `[关联消息]` section.
+    """
+    header_idx: int | None = None
+    for idx in range(len(block) - 1, -1, -1):
+        if _FORWARD_RELATED_HEADER_RE.match(block[idx].strip()):
+            header_idx = idx
+            break
+    if header_idx is None:
+        return None
+    tail = block[header_idx + 1 :]
+    has_item = False
+    for line in tail:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _FORWARD_RELATED_ITEM_RE.match(stripped):
+            has_item = True
+            continue
+        if line.startswith((" ", "\t")):
+            continue
+        return None
+    if not has_item:
+        return None
+
+    quotes: list[str] = []
+    cur_lines: list[str] | None = None
+
+    def flush() -> None:
+        nonlocal cur_lines
+        if cur_lines is not None:
+            joined = " ".join(" ".join(cur_lines).split())
+            if joined:
+                quotes.append(joined)
+            cur_lines = None
+
+    for line in tail:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _FORWARD_RELATED_ITEM_RE.match(stripped):
+            flush()
+            continue
+        field_match = _FORWARD_RELATED_FIELD_RE.match(stripped)
+        if field_match:
+            if field_match.group(1) == "消息内容":
+                flush()
+                cur_lines = [field_match.group(2)]
+            else:
+                flush()
+        elif cur_lines is not None:
+            cur_lines.append(stripped)
+    flush()
+
+    del block[header_idx:]
+    while block and not block[-1].strip():
+        block.pop()
+    return tuple(quotes)
+
+
 def _parse_forwarded_record(
     text: str,
-) -> tuple[str, list[tuple[str, str, tuple[ForwardedAttachment, ...]]]] | None:
+) -> tuple[str, list[tuple[str, str, tuple[ForwardedAttachment, ...], tuple[str, ...]]]] | None:
     """Parse QQ Bot API's flattened merged-forward text into `(header, entries)`.
 
-    Each entry is `(sender, content, attachments)`. Returns None if `text` does
-    not match QQ's `[...聊天记录]` / `=== 消息 N ===` layout.
+    Each entry is `(sender, content, attachments, related_quotes)`. Returns None
+    if `text` does not match QQ's `[...聊天记录]` / `=== 消息 N ===` layout.
     """
     lines = text.replace("\r\n", "\n").strip().split("\n")
     if len(lines) < 3:
@@ -303,7 +371,7 @@ def _parse_forwarded_record(
     if [num for num, _ in blocks] != list(range(1, len(blocks) + 1)):
         return None
 
-    entries: list[tuple[str, str, str, tuple[ForwardedAttachment, ...]]] = []
+    entries: list[tuple[str, str, str, tuple[ForwardedAttachment, ...], tuple[str, ...]]] = []
     for _, raw_block in blocks:
         block = list(raw_block)
         while block and not block[-1].strip():
@@ -316,9 +384,17 @@ def _parse_forwarded_record(
         sender = ""
         timestamp = ""
         tail_attachments: list[ForwardedAttachment] = []
-        # Peel trailing metadata lines ([附件N], [发送者], [时间]) from the bottom
-        # first so literal `[发送者] ...` lines inside multiline `[消息内容]` stay intact.
+        related_quotes: tuple[str, ...] = ()
+        related_peeled = False
+        # Peel trailing metadata lines ([关联消息], [附件N], [发送者], [时间]) from the bottom
+        # first so literal `[发送者] ...` or `[关联消息]` lines inside `[消息内容]` stay intact.
         while block:
+            if not related_peeled and not sender:
+                peeled = _peel_forwarded_related(block)
+                if peeled is not None:
+                    related_quotes = peeled
+                    related_peeled = True
+                    continue
             att_match = _FORWARD_ATTACHMENT_RE.match(block[-1])
             if att_match:
                 parsed_att = _parse_forwarded_attachment(att_match.group(1))
@@ -368,19 +444,21 @@ def _parse_forwarded_record(
         else:
             content = ""
 
-        entries.append((sender, content, timestamp, tuple(tail_attachments)))
+        entries.append((sender, content, timestamp, tuple(tail_attachments), related_quotes))
 
     # QQ Bot API sometimes flattens a merged forward twice ([1..k, 1..k]),
     # issuing fresh volatile `rkey` tokens on the second copy's attachment URLs.
     if len(entries) >= 2 and len(entries) % 2 == 0:
         half = len(entries) // 2
         keys = [
-            (sender, content, timestamp, tuple(_attachment_dedupe_key(a) for a in atts))
-            for sender, content, timestamp, atts in entries
+            (sender, content, timestamp, tuple(_attachment_dedupe_key(a) for a in atts), related)
+            for sender, content, timestamp, atts, related in entries
         ]
         if keys[:half] == keys[half:]:
             entries = entries[:half]
-    return header, [(sender, content, atts) for sender, content, _, atts in entries]
+    return header, [
+        (sender, content, atts, related) for sender, content, _, atts, related in entries
+    ]
 
 
 def extract_forwarded_attachments(
@@ -394,7 +472,7 @@ def extract_forwarded_attachments(
     _, entries = forwarded
     result: list[dict] = []
     seen: set[str] = set()
-    for _, _, atts in entries:
+    for _, _, atts, _ in entries:
         for att in atts:
             if not is_trusted_qq_media_url(att.url):
                 continue
@@ -520,7 +598,7 @@ def render_qq_text(
         groups: list[tuple[str, list[tuple[str, str]]]] = []
         download_seen: set[str] = set()
         download_count = 0
-        for sender, raw_item, atts in entries:
+        for sender, raw_item, atts, related_quotes in entries:
             item_plain, item_html = _render_qq_inline(
                 raw_item, names, bots, domain, face_images, sticker_image=sticker_image
             )
@@ -551,6 +629,15 @@ def render_qq_text(
                     placeholder = "[图片]" if sticker_image else "[消息]"
                 item_plain = placeholder
                 item_html = _escape(placeholder)
+            if related_quotes:
+                quote_plain_lines: list[str] = []
+                quote_html_lines: list[str] = []
+                for q in related_quotes:
+                    snippet = q if len(q) <= 60 else q[:59] + "…"
+                    quote_plain_lines.append(f"↩ {snippet}")
+                    quote_html_lines.append(f"<em>↩ {_escape(snippet)}</em>")
+                item_plain = "\n".join(quote_plain_lines) + "\n" + item_plain
+                item_html = "<br/>".join(quote_html_lines) + "<br/>" + item_html
             if groups and groups[-1][0] == sender:
                 groups[-1][1].append((item_plain, item_html))
             else:

@@ -531,3 +531,67 @@ def test_trusted_qq_avatar_url_allowlist():
     assert not is_trusted_qq_avatar_url("http://thirdqq.qlogo.cn/g?b=oidb")
     assert not is_trusted_qq_avatar_url("https://127.0.0.1/avatar.jpg")
     assert not is_trusted_qq_avatar_url("https://evil.example.com/qlogo.cn/a.jpg")
+
+
+def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
+    from qq_bridge.formatting import extract_forwarded_attachments
+
+    raw = (
+        "[群聊的聊天记录]\n"
+        "=== 消息 1 ===\n"
+        "[发送者] Alice\n"
+        "[附件1] 类型:动图 文件名:anim.bin 尺寸:240x240 大小:931.5KB "
+        "URL:https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=F1&rkey=AAA&spec=0\n\n"
+        "=== 消息 2 ===\n"
+        "[消息内容]  哇 太高科技了\n"
+        "[发送者] Bob\n"
+        "[关联消息]\n"
+        "--- 第1条 ---\n"
+        "    [消息内容] [图片]\n"
+        "    [消息类型] 引用消息\n\n"
+        "=== 消息 3 ===\n"
+        "[发送者] Alice\n"
+        "[附件1] 类型:动图 文件名:anim.bin 尺寸:240x240 大小:931.5KB "
+        "URL:https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=F1&rkey=BBB&spec=0\n\n"
+        "=== 消息 4 ===\n"
+        "[消息内容]  哇 太高科技了\n"
+        "[发送者] Bob\n"
+        "[关联消息]\n"
+        "--- 第1条 ---\n"
+        "    [消息内容] [图片]\n"
+        "    [消息类型] 引用消息\n"
+    )
+    atts = extract_forwarded_attachments(raw)
+    assert len(atts) == 1
+    assert atts[0]["content_type"] == "image/gif"
+    assert atts[0]["width"] == 240
+    assert atts[0]["height"] == 240
+    assert atts[0]["trusted_qq_media"] is True
+
+    body, html_body = render_qq_text(raw, [], "example.org")
+    assert "URL:" not in body
+    assert "multimedia.nt.qq.com.cn" not in body
+    assert "=== 消息" not in body
+    assert body == (
+        "[群聊的聊天记录]\n"
+        "> Alice: [动图]\n"
+        ">\n"
+        "> Bob:\n"
+        "> ↩ [图片]\n"
+        "> 哇 太高科技了"
+    )
+    assert "<em>↩ [图片]</em><br/>哇 太高科技了" in html_body
+
+    # Literal `[关联消息]` inside `[消息内容]` (followed by `[发送者]`) stays intact.
+    literal_related = (
+        "[群聊的聊天记录]\n"
+        "=== 消息 1 ===\n"
+        "[消息内容] hello\n"
+        "[关联消息]\n"
+        "--- 第1条 ---\n"
+        "    [消息内容] fake\n"
+        "[发送者] Alice\n"
+    )
+    lbody, _ = render_qq_text(literal_related, [], "example.org")
+    assert "[关联消息]" in lbody
+    assert "> Alice:" in lbody

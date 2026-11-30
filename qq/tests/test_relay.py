@@ -4147,7 +4147,10 @@ def test_qq_ghost_skips_avatar_update_when_image_bytes_unchanged(tmp_path):
 
     async def after_restart():
         await relay2._ensure_avatar()
-        await relay2._ensure_avatar()
+        relay3 = Relay(relay.cfg, store, relay.matrix, qq)
+        assert relay3._avatar is None
+        await relay3._ensure_avatar()
+        assert relay3._avatar == relay2._avatar
         await relay2.on_qq_event(
             "GROUP_MESSAGE_CREATE",
             {
@@ -4161,19 +4164,44 @@ def test_qq_ghost_skips_avatar_update_when_image_bytes_unchanged(tmp_path):
                 "content": "five",
             },
         )
+        # Legacy backfill download failure falls back cleanly to re-uploading and storing sha256.
+        store.conn.execute("UPDATE member_avatars SET sha256 = '' WHERE member_openid = 'U1'")
+
+        async def failing_download(mxc, max_bytes=None):
+            raise RuntimeError("media purged")
+
+        relay2.matrix.download = failing_download
+        await relay2.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "DEDUP-6",
+                "group_openid": "G",
+                "author": {
+                    "member_openid": "U1",
+                    "username": "渚",
+                    "avatar": "https://thirdqq.qlogo.cn/ek_qqapp/new-pic-2/100",
+                },
+                "content": "six",
+            },
+        )
 
     asyncio.run(after_restart())
-    # _ensure_avatar uploaded qq.png once and cached it; ghost U1 did not trigger set_avatar again.
+    # _ensure_avatar uploaded qq.png once and cached it across restarts; DEDUP-5 skipped set_avatar;
+    # DEDUP-6 recovered from a failed legacy backfill download by uploading and persisting sha256.
     assert [u for _, u in uploaded] == [
         "@qq_u1:example.org",
         "@qq_u1:example.org",
         relay2.bot_mxid,
+        "@qq_u1:example.org",
     ]
     assert avatars_set == [
         ("@qq_u1:example.org", "mxc://example.org/av-1"),
         ("@qq_u1:example.org", "mxc://example.org/av-2"),
         (relay2.bot_mxid, "mxc://example.org/av-3"),
+        ("@qq_u1:example.org", "mxc://example.org/av-4"),
     ]
+    row = store.member_avatar("U1")
+    assert row is not None and row[1] == "mxc://example.org/av-4" and row[3] != ""
     store.close()
 
 

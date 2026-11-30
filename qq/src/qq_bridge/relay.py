@@ -395,7 +395,11 @@ class Relay:
             return
         digest = hashlib.sha256(data).hexdigest()
         cached_mxc = self.store.meta("default_avatar_mxc")
-        if cached_mxc and self.store.meta("default_avatar_sha256") == digest:
+        if (
+            cached_mxc
+            and self.store.meta("default_avatar_sha256") == digest
+            and self.store.meta("default_avatar_mxid") == self.bot_mxid
+        ):
             self._avatar = cached_mxc
             return
         try:
@@ -405,6 +409,7 @@ class Relay:
             await self.matrix.set_avatar(self.bot_mxid, self._avatar)
             self.store.set_meta("default_avatar_mxc", self._avatar)
             self.store.set_meta("default_avatar_sha256", digest)
+            self.store.set_meta("default_avatar_mxid", self.bot_mxid)
         except Exception as exc:
             log.warning("cannot install the bridge avatar: %s", exc)
             self._avatar = None
@@ -2180,7 +2185,10 @@ class Relay:
             cached_mxc, cached_sha = cached[1], cached[3]
             if not cached_sha:
                 try:
-                    existing = await self.matrix.download(cached_mxc, MAX_AVATAR_DOWNLOAD)
+                    existing = await asyncio.wait_for(
+                        self.matrix.download(cached_mxc, MAX_AVATAR_DOWNLOAD),
+                        timeout=10,
+                    )
                     cached_sha = hashlib.sha256(existing).hexdigest()
                 except Exception as exc:
                     log.debug(

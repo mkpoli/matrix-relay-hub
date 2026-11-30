@@ -140,7 +140,7 @@ _FORWARD_FIELD_RE = re.compile(r"^\[(消息内容|发送者|时间)\]\s?(.*)$")
 _FORWARD_ATTACHMENT_RE = re.compile(r"^\[附件\d+\]\s*(.+)$")
 _FORWARD_RELATED_HEADER_RE = re.compile(r"^\[关联消息\]$")
 _FORWARD_RELATED_ITEM_RE = re.compile(r"^---\s*第\d+条\s*---$")
-_FORWARD_RELATED_FIELD_RE = re.compile(r"^\[([^\]\n]{1,20})\]\s?(.*)$")
+_FORWARD_RELATED_FIELD_RE = re.compile(r"^\[(消息内容|消息类型|发送者|时间|附件\d+)\]\s?(.*)$")
 _FORWARD_ATT_URL_RE = re.compile(r"(?:^|\s)URL:(https://\S+)", re.IGNORECASE)
 _FORWARD_ATT_KIND_RE = re.compile(r"(?:^|\s)类型:(\S+)")
 _FORWARD_ATT_NAME_RE = re.compile(r"(?:^|\s)文件名:(.+?)(?=\s+(?:尺寸|大小|URL):|$)", re.IGNORECASE)
@@ -274,7 +274,7 @@ def _peel_forwarded_related(block: list[str]) -> tuple[str, ...] | None:
     """
     header_idx: int | None = None
     for idx in range(len(block) - 1, -1, -1):
-        if _FORWARD_RELATED_HEADER_RE.match(block[idx].strip()):
+        if _FORWARD_RELATED_HEADER_RE.match(block[idx].rstrip()):
             header_idx = idx
             break
     if header_idx is None:
@@ -282,13 +282,13 @@ def _peel_forwarded_related(block: list[str]) -> tuple[str, ...] | None:
     tail = block[header_idx + 1 :]
     has_item = False
     for line in tail:
-        stripped = line.strip()
-        if not stripped:
+        rstripped = line.rstrip()
+        if not rstripped:
             continue
-        if _FORWARD_RELATED_ITEM_RE.match(stripped):
+        if _FORWARD_RELATED_ITEM_RE.match(rstripped):
             has_item = True
             continue
-        if line.startswith((" ", "\t")):
+        if has_item and line.startswith((" ", "\t")):
             continue
         return None
     if not has_item:
@@ -306,12 +306,13 @@ def _peel_forwarded_related(block: list[str]) -> tuple[str, ...] | None:
             cur_lines = None
 
     for line in tail:
-        stripped = line.strip()
-        if not stripped:
+        rstripped = line.rstrip()
+        if not rstripped:
             continue
-        if _FORWARD_RELATED_ITEM_RE.match(stripped):
+        if _FORWARD_RELATED_ITEM_RE.match(rstripped):
             flush()
             continue
+        stripped = rstripped.lstrip()
         field_match = _FORWARD_RELATED_FIELD_RE.match(stripped)
         if field_match:
             if field_match.group(1) == "消息内容":
@@ -633,11 +634,15 @@ def render_qq_text(
                 quote_plain_lines: list[str] = []
                 quote_html_lines: list[str] = []
                 for q in related_quotes:
-                    snippet = q if len(q) <= 60 else q[:59] + "…"
+                    q_plain, _ = _render_qq_inline(q, names, bots, domain)
+                    if not q_plain:
+                        continue
+                    snippet = q_plain if len(q_plain) <= 60 else q_plain[:59] + "…"
                     quote_plain_lines.append(f"↩ {snippet}")
                     quote_html_lines.append(f"<em>↩ {_escape(snippet)}</em>")
-                item_plain = "\n".join(quote_plain_lines) + "\n" + item_plain
-                item_html = "<br/>".join(quote_html_lines) + "<br/>" + item_html
+                if quote_plain_lines:
+                    item_plain = "\n".join(quote_plain_lines) + "\n" + item_plain
+                    item_html = "<br/>".join(quote_html_lines) + "<br/>" + item_html
             if groups and groups[-1][0] == sender:
                 groups[-1][1].append((item_plain, item_html))
             else:

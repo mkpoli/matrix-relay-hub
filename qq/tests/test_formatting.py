@@ -595,3 +595,37 @@ def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
     lbody, _ = render_qq_text(literal_related, [], "example.org")
     assert "[关联消息]" in lbody
     assert "> Alice:" in lbody
+
+    # Multiple related items, indented `[关联消息]`/`[图片]` continuation lines, face rendering,
+    # >60-char truncation, HTML escaping, non-identical-quote dedupe, and `.webp` animated image.
+    complex_raw = (
+        "[群聊的聊天记录]\n"
+        "=== 消息 1 ===\n"
+        "[消息内容] reply\n"
+        "[发送者] Alice\n"
+        "[附件1] 类型:动图 文件名:sticker.webp URL:https://qpic.cn/s1\n"
+        "[关联消息]\n"
+        "--- 第1条 ---\n"
+        "    [消息内容] <script>&</script> <faceType=1,faceId=\"14\",ext=\"\"/>\n"
+        "    [图片]\n"
+        "    [关联消息]\n"
+        "    [消息类型] 引用消息\n"
+        "--- 第2条 ---\n"
+        "    [消息内容] " + ("长" * 70) + "\n"
+        "    [消息类型] 引用消息\n\n"
+        "=== 消息 2 ===\n"
+        "[消息内容] reply\n"
+        "[发送者] Alice\n"
+        "[附件1] 类型:动图 文件名:sticker.webp URL:https://qpic.cn/s1\n"
+        "[关联消息]\n"
+        "--- 第1条 ---\n"
+        "    [消息内容] different quote\n"
+        "    [消息类型] 引用消息\n"
+    )
+    catts = extract_forwarded_attachments(complex_raw)
+    assert len(catts) == 1 and catts[0]["content_type"] == "image/webp"
+    cbody, chtml = render_qq_text(complex_raw, [], "example.org")
+    assert "↩ <script>&</script> 😊 [图片] [关联消息]" in cbody
+    assert f"↩ {'长' * 59}…" in cbody
+    assert "↩ different quote" in cbody
+    assert "&lt;script&gt;&amp;&lt;/script&gt;" in chtml

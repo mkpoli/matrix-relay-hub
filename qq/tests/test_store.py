@@ -60,3 +60,41 @@ def test_pending_events_are_claimed_until_finished_or_given_up(tmp_path):
     assert claim() == []
     assert store.conn.execute("SELECT count(*) FROM pending").fetchone()[0] == 0
     store.close()
+
+
+def test_member_avatar_migrates_legacy_table_without_sha256(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE member_avatars (
+            member_openid TEXT PRIMARY KEY,
+            avatar_key TEXT NOT NULL,
+            mxc TEXT NOT NULL,
+            updated INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO member_avatars(member_openid, avatar_key, mxc, updated) VALUES (?, ?, ?, ?)",
+        ("U1", "https://thirdqq.qlogo.cn/g?b=oidb&k=1", "mxc://example.org/old", 100),
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db)
+    assert store.member_avatar("U1") == (
+        "https://thirdqq.qlogo.cn/g?b=oidb&k=1",
+        "mxc://example.org/old",
+        100,
+        "",
+    )
+    store.set_member_avatar("U1", "https://thirdqq.qlogo.cn/g?b=oidb&k=2", "mxc://example.org/old", "abc123")
+    row = store.member_avatar("U1")
+    assert row is not None
+    assert row[0] == "https://thirdqq.qlogo.cn/g?b=oidb&k=2"
+    assert row[1] == "mxc://example.org/old"
+    assert row[3] == "abc123"
+    store.close()

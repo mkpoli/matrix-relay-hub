@@ -701,6 +701,10 @@ class Relay:
             )
             reply_to = self._reply_event_id(content)
             reference = self._reply_reference(event)
+            mention_ref = False
+            if reply_to is None and reference is None:
+                reference = self._mention_reference(self.cfg.qq.group, content, body)
+                mention_ref = reference is not None
             parts = chunk(text)
             media_sent = int(progress["media_sent"]) if progress is not None else 0
             text_sent = max(0, sent - media_sent)
@@ -716,7 +720,7 @@ class Relay:
                         "text": part,
                         "reference": reference if index == 0 else None,
                         "reply_to": reply_to if index == 0 else None,
-                        "fallback_unquoted": bool(sticker or custom_emojis),
+                        "fallback_unquoted": bool(sticker or custom_emojis or mention_ref),
                     }
                 )
             total = len(custom_emojis)
@@ -893,6 +897,64 @@ class Relay:
         if not target or self.store.superseded(target) == "redacted":
             return None
         return self._reference_for_event(target)
+
+    def _mention_reference(
+        self, group: str, content: dict, body: str
+    ) -> str | None:
+        """Resolve an `@QQmember` mention (Matrix pill or plain `@name`) to that member's last QQ message ref.
+
+        QQ Official Bot API v2 does not support active `<@openid>` pings in group text messages,
+        so quoting the mentioned member's latest QQ message via `message_reference` is the closest
+        way to notify them when a Discord or Matrix user types `@nickname`.
+        """
+        mentions = content.get("m.mentions")
+        user_ids = mentions.get("user_ids") if isinstance(mentions, dict) else None
+        if isinstance(user_ids, list):
+            prefix = "@qq_"
+            suffix = f":{self.domain}".lower()
+            for uid in user_ids:
+                if not isinstance(uid, str):
+                    continue
+                lower = uid.lower()
+                if lower.startswith(prefix) and lower.endswith(suffix):
+                    openid = lower[len(prefix) : -len(suffix)]
+                    if openid:
+                        ref = self.store.member_last_ref(group, openid)
+                        if ref:
+                            return ref
+        if not body or ("@" not in body and "＠" not in body):
+            return None
+        candidates = self.store.group_member_refs(group)
+        if not candidates:
+            return None
+        # Longest username first so `@Alice Smith` beats `@Alice`, then most recently active.
+        candidates.sort(key=lambda item: (-len(item[0]), -item[2]))
+        folded_body = body.casefold()
+        for pos, ch in enumerate(body):
+            if ch not in ("@", "＠"):
+                continue
+            if pos > 0 and not (
+                body[pos - 1].isspace() or body[pos - 1] in "(（[【,，、:：;；"
+            ):
+                continue
+            after = pos + 1
+            for username, last_ref, _ in candidates:
+                if len(username) == 1 and username.isascii():
+                    continue
+                u_folded = username.casefold()
+                if not folded_body.startswith(u_folded, after):
+                    continue
+                end = after + len(u_folded)
+                if (
+                    end < len(body)
+                    and username[-1].isascii()
+                    and (username[-1].isalnum() or username[-1] == "_")
+                    and body[end].isascii()
+                    and (body[end].isalnum() or body[end] == "_")
+                ):
+                    continue
+                return last_ref
+        return None
 
     async def _reply_target_name(
         self, room_id: str, sender: str, content: dict, *, sticker: bool = False
@@ -1786,6 +1848,9 @@ class Relay:
         avatar_url = author.get("avatar") if isinstance(author.get("avatar"), str) else None
         ghost = await self._ghost(group, room_id, member_id, name, avatar_url=avatar_url)
         ref_idx = self._scene_index(data, "msg_idx")
+        member_ref = ref_idx or qq_id
+        if member_ref:
+            self.store.set_member_last_ref(group, str(member_id), member_ref)
         reply_to = next(
             (
                 event

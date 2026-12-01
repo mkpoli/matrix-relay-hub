@@ -4332,3 +4332,132 @@ def test_qq_voice_prefers_wav_url_and_attaches_asr_transcript_caption(tmp_path):
     assert relay.matrix.sent[1][2]["body"] == "回退成功"
     assert relay.matrix.sent[1][2]["filename"] == "n.silk"
     store.close()
+
+
+def test_matrix_and_discord_at_mentions_quote_qq_members_latest_message(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    async def go():
+        # QQ members speak, recording their latest message references.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U_ZHU", "username": "渚"},
+                "content": "hello",
+                "message_scene": {"ext": ["msg_idx=REF_ZHU_1"]},
+            },
+        )
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-2",
+                "group_openid": "G",
+                "author": {"member_openid": "U_ALLEN", "username": "allen"},
+                "content": "hi",
+            },
+        )
+        # 1. Discord user types plain `@渚` -> quotes 渚's latest QQ message with fallback_unquoted.
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.message",
+                "room_id": ROOM,
+                "event_id": "$disc1",
+                "sender": "@discord_123:example.org",
+                "content": {"msgtype": "m.text", "body": "@渚 看一下这个"},
+            }
+        )
+        # 2. Full-width `＠allen` also matches case-insensitively.
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.message",
+                "room_id": ROOM,
+                "event_id": "$disc2",
+                "sender": "@discord_123:example.org",
+                "content": {"msgtype": "m.text", "body": "请问 ＠ALLEN 明天有空吗"},
+            }
+        )
+        # 3. Matrix user pill (`m.mentions.user_ids`) resolves even without `@name` in body.
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.message",
+                "room_id": ROOM,
+                "event_id": "$mx1",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "pinging you",
+                    "m.mentions": {"user_ids": ["@qq_u_zhu:example.org"]},
+                },
+            }
+        )
+        # 4. Emails, URLs, and partial ASCII prefixes must NOT trigger a mention reference.
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.message",
+                "room_id": ROOM,
+                "event_id": "$no1",
+                "sender": "@discord_123:example.org",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "mail test@allen.org or https://x.com/@allen or @allen2",
+                },
+            }
+        )
+        # 5. Explicit reply takes precedence over `@mention`.
+        first_qq_event = store.event_for_qq("QQ-2")
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.message",
+                "room_id": ROOM,
+                "event_id": "$rep1",
+                "sender": "@discord_123:example.org",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "@渚 replying to allen instead",
+                    "m.relates_to": {"m.in_reply_to": {"event_id": first_qq_event}},
+                },
+            }
+        )
+        while not relay._queue.empty():
+            job = relay._queue.get_nowait()
+            await relay._send_text(job)
+
+    asyncio.run(go())
+    assert [(m[1], m[2]) for m in qq.sent] == [
+        ("[D] Alice: @渚 看一下这个", "REF_ZHU_1"),
+        ("[D] Alice: 请问 ＠ALLEN 明天有空吗", "QQ-2"),
+        ("[M] Alice: pinging you", "REF_ZHU_1"),
+        ("[D] Alice: mail test@allen.org or https://x.com/@allen or @allen2", None),
+        ("[D] Alice: @渚 replying to allen instead", "QQ-2"),
+    ]
+
+    # 6. If QQ refuses a stale mention reference, fallback_unquoted retries cleanly without reference.
+    orig_send = qq.send_group_text
+    calls: list[str | None] = []
+
+    async def refuse_ref(group, content, *, reference=None, msg_id=None, msg_seq=1):
+        calls.append(reference)
+        if reference is not None:
+            raise QQError(40034005, "invalid reference", status=400)
+        return await orig_send(group, content, reference=reference, msg_id=msg_id, msg_seq=msg_seq)
+
+    qq.send_group_text = refuse_ref
+    asyncio.run(
+        relay.handle_matrix_event(
+            {
+                "type": "m.room.message",
+                "room_id": ROOM,
+                "event_id": "$stale1",
+                "sender": "@discord_123:example.org",
+                "content": {"msgtype": "m.text", "body": "@渚 stale ref test"},
+            }
+        )
+    )
+    job = relay._queue.get_nowait()
+    assert asyncio.run(relay._send_text(job)) is True
+    assert calls == ["REF_ZHU_1", None]
+    store.close()

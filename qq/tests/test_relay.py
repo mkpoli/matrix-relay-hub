@@ -4472,3 +4472,75 @@ def test_matrix_and_discord_at_mentions_quote_qq_members_latest_message(tmp_path
     assert relay._mention_reference("G", {}, "@Alice Smith check") == "REF_ALICE_SMITH"
     assert relay._mention_reference("G", {}, "@Alice check") == "REF_ALICE_NEW"
     store.close()
+
+
+def test_media_caption_and_sticker_mentions_quote_qq_member(tmp_path):
+    from qq_bridge.fit import Prepared
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    store.set_member("G", "U_ZHU", "渚", "member")
+    store.set_member_last_ref("G", "U_ZHU", "REF_ZHU_1")
+    prepared = Prepared(data=b"img", filename="pic.png", file_type=1)
+
+    async def go():
+        # 1. Captioned image with `@渚` quotes 渚's latest QQ message on its label.
+        await relay._deliver_media(
+            {
+                "kind": "media",
+                "group": "G",
+                "room": ROOM,
+                "event_id": "$img1",
+                "sender": "@discord_123:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "filename": "pic.png",
+                    "body": "@渚 看这张图",
+                    "url": "mxc://example.org/pic1",
+                },
+            },
+            prepared,
+        )
+        # 2. Uncaptioned image whose filename happens to start with `@渚` must NOT match.
+        await relay._deliver_media(
+            {
+                "kind": "media",
+                "group": "G",
+                "room": ROOM,
+                "event_id": "$img2",
+                "sender": "@discord_123:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "filename": "@渚.png",
+                    "body": "@渚.png",
+                    "url": "mxc://example.org/pic2",
+                },
+            },
+            prepared,
+        )
+        # 3. Sticker with Matrix `m.mentions` pill quotes 渚's latest QQ message.
+        await relay._deliver_media(
+            {
+                "kind": "media",
+                "group": "G",
+                "room": ROOM,
+                "event_id": "$stk1",
+                "sender": "@alice:example.org",
+                "sticker": True,
+                "content": {
+                    "body": "wave",
+                    "url": "mxc://example.org/stk1",
+                    "m.mentions": {"user_ids": ["@qq_u_zhu:example.org"]},
+                },
+            },
+            prepared,
+        )
+
+    asyncio.run(go())
+    assert [(m[1], m[2]) for m in qq.sent] == [
+        ("[D] Alice: @渚 看这张图", "REF_ZHU_1"),
+        ("[D] Alice:", None),
+        ("[M] Alice → Alice:", "REF_ZHU_1"),
+    ]
+    store.close()

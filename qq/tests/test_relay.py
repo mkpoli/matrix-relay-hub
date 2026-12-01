@@ -4479,12 +4479,15 @@ def test_qq_oversized_attachment_posts_fallback_notice_to_matrix(tmp_path, monke
 
     monkeypatch.setattr(relay_mod, "MAX_MEDIA_DOWNLOAD", 8)
 
+    class FakeContent:
+        async def iter_chunked(self, size: int):
+            yield b"0123456789"
+
     class FakeResp:
         status = 200
         headers = {"content-type": "video/mp4"}
-
-        async def read(self):
-            return b"0123456789"
+        content = FakeContent()
+        content_length = 10
 
         async def __aenter__(self):
             return self

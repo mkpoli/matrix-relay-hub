@@ -2438,20 +2438,17 @@ class Relay:
                         resp_content_type = (
                             (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
                         )
-                        try:
-                            if hasattr(response, "content"):
-                                data = await _read_capped(response, MAX_MEDIA_DOWNLOAD)
-                            else:
-                                data = await response.read()
-                        except MediaTooLarge as exc:
-                            raise MediaTooLarge("attachment is too large") from exc
+                        if hasattr(response, "content"):
+                            data = await _read_capped(response, MAX_MEDIA_DOWNLOAD)
+                        else:
+                            data = await response.read()
                         break
                 else:
                     raise RuntimeError("too many redirects while downloading attachment")
                 if not data:
                     raise RuntimeError("attachment download returned empty body")
                 if len(data) > MAX_MEDIA_DOWNLOAD:
-                    raise MediaTooLarge("attachment is too large")
+                    raise MediaTooLarge(MAX_MEDIA_DOWNLOAD)
                 content_type = cand_ct
                 used_voice_wav = cand_is_wav
                 last_exc = None

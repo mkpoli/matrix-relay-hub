@@ -927,30 +927,33 @@ class Relay:
         candidates = self.store.group_member_refs(group)
         if not candidates:
             return None
-        # Longest username first so `@Alice Smith` beats `@Alice`, then most recently active.
-        candidates.sort(key=lambda item: (-len(item[0]), -item[2]))
+        # Longest folded username first so `@Alice Smith` beats `@Alice`, then most recently active.
+        folded_candidates = [
+            (username, username.casefold(), last_ref, last_ref_ts)
+            for username, last_ref, last_ref_ts in candidates
+            if not (len(username) == 1 and username.isascii())
+        ]
+        folded_candidates.sort(key=lambda item: (-len(item[1]), -item[3]))
         folded_body = body.casefold()
-        for pos, ch in enumerate(body):
+        for pos, ch in enumerate(folded_body):
             if ch not in ("@", "＠"):
                 continue
             if pos > 0 and not (
-                body[pos - 1].isspace() or body[pos - 1] in "(（[【,，、:：;；"
+                folded_body[pos - 1].isspace()
+                or folded_body[pos - 1] in "(（[【,，、:：;；"
             ):
                 continue
             after = pos + 1
-            for username, last_ref, _ in candidates:
-                if len(username) == 1 and username.isascii():
-                    continue
-                u_folded = username.casefold()
+            for _username, u_folded, last_ref, _ in folded_candidates:
                 if not folded_body.startswith(u_folded, after):
                     continue
                 end = after + len(u_folded)
                 if (
-                    end < len(body)
-                    and username[-1].isascii()
-                    and (username[-1].isalnum() or username[-1] == "_")
-                    and body[end].isascii()
-                    and (body[end].isalnum() or body[end] == "_")
+                    end < len(folded_body)
+                    and u_folded[-1].isascii()
+                    and (u_folded[-1].isalnum() or u_folded[-1] == "_")
+                    and folded_body[end].isascii()
+                    and (folded_body[end].isalnum() or folded_body[end] == "_")
                 ):
                     continue
                 return last_ref

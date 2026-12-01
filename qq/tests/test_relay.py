@@ -4460,4 +4460,15 @@ def test_matrix_and_discord_at_mentions_quote_qq_members_latest_message(tmp_path
     job = relay._queue.get_nowait()
     assert asyncio.run(relay._send_text(job)) is True
     assert calls == ["REF_ZHU_1", None]
+
+    # 7. Unicode casefold expansion before `@`, longest-prefix disambiguation, and same-second recency.
+    store.set_member("G", "U_ALICE1", "Alice", "member")
+    store.set_member_last_ref("G", "U_ALICE1", "REF_ALICE_OLD")
+    store.set_member("G", "U_ALICE2", "Alice", "member")
+    store.set_member_last_ref("G", "U_ALICE2", "REF_ALICE_NEW")
+    store.set_member("G", "U_ALICE_FULL", "Alice Smith", "member")
+    store.set_member_last_ref("G", "U_ALICE_FULL", "REF_ALICE_SMITH")
+    assert relay._mention_reference("G", {}, "Straße @allen 你好") == "QQ-2"
+    assert relay._mention_reference("G", {}, "@Alice Smith check") == "REF_ALICE_SMITH"
+    assert relay._mention_reference("G", {}, "@Alice check") == "REF_ALICE_NEW"
     store.close()

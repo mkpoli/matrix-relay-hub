@@ -164,6 +164,7 @@ class Store:
         self, group_openid: str, member_openid: str, ref_id: str
     ) -> None:
         now = int(time.time())
+        now_ns = time.time_ns()
         self.conn.execute(
             """
             INSERT INTO members(group_openid, member_openid, updated, last_ref, last_ref_ts)
@@ -172,14 +173,15 @@ class Store:
                 last_ref = excluded.last_ref,
                 last_ref_ts = excluded.last_ref_ts
             """,
-            (group_openid, member_openid, now, ref_id, now),
+            (group_openid, member_openid, now, ref_id, now_ns),
         )
 
     def member_last_ref(self, group_openid: str, member_openid: str) -> str | None:
         row = self.conn.execute(
             """
             SELECT last_ref FROM members
-            WHERE group_openid = ? AND LOWER(member_openid) = LOWER(?) AND last_ref IS NOT NULL
+            WHERE group_openid = ? AND LOWER(member_openid) = LOWER(?)
+              AND last_ref IS NOT NULL AND last_ref != ''
             ORDER BY last_ref_ts DESC LIMIT 1
             """,
             (group_openid, member_openid),

@@ -4544,3 +4544,60 @@ def test_media_caption_and_sticker_mentions_quote_qq_member(tmp_path):
         ("[M] Alice → Alice:", "REF_ZHU_1"),
     ]
     store.close()
+
+
+def test_qq_oversized_attachment_posts_fallback_notice_to_matrix(tmp_path, monkeypatch):
+    import qq_bridge.relay as relay_mod
+
+    monkeypatch.setattr(relay_mod, "MAX_MEDIA_DOWNLOAD", 8)
+
+    class FakeContent:
+        async def iter_chunked(self, size: int):
+            yield b"0123456789"
+
+    class FakeResp:
+        status = 200
+        headers = {"content-type": "video/mp4"}
+        content = FakeContent()
+        content_length = 10
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def get(self, url, **kwargs):
+            return FakeResp()
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay.matrix.session = FakeSession()
+
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "BIG-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {
+                        "content_type": "video/mp4",
+                        "filename": "lecture.mp4",
+                        "url": "https://multimedia.nt.qq.com.cn/big.mp4",
+                    }
+                ],
+            },
+        )
+    )
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2] == {
+        "msgtype": "m.text",
+        "body": "[附件过大，未转发: lecture.mp4]",
+    }
+    assert store.event_for_qq("BIG-1") is not None
+    store.close()

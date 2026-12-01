@@ -1397,6 +1397,7 @@ class Relay:
                 )
 
         reference = job.get("reference")
+        reply_to: str | None = None
         if reference is None and job.get("reference_event"):
             reference = self._reference_for_event(job["reference_event"])
             if reference is None:
@@ -1440,6 +1441,16 @@ class Relay:
             media_caption = _media_caption(job["content"])
             if media_caption and self.cfg.twitter and twitter.find(media_caption):
                 media_caption = twitter.rewrite(media_caption)
+        if (
+            reference is None
+            and reply_to is None
+            and not skip_label
+            and not job.get("reaction")
+            and not job.get("reference_event")
+        ):
+            reference = self._mention_reference(
+                job["group"], job["content"], media_caption
+            )
 
         speaker = ""
         if not skip_label and custom_caption is None:

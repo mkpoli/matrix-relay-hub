@@ -98,3 +98,36 @@ def test_member_avatar_migrates_legacy_table_without_sha256(tmp_path):
     assert row[1] == "mxc://example.org/old"
     assert row[3] == "abc123"
     store.close()
+
+
+def test_members_migrates_legacy_table_and_tracks_last_ref(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "legacy_members.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE members (
+            group_openid TEXT NOT NULL,
+            member_openid TEXT NOT NULL,
+            username TEXT,
+            role TEXT,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY (group_openid, member_openid)
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO members(group_openid, member_openid, username, role, updated) VALUES (?, ?, ?, ?, ?)",
+        ("G", "ABC123", "渚", "member", 100),
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db)
+    assert store.member_last_ref("G", "abc123") is None
+    store.set_member_last_ref("G", "ABC123", "REF-1")
+    assert store.member_last_ref("G", "abc123") == "REF-1"
+    refs = store.group_member_refs("G")
+    assert len(refs) == 1 and refs[0][0] == "渚" and refs[0][1] == "REF-1"
+    store.close()

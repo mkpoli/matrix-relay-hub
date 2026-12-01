@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS members (
     username TEXT,
     role TEXT,
     updated INTEGER NOT NULL,
+    last_ref TEXT,
+    last_ref_ts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_openid, member_openid)
 );
 
@@ -117,6 +119,16 @@ class Store:
             self.conn.execute(
                 "ALTER TABLE member_avatars ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''"
             )
+        member_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(members)").fetchall()
+        }
+        if "last_ref" not in member_cols:
+            self.conn.execute("ALTER TABLE members ADD COLUMN last_ref TEXT")
+        if "last_ref_ts" not in member_cols:
+            self.conn.execute(
+                "ALTER TABLE members ADD COLUMN last_ref_ts INTEGER NOT NULL DEFAULT 0"
+            )
         # Bindings moved into the configuration; a state file from the single-room
         # layout keeps its reply map under a table this version never reads.
         self.conn.execute("DROP TABLE IF EXISTS bindings")
@@ -147,6 +159,47 @@ class Store:
             (group_openid, member_openid),
         ).fetchone()
         return row["username"] if row else None
+
+    def set_member_last_ref(
+        self, group_openid: str, member_openid: str, ref_id: str
+    ) -> None:
+        now = int(time.time())
+        now_ns = time.time_ns()
+        self.conn.execute(
+            """
+            INSERT INTO members(group_openid, member_openid, updated, last_ref, last_ref_ts)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(group_openid, member_openid) DO UPDATE SET
+                last_ref = excluded.last_ref,
+                last_ref_ts = excluded.last_ref_ts
+            """,
+            (group_openid, member_openid, now, ref_id, now_ns),
+        )
+
+    def member_last_ref(self, group_openid: str, member_openid: str) -> str | None:
+        row = self.conn.execute(
+            """
+            SELECT last_ref FROM members
+            WHERE group_openid = ? AND LOWER(member_openid) = LOWER(?)
+              AND last_ref IS NOT NULL AND last_ref != ''
+            ORDER BY last_ref_ts DESC LIMIT 1
+            """,
+            (group_openid, member_openid),
+        ).fetchone()
+        return row["last_ref"] if row else None
+
+    def group_member_refs(self, group_openid: str) -> list[tuple[str, str, int]]:
+        """Return `(username, last_ref, last_ref_ts)` for members with a known last message ref."""
+        rows = self.conn.execute(
+            """
+            SELECT username, last_ref, last_ref_ts FROM members
+            WHERE group_openid = ? AND username IS NOT NULL AND username != ''
+              AND last_ref IS NOT NULL AND last_ref != ''
+            ORDER BY last_ref_ts DESC
+            """,
+            (group_openid,),
+        ).fetchall()
+        return [(row["username"], row["last_ref"], int(row["last_ref_ts"])) for row in rows]
 
     def member_avatar(self, member_openid: str) -> tuple[str, str, int, str] | None:
         row = self.conn.execute(

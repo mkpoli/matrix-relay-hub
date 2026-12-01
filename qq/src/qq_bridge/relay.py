@@ -1924,6 +1924,7 @@ class Relay:
 
         image_delivered = 0
         failed_forwarded: list[str] = []
+        oversized_attachments: list[str] = []
         forwarded_deadline = time.monotonic() + 60.0
         for attachment in attachments:
             is_forwarded_att = bool(attachment.get("trusted_qq_media"))
@@ -1945,10 +1946,31 @@ class Relay:
                         image_delivered += 1
                     if not sent:
                         sent.append(event_id)
+            except MediaTooLarge as exc:
+                log.warning("cannot relay attachment: %s", exc)
+                name = str(attachment.get("filename") or "file")
+                if is_forwarded_att:
+                    failed_forwarded.append(name)
+                else:
+                    oversized_attachments.append(name)
             except Exception as exc:
                 log.warning("cannot relay attachment: %s", exc)
                 if is_forwarded_att:
                     failed_forwarded.append(str(attachment.get("filename") or "file"))
+
+        if oversized_attachments:
+            oversized_note = " ".join(
+                f"[附件过大，未转发: {name}]" for name in oversized_attachments
+            )
+            payload: dict = {"msgtype": "m.text", "body": oversized_note}
+            if reply_to and not text_sent:
+                payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+            try:
+                event_id = await self.matrix.send_message(room_id, ghost, payload)
+                if not sent:
+                    sent.append(event_id)
+            except Exception as exc:
+                log.warning("cannot send oversized attachment notice: %s", exc)
 
         if failed_forwarded:
             failed_note = " ".join(f"[附件下载失败: {name}]" for name in failed_forwarded)
@@ -2422,14 +2444,14 @@ class Relay:
                             else:
                                 data = await response.read()
                         except MediaTooLarge as exc:
-                            raise RuntimeError("attachment is too large") from exc
+                            raise MediaTooLarge("attachment is too large") from exc
                         break
                 else:
                     raise RuntimeError("too many redirects while downloading attachment")
                 if not data:
                     raise RuntimeError("attachment download returned empty body")
                 if len(data) > MAX_MEDIA_DOWNLOAD:
-                    raise RuntimeError("attachment is too large")
+                    raise MediaTooLarge("attachment is too large")
                 content_type = cand_ct
                 used_voice_wav = cand_is_wav
                 last_exc = None

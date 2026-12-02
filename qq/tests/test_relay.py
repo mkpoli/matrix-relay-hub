@@ -4597,7 +4597,51 @@ def test_qq_oversized_attachment_posts_fallback_notice_to_matrix(tmp_path, monke
     assert len(relay.matrix.sent) == 1
     assert relay.matrix.sent[0][2] == {
         "msgtype": "m.text",
-        "body": "[附件过大，未转发: lecture.mp4]",
+        "body": "[附件过大，未转发: lecture.mp4] https://multimedia.nt.qq.com.cn/big.mp4",
     }
     assert store.event_for_qq("BIG-1") is not None
+    store.close()
+
+
+def test_qq_oversized_attachment_fast_fails_on_declared_size_and_formats_url(
+    tmp_path, caplog
+) -> None:
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    class ExplodingSession:
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("should not fetch when declared size exceeds limit")
+
+    relay.matrix.session = ExplodingSession()
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            relay.on_qq_event(
+                "GROUP_MESSAGE_CREATE",
+                {
+                    "id": "BIG-2",
+                    "group_openid": "G",
+                    "author": {"member_openid": "U1", "username": "Alice"},
+                    "content": "",
+                    "attachments": [
+                        {
+                            "content_type": "application/zip",
+                            "filename": "archive.zip",
+                            "size": 3_780_000_000,
+                            "url": "//multimedia.nt.qq.com.cn/archive.zip?rkey=abc",
+                        }
+                    ],
+                },
+            )
+        )
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2] == {
+        "msgtype": "m.text",
+        "body": "[附件过大，未转发: archive.zip (3.52 GiB)] https://multimedia.nt.qq.com.cn/archive.zip?rkey=abc",
+    }
+    assert "archive.zip" in caplog.text
+    assert "https://multimedia.nt.qq.com.cn/archive.zip?rkey=abc" in caplog.text
+    assert store.event_for_qq("BIG-2") is not None
     store.close()

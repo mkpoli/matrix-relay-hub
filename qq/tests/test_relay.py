@@ -4673,12 +4673,12 @@ def test_discord_embed_only_and_duplicate_edits_do_not_recall_qq_message(tmp_pat
         await relay.handle_matrix_event(
             make_edit("$ed3", 4_000, "串台了\n\nhttps://x.com/u/status/1\n\n> embed preview", edited_html)
         )
-        # Duplicate of that genuine edit -> ignored.
+        # Duplicate of that genuine edit -> skipped on delivery without a second recall.
         await relay.handle_matrix_event(
             make_edit("$ed4", 5_000, "串台了\n\nhttps://x.com/u/status/1\n\n> embed preview", edited_html)
         )
-        assert relay._queue.qsize() == 1
-        await relay._send_edit(relay._queue.get_nowait())
+        while not relay._queue.empty():
+            await relay._send_edit(relay._queue.get_nowait())
 
         # Reverting back to the original text after a genuine edit -> must still relay!
         await relay.handle_matrix_event(
@@ -4687,6 +4687,17 @@ def test_discord_embed_only_and_duplicate_edits_do_not_recall_qq_message(tmp_pat
         assert relay._queue.qsize() == 1
         await relay._send_edit(relay._queue.get_nowait())
 
+        # Transient failure on an edit must NOT poison `_last_edit_state` so retry still delivers.
+        qq.delete_error = QQError(500, "temporary", status=500)
+        retry_html = "<p>retry text</p>"
+        retry_ev = make_edit("$ed6", 7_000, "retry text", retry_html)
+        await relay.handle_matrix_event(retry_ev)
+        await relay._send_edit(relay._queue.get_nowait())
+        qq.delete_error = None
+        await relay.handle_matrix_event(retry_ev)
+        assert relay._queue.qsize() == 1
+        await relay._send_edit(relay._queue.get_nowait())
+
     asyncio.run(go())
-    assert len(qq.deleted) == 2  # only for $ed3 and $ed5, never for $ed1, $ed2, or $ed4
+    assert len(qq.deleted) == 3  # $ed3, $ed5, and retried $ed6 (never $ed1, $ed2, or $ed4)
     store.close()

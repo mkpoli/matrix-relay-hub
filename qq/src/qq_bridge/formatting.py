@@ -913,3 +913,71 @@ def extract_custom_emojis(formatted_body: str) -> tuple[str, list[CustomEmoji], 
     text = re.sub(r"\n{3,}", "\n\n", "".join(parser.parts)).strip()
     non_emoji = "".join(parser.non_emoji_parts).strip()
     return text, parser.emojis, not non_emoji
+
+
+class _DiscordEmbedStripper(HTMLParser):
+    """Strip `<blockquote class="...discord-embed...">...</blockquote>` subtrees from HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self._embed_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if self._embed_depth:
+            if lower == "blockquote":
+                self._embed_depth += 1
+            return
+        if lower == "blockquote":
+            classes = {
+                cls
+                for key, val in attrs
+                if key.lower() == "class" and val
+                for cls in val.split()
+            }
+            if "discord-embed" in classes:
+                self._embed_depth = 1
+                return
+        raw = self.get_starttag_text()
+        if raw is not None:
+            self.parts.append(raw)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._embed_depth:
+            return
+        raw = self.get_starttag_text()
+        if raw is not None:
+            self.parts.append(raw)
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if self._embed_depth:
+            if lower == "blockquote":
+                self._embed_depth -= 1
+            return
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self._embed_depth:
+            self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._embed_depth:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._embed_depth:
+            self.parts.append(f"&#{name};")
+
+
+def strip_discord_embed_html(formatted_body: str) -> str:
+    """Return `formatted_body` with `mautrix-discord` `<blockquote class="discord-embed">` removed."""
+    if not formatted_body:
+        return ""
+    if "discord-embed" not in formatted_body.lower():
+        return formatted_body.strip()
+    parser = _DiscordEmbedStripper()
+    parser.feed(formatted_body)
+    parser.close()
+    return "".join(parser.parts).strip()

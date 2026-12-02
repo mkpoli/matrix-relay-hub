@@ -629,3 +629,21 @@ def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
     assert f"↩ {'长' * 59}…" in cbody
     assert "↩ different quote" in cbody
     assert "&lt;script&gt;&amp;&lt;/script&gt;" in chtml
+
+
+def test_strip_discord_embed_html_removes_only_discord_embeds():
+    from qq_bridge.formatting import strip_discord_embed_html
+
+    html_with_embed = (
+        "<p>串臺了串臺了</p>\n"
+        "<p>https://x.com/798145343h/status/2127982818429112794</p>\n"
+        '<blockquote class="discord-embed" background-color="#1DA1F2">'
+        "<p>embed body</p><blockquote>nested quote</blockquote>"
+        "</blockquote>"
+    )
+    assert strip_discord_embed_html(html_with_embed) == (
+        "<p>串臺了串臺了</p>\n"
+        "<p>https://x.com/798145343h/status/2127982818429112794</p>"
+    )
+    normal_quote = "<blockquote><p>user quote</p></blockquote><p>reply</p>"
+    assert strip_discord_embed_html(normal_quote) == normal_quote

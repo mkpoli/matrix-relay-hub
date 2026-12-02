@@ -30,6 +30,7 @@ from .formatting import (
     normalize_media_url_key,
     render_qq_text,
     sticker_labels,
+    strip_discord_embed_html,
     strip_leading_mentions,
     strip_reply_fallback,
 )
@@ -302,6 +303,8 @@ class Relay:
         self._avatar: str | None = None
         self._avatars: dict[str, str] = {}
         self._avatar_backoff: dict[tuple[str, str], float] = {}
+        self._last_edit_body: dict[str, str] = {}
+        self._last_edit_html: dict[str, str] = {}
         self._last_sent_event: str | None = None
         self._joined: set[tuple[str, str]] = set()
         self._names: dict[tuple[str, str], tuple[str, float]] = {}
@@ -1090,9 +1093,33 @@ class Relay:
             log.debug("ignoring an edit of %s, which is not on QQ", target)
             return
         html_body, custom_emojis, _ = _extract_message_emojis(new)
-        body = html_body if custom_emojis else str(new.get("body") or "")
-        if not body.strip():
+        raw_body = html_body if custom_emojis else str(new.get("body") or "")
+        if not raw_body.strip():
             return
+        orig_content = (
+            original.get("content") if isinstance(original.get("content"), dict) else {}
+        )
+        new_html = str(new.get("formatted_body") or "")
+        orig_html = str(orig_content.get("formatted_body") or "")
+        new_stripped_html = strip_discord_embed_html(new_html)
+        orig_stripped_html = strip_discord_embed_html(orig_html)
+        orig_body = str(orig_content.get("body") or "")
+        is_noop = False
+        if target in self._last_edit_body:
+            if new_stripped_html and self._last_edit_html.get(target):
+                is_noop = new_stripped_html == self._last_edit_html[target]
+            else:
+                is_noop = raw_body == self._last_edit_body[target]
+        elif self.store.superseded(target) != "edited":
+            if new_stripped_html and orig_stripped_html:
+                is_noop = new_stripped_html == orig_stripped_html
+            elif not new_html and not orig_html:
+                is_noop = raw_body == orig_body
+        if is_noop:
+            log.debug("ignoring no-op or embed-only edit %s of %s", edit_id, target)
+            self.store.mark_edit_done(edit_id, target, 0)
+            return
+        body = raw_body
         if self.cfg.twitter and twitter.find(body):
             body = twitter.rewrite(body)
         name = await self._display_name(room_id, sender)
@@ -1104,6 +1131,9 @@ class Relay:
                 return f"{source}{tag}* {who} {body}"
             return f"{source}{tag}{who}: {body}"
 
+        self._last_edit_body[target] = raw_body
+        if new_stripped_html:
+            self._last_edit_html[target] = new_stripped_html
         self.store.supersede(target, "edited")
         self._put(
             {

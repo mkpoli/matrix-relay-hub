@@ -4642,6 +4642,20 @@ def test_qq_oversized_attachment_fast_fails_on_declared_size_and_formats_url(
         "body": "[附件过大，未转发: archive.zip (3.52 GiB)] https://multimedia.nt.qq.com.cn/archive.zip?rkey=abc",
     }
     assert "archive.zip" in caplog.text
-    assert "https://multimedia.nt.qq.com.cn/archive.zip?rkey=abc" in caplog.text
+    assert "https://multimedia.nt.qq.com.cn/archive.zip" in caplog.text
+    assert "rkey=abc" not in caplog.text
     assert store.event_for_qq("BIG-2") is not None
     store.close()
+
+
+def test_qq_oversized_attachment_ignores_malformed_declared_sizes() -> None:
+    from qq_bridge.relay import _attachment_size_bytes, _format_oversized_attachment
+
+    for bad in ("²", "9" * 4301, 10**400, -5, 0, True):
+        assert _attachment_size_bytes({"size": bad}) is None
+        assert (
+            _format_oversized_attachment(
+                {"filename": "x.bin", "size": bad, "url": "https://example.org/x.bin"}
+            )
+            == "[附件过大，未转发: x.bin] https://example.org/x.bin"
+        )

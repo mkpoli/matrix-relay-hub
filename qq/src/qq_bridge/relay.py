@@ -13,7 +13,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from . import twitter
 from .config import Config
@@ -42,6 +42,7 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 MAX_MEDIA_DOWNLOAD = 40 * 1024 * 1024
+_MAX_DECLARED_SIZE_BYTES = 10**18
 
 
 def _attachment_size_bytes(attachment: dict) -> int | None:
@@ -49,10 +50,12 @@ def _attachment_size_bytes(attachment: dict) -> int | None:
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
-        return raw if raw > 0 else None
-    if isinstance(raw, str) and raw.strip().isdigit():
-        value = int(raw.strip())
-        return value if value > 0 else None
+        return raw if 0 < raw <= _MAX_DECLARED_SIZE_BYTES else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if 0 < len(text) <= 20 and text.isascii() and text.isdigit():
+            value = int(text)
+            return value if 0 < value <= _MAX_DECLARED_SIZE_BYTES else None
     return None
 
 
@@ -76,6 +79,13 @@ def _attachment_download_url(attachment: dict) -> str:
         if raw.startswith(("https://", "http://")):
             return raw
     return ""
+
+
+def _redact_url_for_log(url: str) -> str:
+    if not url:
+        return "-"
+    parts = urlsplit(url)
+    return parts._replace(query="", fragment="").geturl()
 
 
 def _format_oversized_attachment(attachment: dict) -> str:
@@ -2008,7 +2018,7 @@ class Relay:
                     "cannot relay oversized attachment %s (size=%s, url=%s): %s",
                     name,
                     size if size is not None else "unknown",
-                    url or "-",
+                    _redact_url_for_log(url),
                     exc,
                 )
                 if is_forwarded_att:

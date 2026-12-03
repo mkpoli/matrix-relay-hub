@@ -13,7 +13,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from . import twitter
 from .config import Config
@@ -43,6 +43,59 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 MAX_MEDIA_DOWNLOAD = 40 * 1024 * 1024
+_MAX_DECLARED_SIZE_BYTES = 10**18
+
+
+def _attachment_size_bytes(attachment: dict) -> int | None:
+    raw = attachment.get("size")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 < raw <= _MAX_DECLARED_SIZE_BYTES else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if 0 < len(text) <= 20 and text.isascii() and text.isdigit():
+            value = int(text)
+            return value if 0 < value <= _MAX_DECLARED_SIZE_BYTES else None
+    return None
+
+
+def _format_byte_size(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024**3):.2f} GiB"
+    if num_bytes >= 1024**2:
+        return f"{num_bytes / (1024**2):.1f} MiB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes} B"
+
+
+def _attachment_download_url(attachment: dict) -> str:
+    for key in ("url", "voice_wav_url"):
+        raw = str(attachment.get(key) or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("//"):
+            raw = "https:" + raw
+        if raw.startswith(("https://", "http://")):
+            return raw
+    return ""
+
+
+def _redact_url_for_log(url: str) -> str:
+    if not url:
+        return "-"
+    parts = urlsplit(url)
+    return parts._replace(query="", fragment="").geturl()
+
+
+def _format_oversized_attachment(attachment: dict) -> str:
+    name = str(attachment.get("filename") or "file")
+    size = _attachment_size_bytes(attachment)
+    size_part = f" ({_format_byte_size(size)})" if size is not None else ""
+    url = _attachment_download_url(attachment)
+    label = f"[附件过大，未转发: {name}{size_part}]"
+    return f"{label} {url}" if url else label
 MAX_AVATAR_DOWNLOAD = 2 * 1024 * 1024
 AVATAR_TTL = 86_400
 AVATAR_RETRY_BACKOFF = 300.0
@@ -2011,21 +2064,27 @@ class Relay:
                     if not sent:
                         sent.append(event_id)
             except MediaTooLarge as exc:
-                log.warning("cannot relay attachment: %s", exc)
                 name = str(attachment.get("filename") or "file")
+                size = _attachment_size_bytes(attachment)
+                url = _attachment_download_url(attachment)
+                log.warning(
+                    "cannot relay oversized attachment %s (size=%s, url=%s): %s",
+                    name,
+                    size if size is not None else "unknown",
+                    _redact_url_for_log(url),
+                    exc,
+                )
                 if is_forwarded_att:
                     failed_forwarded.append(name)
                 else:
-                    oversized_attachments.append(name)
+                    oversized_attachments.append(_format_oversized_attachment(attachment))
             except Exception as exc:
                 log.warning("cannot relay attachment: %s", exc)
                 if is_forwarded_att:
                     failed_forwarded.append(str(attachment.get("filename") or "file"))
 
         if oversized_attachments:
-            oversized_note = " ".join(
-                f"[附件过大，未转发: {name}]" for name in oversized_attachments
-            )
+            oversized_note = "\n".join(oversized_attachments)
             payload: dict = {"msgtype": "m.text", "body": oversized_note}
             if reply_to and not text_sent:
                 payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
@@ -2471,6 +2530,9 @@ class Relay:
             candidates.append((wav_url, "audio/wav" if raw_content_type in ("", "voice") else raw_content_type, True))
         if not candidates:
             return None
+        declared_size = _attachment_size_bytes(attachment)
+        if declared_size is not None and declared_size > MAX_MEDIA_DOWNLOAD:
+            raise MediaTooLarge(MAX_MEDIA_DOWNLOAD)
 
         trusted_only = bool(attachment.get("trusted_qq_media"))
         data = b""

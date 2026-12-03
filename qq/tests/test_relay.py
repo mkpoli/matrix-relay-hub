@@ -4603,6 +4603,106 @@ def test_qq_oversized_attachment_posts_fallback_notice_to_matrix(tmp_path, monke
     store.close()
 
 
+def test_discord_embed_only_and_duplicate_edits_do_not_recall_qq_message(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    orig_html = "<p>串臺了串臺了</p>\n<p>https://x.com/u/status/1</p>"
+    embed_html = (
+        orig_html
+        + '\n<blockquote class="discord-embed" background-color="#1DA1F2">'
+        "<p>embed preview</p></blockquote>"
+    )
+    orig_event = {
+        "type": "m.room.message",
+        "room_id": ROOM,
+        "event_id": "$orig1",
+        "sender": "@discord_1:example.org",
+        "origin_server_ts": 1_000,
+        "content": {
+            "msgtype": "m.text",
+            "body": "串臺了串臺了\n\nhttps://x.com/u/status/1",
+            "format": "org.matrix.custom.html",
+            "formatted_body": orig_html,
+        },
+    }
+    async def fake_event(room_id, event_id, user_id=None):
+        return orig_event if event_id == "$orig1" else None
+
+    relay.matrix.event = fake_event
+
+    def make_edit(edit_id: str, ts: int, body: str, formatted_body: str) -> dict:
+        return {
+            "type": "m.room.message",
+            "room_id": ROOM,
+            "event_id": edit_id,
+            "sender": "@discord_1:example.org",
+            "origin_server_ts": ts,
+            "content": {
+                "msgtype": "m.text",
+                "body": f"* {body}",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$orig1"},
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": body,
+                    "format": "org.matrix.custom.html",
+                    "formatted_body": formatted_body,
+                },
+            },
+        }
+
+    async def go():
+        await relay.handle_matrix_event(orig_event)
+        while not relay._queue.empty():
+            await relay._send_text(relay._queue.get_nowait())
+
+        # Two consecutive Discord auto-embed edits (same user text, only discord-embed appended) -> ignored.
+        await relay.handle_matrix_event(
+            make_edit("$ed1", 2_000, "串臺了串臺了\n\nhttps://x.com/u/status/1\n\n> embed preview", embed_html)
+        )
+        await relay.handle_matrix_event(
+            make_edit("$ed2", 3_000, "串臺了串臺了\n\nhttps://x.com/u/status/1\n\n> embed preview", embed_html)
+        )
+        assert relay._queue.empty()
+
+        # Genuine typo edit (with discord-embed still attached) -> queued and recalled once.
+        edited_html = (
+            "<p>串台了</p>\n<p>https://x.com/u/status/1</p>"
+            '\n<blockquote class="discord-embed"><p>embed preview</p></blockquote>'
+        )
+        await relay.handle_matrix_event(
+            make_edit("$ed3", 4_000, "串台了\n\nhttps://x.com/u/status/1\n\n> embed preview", edited_html)
+        )
+        # Duplicate of that genuine edit -> skipped on delivery without a second recall.
+        await relay.handle_matrix_event(
+            make_edit("$ed4", 5_000, "串台了\n\nhttps://x.com/u/status/1\n\n> embed preview", edited_html)
+        )
+        while not relay._queue.empty():
+            await relay._send_edit(relay._queue.get_nowait())
+
+        # Reverting back to the original text after a genuine edit -> must still relay!
+        await relay.handle_matrix_event(
+            make_edit("$ed5", 6_000, "串臺了串臺了\n\nhttps://x.com/u/status/1\n\n> embed preview", embed_html)
+        )
+        assert relay._queue.qsize() == 1
+        await relay._send_edit(relay._queue.get_nowait())
+
+        # Transient failure on an edit must NOT poison `_last_edit_state` so retry still delivers.
+        qq.delete_error = QQError(500, "temporary", status=500)
+        retry_html = "<p>retry text</p>"
+        retry_ev = make_edit("$ed6", 7_000, "retry text", retry_html)
+        await relay.handle_matrix_event(retry_ev)
+        await relay._send_edit(relay._queue.get_nowait())
+        qq.delete_error = None
+        await relay.handle_matrix_event(retry_ev)
+        assert relay._queue.qsize() == 1
+        await relay._send_edit(relay._queue.get_nowait())
+
+    asyncio.run(go())
+    assert len(qq.deleted) == 3  # $ed3, $ed5, and retried $ed6 (never $ed1, $ed2, or $ed4)
+    store.close()
+
+
 def test_qq_oversized_attachment_fast_fails_on_declared_size_and_formats_url(
     tmp_path, caplog
 ) -> None:

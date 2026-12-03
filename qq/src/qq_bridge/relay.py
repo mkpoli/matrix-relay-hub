@@ -30,6 +30,7 @@ from .formatting import (
     normalize_media_url_key,
     render_qq_text,
     sticker_labels,
+    strip_discord_embed_html,
     strip_leading_mentions,
     strip_reply_fallback,
 )
@@ -355,6 +356,7 @@ class Relay:
         self._avatar: str | None = None
         self._avatars: dict[str, str] = {}
         self._avatar_backoff: dict[tuple[str, str], float] = {}
+        self._last_edit_state: dict[str, tuple[str, str]] = {}
         self._last_sent_event: str | None = None
         self._joined: set[tuple[str, str]] = set()
         self._names: dict[tuple[str, str], tuple[str, float]] = {}
@@ -1104,6 +1106,22 @@ class Relay:
         self.store.forget_messages(recalled)
         return refused, transient
 
+    @staticmethod
+    def _is_noop_edit(
+        prev_body: str, prev_html: str, new_body: str, new_html: str
+    ) -> bool:
+        if new_html and prev_html:
+            return new_html == prev_html
+        if not new_html and not prev_html:
+            return new_body == prev_body
+        return False
+
+    def _record_edit_state(self, target: str, raw_body: str, stripped_html: str) -> None:
+        self._last_edit_state.pop(target, None)
+        self._last_edit_state[target] = (raw_body, stripped_html)
+        if len(self._last_edit_state) > 512:
+            self._last_edit_state.pop(next(iter(self._last_edit_state)))
+
     async def _handle_edit(
         self, event: dict, room_id: str, sender: str, label: str, content: dict
     ) -> None:
@@ -1143,9 +1161,32 @@ class Relay:
             log.debug("ignoring an edit of %s, which is not on QQ", target)
             return
         html_body, custom_emojis, _ = _extract_message_emojis(new)
-        body = html_body if custom_emojis else str(new.get("body") or "")
-        if not body.strip():
+        raw_body = strip_reply_fallback(
+            html_body if custom_emojis else str(new.get("body") or "")
+        )
+        if not raw_body.strip():
             return
+        orig_content = (
+            original.get("content") if isinstance(original.get("content"), dict) else {}
+        )
+        new_stripped_html = strip_discord_embed_html(str(new.get("formatted_body") or ""))
+        orig_stripped_html = strip_discord_embed_html(
+            str(orig_content.get("formatted_body") or "")
+        )
+        orig_body = strip_reply_fallback(str(orig_content.get("body") or ""))
+        is_noop = False
+        if target in self._last_edit_state:
+            prev_body, prev_html = self._last_edit_state[target]
+            is_noop = self._is_noop_edit(prev_body, prev_html, raw_body, new_stripped_html)
+        elif self.store.superseded(target) != "edited":
+            is_noop = self._is_noop_edit(
+                orig_body, orig_stripped_html, raw_body, new_stripped_html
+            )
+        if is_noop:
+            log.debug("ignoring no-op or embed-only edit %s of %s", edit_id, target)
+            self.store.mark_edit_done(edit_id, target, 0)
+            return
+        body = raw_body
         if self.cfg.twitter and twitter.find(body):
             body = twitter.rewrite(body)
         name = await self._display_name(room_id, sender)
@@ -1168,6 +1209,8 @@ class Relay:
                 "sent_ts": sent_ts,
                 "text": line(name),
                 "marked": line(f"{name} ✎"),
+                "raw_body": raw_body,
+                "stripped_html": new_stripped_html,
             }
         )
 
@@ -1184,6 +1227,14 @@ class Relay:
             log.debug("dropping an edit of %s older than one already applied", target)
             self.store.mark_edit_done(job["edit_id"], target, job.get("sent_ts", 0))
             return
+        if target in self._last_edit_state and "raw_body" in job:
+            prev_body, prev_html = self._last_edit_state[target]
+            if self._is_noop_edit(
+                prev_body, prev_html, job["raw_body"], job.get("stripped_html", "")
+            ):
+                log.debug("skipping duplicate queued edit %s of %s", job["edit_id"], target)
+                self.store.mark_edit_done(job["edit_id"], target, 0)
+                return
         refused, transient = await self._recall(target)
         if transient:
             self._retry_later(job)
@@ -1204,6 +1255,8 @@ class Relay:
             )
             if job.get("pending") in self._keep:
                 return
+        if "raw_body" in job:
+            self._record_edit_state(target, job["raw_body"], job.get("stripped_html", ""))
         self.store.mark_edit_done(job["edit_id"], job["event_id"], job.get("sent_ts", 0))
         log.info("relayed an edit of %s (%s)", job["event_id"], "kept" if refused else "recalled")
 

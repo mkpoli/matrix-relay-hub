@@ -12,12 +12,22 @@ import logging
 import re
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlsplit
 
 from . import twitter
 from .config import Config
-from .fit import QQ_AUDIO, QQ_FILE_TYPES, TOO_LARGE, UNREADABLE, Prepared, Unfit, prepare, sweep_temp
+from .fit import (
+    QQ_AUDIO,
+    QQ_FILE_TYPES,
+    TOO_LARGE,
+    UNREADABLE,
+    Prepared,
+    Unfit,
+    convert_animated_to_gif,
+    prepare,
+    sweep_temp,
+)
 from .formatting import (
     CustomEmoji,
     chunk,
@@ -155,6 +165,60 @@ def _emoji_media_content(
     if mentions:
         media_content["m.mentions"] = mentions
     return media_content
+
+
+_IMAGE_EXT_BY_MIME: dict[str, tuple[str, tuple[str, ...]]] = {
+    "image/gif": (".gif", (".gif",)),
+    "image/png": (".png", (".png",)),
+    "image/jpeg": (".jpg", (".jpg", ".jpeg")),
+    "image/webp": (".webp", (".webp",)),
+}
+_REPLACEABLE_IMAGE_EXTS = frozenset(
+    {
+        ".gif",
+        ".png",
+        ".apng",
+        ".jpg",
+        ".jpeg",
+        ".jfif",
+        ".webp",
+        ".bmp",
+        ".bin",
+        ".dat",
+        ".tmp",
+    }
+)
+
+
+def _ensure_image_extension(filename: str, mimetype: str) -> str:
+    spec = _IMAGE_EXT_BY_MIME.get(mimetype)
+    if spec is None:
+        return filename
+    canonical, valid = spec
+    lower = filename.lower()
+    if any(lower.endswith(ext) for ext in valid):
+        return filename
+    suffix = PurePath(filename).suffix.lower()
+    if suffix in _REPLACEABLE_IMAGE_EXTS:
+        stem = filename[: -len(suffix)] or "image"
+        return f"{stem}{canonical}"
+    return f"{filename}{canonical}"
+
+
+def _sniff_attachment_image(data: bytes, mimetype: str, filename: str) -> tuple[str, str]:
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        detected_mime = "image/gif"
+    elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        detected_mime = "image/jpeg"
+    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        detected_mime = "image/webp"
+    else:
+        if mimetype == "image/gif":
+            return mimetype, _ensure_image_extension(filename, mimetype)
+        return mimetype, filename
+    return detected_mime, _ensure_image_extension(filename, detected_mime)
 
 
 def _sniff_image_format(data: bytes, mimetype: str, filename: str) -> tuple[str, str]:
@@ -2600,12 +2664,23 @@ class Relay:
         ):
             content_type = resp_content_type
         filename = str(attachment.get("filename") or ("voice.wav" if used_voice_wav else "file"))
+        converted_dims: tuple[int, int] | None = None
         if used_voice_wav:
             lower = filename.lower()
             if lower.endswith((".silk", ".slk", ".amr")):
                 filename = filename.rsplit(".", 1)[0] + ".wav"
             elif not lower.endswith(".wav"):
                 filename = f"{filename}.wav"
+        else:
+            content_type, filename = _sniff_attachment_image(data, content_type, filename)
+            if content_type in ("image/png", "image/webp", "image/apng"):
+                converted = await asyncio.to_thread(convert_animated_to_gif, data)
+                if converted is not None:
+                    data, converted_w, converted_h = converted
+                    content_type = "image/gif"
+                    filename = _ensure_image_extension(filename, content_type)
+                    if converted_w > 0 and converted_h > 0:
+                        converted_dims = (converted_w, converted_h)
         mxc = await self.matrix.upload(data, content_type, filename, ghost)
         if content_type.startswith("image/"):
             msgtype = "m.image"
@@ -2616,10 +2691,13 @@ class Relay:
         else:
             msgtype = "m.file"
         info: dict = {"mimetype": content_type, "size": len(data)}
-        if attachment.get("width"):
-            info["w"] = int(attachment["width"])
-        if attachment.get("height"):
-            info["h"] = int(attachment["height"])
+        if converted_dims is not None:
+            info["w"], info["h"] = converted_dims
+        else:
+            if attachment.get("width"):
+                info["w"] = int(attachment["width"])
+            if attachment.get("height"):
+                info["h"] = int(attachment["height"])
         asr_text = (
             str(attachment.get("asr_refer_text") or "").strip()
             if msgtype == "m.audio"

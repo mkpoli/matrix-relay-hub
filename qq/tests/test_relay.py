@@ -4759,3 +4759,194 @@ def test_qq_oversized_attachment_ignores_malformed_declared_sizes() -> None:
             )
             == "[附件过大，未转发: x.bin] https://example.org/x.bin"
         )
+
+
+def test_qq_attachment_sniffs_mislabeled_gif_and_fixes_filename_for_discord(tmp_path):
+    import io
+    from PIL import Image
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    gif_buf = io.BytesIO()
+    frames = [Image.new("RGB", (32, 32), color) for color in ("red", "blue")]
+    frames[0].save(gif_buf, "GIF", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    gif_bytes = gif_buf.getvalue()
+
+    uploaded: list[tuple[bytes, str, str]] = []
+
+    async def capture_upload(data, content_type, filename, _mxid):
+        uploaded.append((data, content_type, filename))
+        return f"mxc://example.org/{len(uploaded)}"
+
+    relay.matrix.upload = capture_upload
+
+    class GifResp:
+        status = 200
+        headers = {"content-type": "image/jpeg"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read(self):
+            return gif_bytes
+
+    class GifSession:
+        def get(self, _url, **_kwargs):
+            return GifResp()
+
+    relay.matrix.session = GifSession()
+
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "GIF-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {
+                        "content_type": "image/jpeg",
+                        "filename": "sticker.jpg",
+                        "url": "https://multimedia.nt.qq.com.cn/a",
+                    },
+                    {
+                        "content_type": "application/octet-stream",
+                        "filename": "",
+                        "url": "https://multimedia.nt.qq.com.cn/b",
+                    },
+                    {
+                        "content_type": "image/gif",
+                        "filename": "2026.12.04",
+                        "url": "https://multimedia.nt.qq.com.cn/c",
+                    },
+                ],
+            },
+        )
+    )
+
+    assert [(ct, name) for _, ct, name in uploaded] == [
+        ("image/gif", "sticker.gif"),
+        ("image/gif", "file.gif"),
+        ("image/gif", "2026.12.04.gif"),
+    ]
+    assert all(data == gif_bytes for data, _, _ in uploaded)
+    assert [payload["body"] for _, _, payload in relay.matrix.sent] == [
+        "sticker.gif",
+        "file.gif",
+        "2026.12.04.gif",
+    ]
+    assert all(
+        payload["msgtype"] == "m.image" and payload["info"]["mimetype"] == "image/gif"
+        for _, _, payload in relay.matrix.sent
+    )
+    store.close()
+
+
+def test_qq_attachment_converts_animated_webp_and_apng_to_gif_for_discord(tmp_path):
+    import io
+    from PIL import Image
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    frames = [Image.new("RGBA", (600, 300), color) for color in ("red", "blue")]
+    webp_buf = io.BytesIO()
+    frames[0].save(webp_buf, "WEBP", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    apng_buf = io.BytesIO()
+    frames[0].save(apng_buf, "PNG", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    static_buf = io.BytesIO()
+    Image.new("RGBA", (64, 64), "green").save(static_buf, "PNG")
+
+    payloads = {
+        "https://multimedia.nt.qq.com.cn/a.webp": (webp_buf.getvalue(), "image/webp"),
+        "https://multimedia.nt.qq.com.cn/b.png": (apng_buf.getvalue(), "image/png"),
+        "https://multimedia.nt.qq.com.cn/c.png": (static_buf.getvalue(), "image/png"),
+    }
+
+    uploaded: list[tuple[bytes, str, str]] = []
+
+    async def capture_upload(data, content_type, filename, _mxid):
+        uploaded.append((data, content_type, filename))
+        return f"mxc://example.org/{len(uploaded)}"
+
+    relay.matrix.upload = capture_upload
+
+    class AnimResp:
+        def __init__(self, body: bytes, ct: str):
+            self.status = 200
+            self.headers = {"content-type": ct}
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read(self):
+            return self._body
+
+    class AnimSession:
+        def get(self, url, **_kwargs):
+            body, ct = payloads[url]
+            return AnimResp(body, ct)
+
+    relay.matrix.session = AnimSession()
+
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "ANIM-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {
+                        "content_type": "image/webp",
+                        "filename": "wave.webp",
+                        "width": 600,
+                        "height": 300,
+                        "url": "https://multimedia.nt.qq.com.cn/a.webp",
+                    },
+                    {
+                        "content_type": "image/png",
+                        "filename": "dance.png",
+                        "width": 600,
+                        "height": 300,
+                        "url": "https://multimedia.nt.qq.com.cn/b.png",
+                    },
+                    {
+                        "content_type": "image/png",
+                        "filename": "still.png",
+                        "width": 64,
+                        "height": 64,
+                        "url": "https://multimedia.nt.qq.com.cn/c.png",
+                    },
+                ],
+            },
+        )
+    )
+
+    assert [(ct, name) for _, ct, name in uploaded] == [
+        ("image/gif", "wave.gif"),
+        ("image/gif", "dance.gif"),
+        ("image/png", "still.png"),
+    ]
+    assert uploaded[0][0].startswith((b"GIF87a", b"GIF89a"))
+    assert uploaded[1][0].startswith((b"GIF87a", b"GIF89a"))
+    assert uploaded[2][0] == static_buf.getvalue()
+    assert relay.matrix.sent[0][2]["info"]["w"] == 512
+    assert relay.matrix.sent[0][2]["info"]["h"] == 256
+    assert relay.matrix.sent[1][2]["info"]["w"] == 512
+    assert relay.matrix.sent[1][2]["info"]["h"] == 256
+    assert relay.matrix.sent[2][2]["info"]["w"] == 64
+    assert relay.matrix.sent[2][2]["info"]["h"] == 64
+    store.close()

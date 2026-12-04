@@ -325,6 +325,31 @@ def fit_gif(data: bytes, limit: int = TARGET) -> bytes:
     raise Unfit(TOO_LARGE)
 
 
+def convert_animated_to_gif(
+    data: bytes, limit: int = TARGET
+) -> tuple[bytes, int, int] | None:
+    """Convert an animated non-GIF image (APNG or animated WebP) to animated GIF.
+
+    Returns ``(gif_bytes, width, height)``, or ``None`` when ``data`` is already
+    a GIF, is static, or cannot be converted.
+    """
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return None
+    if not _is_animated(data):
+        return None
+    try:
+        gif = fit_gif(data, limit)
+    except Unfit as exc:
+        log.info("keeping original animated image for Matrix: %s", exc)
+        return None
+    try:
+        with Image.open(io.BytesIO(gif)) as image:
+            width, height = image.size
+    except (UnidentifiedImageError, OSError, ValueError):
+        width, height = 0, 0
+    return gif, width, height
+
+
 async def _fit_animation(
     data: bytes,
     filename: str,

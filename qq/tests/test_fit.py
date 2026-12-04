@@ -334,3 +334,40 @@ def test_png_probe_value_error_preserves_passthrough(monkeypatch):
     prepared = asyncio.run(prepare(png, "m.image", "image/png", "icc.png"))
     assert prepared.data == png
     assert prepared.filename == "icc.png"
+
+
+def test_convert_animated_to_gif_handles_webp_apng_gif_static_and_unfit(monkeypatch):
+    from qq_bridge.fit import convert_animated_to_gif
+
+    frames = [Image.new("RGBA", (600, 300), color) for color in ("red", "blue")]
+
+    webp_buf = io.BytesIO()
+    frames[0].save(webp_buf, "WEBP", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    converted_webp = convert_animated_to_gif(webp_buf.getvalue())
+    assert converted_webp is not None
+    gif_bytes, width, height = converted_webp
+    assert gif_bytes.startswith((b"GIF87a", b"GIF89a"))
+    assert (width, height) == (512, 256)
+    with Image.open(io.BytesIO(gif_bytes)) as img:
+        assert img.is_animated is True
+        assert img.n_frames == 2
+
+    apng_buf = io.BytesIO()
+    frames[0].save(apng_buf, "PNG", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    converted_apng = convert_animated_to_gif(apng_buf.getvalue())
+    assert converted_apng is not None
+    assert converted_apng[0].startswith((b"GIF87a", b"GIF89a"))
+    assert converted_apng[1:] == (512, 256)
+
+    # Already-GIF and static images are returned as None (untouched).
+    assert convert_animated_to_gif(gif_bytes) is None
+    static_buf = io.BytesIO()
+    Image.new("RGBA", (64, 64), "green").save(static_buf, "PNG")
+    assert convert_animated_to_gif(static_buf.getvalue()) is None
+
+    # Unfit conversion falls back cleanly to None.
+    def refuse_gif(_data, _limit):
+        raise Unfit("too large for QQ")
+
+    monkeypatch.setattr("qq_bridge.fit.fit_gif", refuse_gif)
+    assert convert_animated_to_gif(apng_buf.getvalue()) is None

@@ -14,8 +14,13 @@ def test_members_and_messages(tmp_path):
     assert store.qq_for_event("$e2")["qq_id"] == "Q2"
     store.add_message("Q3", "G", None, "$e3", "REF3", "matrix")
     assert store.ref_target("G", "REF3") == (None, "$e3")
+    store.add_message("Q3", "G", "!filled:x", None, None, "matrix")
+    assert store.ref_target("G", "REF3") == ("!filled:x", "$e3")
+    store.add_message("Q3", "G", None, None, None, "matrix")
+    assert store.ref_target("G", "REF3") == ("!filled:x", "$e3")
     store.add_message("Q4", "G", "!r2:x", "$e4", "REF2", "matrix")
     assert store.ref_target("G", "REF2") == ("!r2:x", "$e4")
+    assert store.ref_target("OTHER_G", "REF2") is None
     store.close()
 
 

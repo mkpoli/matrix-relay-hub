@@ -2026,18 +2026,15 @@ class Relay:
                 target
                 for quoted in self._quoted_indexes(data)
                 if (target := self.store.ref_target(group, quoted))
+                and target[0]
+                and (target[0] == self._incoming or target[0] in self._labels)
             ),
             None,
         )
         room_id = self._incoming
         reply_to: str | None = None
         if quoted_target is not None:
-            quoted_room, quoted_event = quoted_target
-            if quoted_room and (
-                quoted_room == self._incoming or quoted_room in self._labels
-            ):
-                room_id = quoted_room
-                reply_to = quoted_event
+            room_id, reply_to = quoted_target
         if room_id is None:
             log.warning(
                 "QQ message for %s cannot be posted: %s is not resolved",

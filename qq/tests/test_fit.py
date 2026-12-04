@@ -371,3 +371,34 @@ def test_convert_animated_to_gif_handles_webp_apng_gif_static_and_unfit(monkeypa
 
     monkeypatch.setattr("qq_bridge.fit.fit_gif", refuse_gif)
     assert convert_animated_to_gif(apng_buf.getvalue()) is None
+
+
+def test_fit_gif_webp_finite_loop_budget_and_syntax_error(monkeypatch):
+    from qq_bridge.fit import convert_animated_to_gif, fit_gif
+
+    frames = [Image.new("RGBA", (32, 32), color) for color in ("red", "blue")]
+
+    # WebP loop=1 (play once) omits GIF loop; loop=2 (play twice) becomes GIF loop=1.
+    once_buf = io.BytesIO()
+    frames[0].save(once_buf, "WEBP", save_all=True, append_images=frames[1:], duration=80, loop=1)
+    once_gif = fit_gif(once_buf.getvalue())
+    with Image.open(io.BytesIO(once_gif)) as img:
+        assert "loop" not in img.info
+
+    twice_buf = io.BytesIO()
+    frames[0].save(twice_buf, "WEBP", save_all=True, append_images=frames[1:], duration=80, loop=2)
+    twice_gif = fit_gif(twice_buf.getvalue())
+    with Image.open(io.BytesIO(twice_gif)) as img:
+        assert img.info["loop"] == 1
+
+    # Aggregate pixel budget rejects oversized multi-frame animations before decoding frames.
+    monkeypatch.setattr("qq_bridge.fit.MAX_GIF_TOTAL_PIXELS", 1024)
+    assert convert_animated_to_gif(once_buf.getvalue()) is None
+
+    # Decoder SyntaxError (such as malformed APNG chunks) falls back cleanly instead of escaping.
+    def raise_syntax(*_args, **_kwargs):
+        raise SyntaxError("bad APNG chunk")
+
+    monkeypatch.setattr("qq_bridge.fit.ImageSequence.Iterator", raise_syntax)
+    monkeypatch.setattr("qq_bridge.fit.MAX_GIF_TOTAL_PIXELS", 64_000_000)
+    assert convert_animated_to_gif(once_buf.getvalue()) is None

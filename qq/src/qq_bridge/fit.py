@@ -39,6 +39,7 @@ IMAGE_SIDES = (2560, 2048, 1600, 1280)
 IMAGE_QUALITIES = (88, 80, 70)
 GIF_SIDES = (512, 320)
 MAX_GIF_FRAMES = 300
+MAX_GIF_TOTAL_PIXELS = 64_000_000
 
 AUDIO_KBPS = 64
 MIN_VIDEO_KBPS = 120
@@ -79,7 +80,13 @@ def _is_animated(data: bytes) -> bool:
     try:
         with Image.open(io.BytesIO(data)) as image:
             return bool(getattr(image, "is_animated", False))
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError):
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ):
         return False
 
 
@@ -256,6 +263,8 @@ def fit_gif(data: bytes, limit: int = TARGET) -> bytes:
                 raise Unfit(TOO_LARGE if n_frames > MAX_GIF_FRAMES else UNREADABLE)
             if image.width * image.height > MAX_PIXELS:
                 raise Unfit(TOO_LARGE)
+            if image.width * image.height * n_frames > MAX_GIF_TOTAL_PIXELS:
+                raise Unfit(TOO_LARGE)
             loop = image.info.get("loop")
             src_format = image.format
             skip_poster = bool(image.info.get("default_image"))
@@ -271,7 +280,13 @@ def fit_gif(data: bytes, limit: int = TARGET) -> bytes:
                 durations.append(min(655_350, max(20, int(duration))))
                 rgba.thumbnail((GIF_SIDES[0], GIF_SIDES[0]), Image.Resampling.LANCZOS)
                 raw_frames.append(rgba)
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
         log.info("cannot decode animated image: %s", exc)
         raise Unfit(UNREADABLE) from exc
     if len(raw_frames) < 2:
@@ -285,8 +300,8 @@ def fit_gif(data: bytes, limit: int = TARGET) -> bytes:
     }
     if loop is not None:
         loop_count = int(loop)
-        if src_format == "PNG":
-            # APNG counts total plays (0 = infinite, 1 = once, N = N plays),
+        if src_format in ("PNG", "WEBP"):
+            # APNG and animated WebP count total plays (0 = infinite, 1 = once, N = N plays),
             # whereas GIF counts repeats after the first play (0 = infinite,
             # omitted = once, N-1 = N plays).
             if loop_count == 0:

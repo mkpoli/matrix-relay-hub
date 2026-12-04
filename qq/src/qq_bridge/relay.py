@@ -2017,7 +2017,27 @@ class Relay:
         if command_text.startswith("!qq"):
             await self._command(group, command_text, str(data.get("id") or "") or None)
             return
+        qq_id = str(data.get("id") or "")
+        if qq_id and self.store.event_for_qq(qq_id):
+            log.debug("dropping redelivered QQ message %s", qq_id)
+            return
+        quoted_target = next(
+            (
+                target
+                for quoted in self._quoted_indexes(data)
+                if (target := self.store.ref_target(group, quoted))
+            ),
+            None,
+        )
         room_id = self._incoming
+        reply_to: str | None = None
+        if quoted_target is not None:
+            quoted_room, quoted_event = quoted_target
+            if quoted_room and (
+                quoted_room == self._incoming or quoted_room in self._labels
+            ):
+                room_id = quoted_room
+                reply_to = quoted_event
         if room_id is None:
             log.warning(
                 "QQ message for %s cannot be posted: %s is not resolved",
@@ -2025,24 +2045,12 @@ class Relay:
                 self.cfg.qq.incoming,
             )
             return
-        qq_id = str(data.get("id") or "")
-        if qq_id and self.store.event_for_qq(qq_id):
-            log.debug("dropping redelivered QQ message %s", qq_id)
-            return
         avatar_url = author.get("avatar") if isinstance(author.get("avatar"), str) else None
         ghost = await self._ghost(group, room_id, member_id, name, avatar_url=avatar_url)
         ref_idx = self._scene_index(data, "msg_idx")
         member_ref = ref_idx or qq_id
         if member_ref:
             self.store.set_member_last_ref(group, str(member_id), member_ref)
-        reply_to = next(
-            (
-                event
-                for quoted in self._quoted_indexes(data)
-                if (event := self.store.event_for_ref(group, quoted))
-            ),
-            None,
-        )
         sent: list[str] = []
         attachments = [
             item for item in data.get("attachments") or [] if isinstance(item, dict)

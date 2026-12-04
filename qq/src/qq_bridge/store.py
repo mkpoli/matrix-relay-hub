@@ -244,18 +244,30 @@ class Store:
             INSERT INTO messages(qq_id, group_openid, room_id, event_id, ref_idx, direction, ts)
             VALUES(?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(qq_id) DO UPDATE SET
+                room_id = COALESCE(excluded.room_id, messages.room_id),
                 event_id = COALESCE(excluded.event_id, messages.event_id),
                 ref_idx = COALESCE(excluded.ref_idx, messages.ref_idx)
             """,
             (qq_id, group_openid, room_id, event_id, ref_idx, direction, int(time.time())),
         )
 
-    def event_for_ref(self, group_openid: str, ref_idx: str) -> str | None:
+    def ref_target(self, group_openid: str, ref_idx: str) -> tuple[str | None, str] | None:
+        """Return `(room_id, event_id)` for the most recent stored message with `ref_idx`."""
         row = self.conn.execute(
-            "SELECT event_id FROM messages WHERE group_openid = ? AND ref_idx = ? AND event_id IS NOT NULL",
+            """
+            SELECT room_id, event_id FROM messages
+            WHERE group_openid = ? AND ref_idx = ? AND event_id IS NOT NULL
+            ORDER BY ts DESC, rowid DESC LIMIT 1
+            """,
             (group_openid, ref_idx),
         ).fetchone()
-        return row["event_id"] if row else None
+        if not row:
+            return None
+        return (row["room_id"] or None, row["event_id"])
+
+    def event_for_ref(self, group_openid: str, ref_idx: str) -> str | None:
+        target = self.ref_target(group_openid, ref_idx)
+        return target[1] if target else None
 
     def event_for_qq(self, qq_id: str) -> str | None:
         row = self.conn.execute(

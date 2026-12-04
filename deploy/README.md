@@ -28,6 +28,7 @@ Use the version-specific configuration references and setup guides:
 - IRC 4.0.1: [sample configuration](https://github.com/matrix-org/matrix-appservice-irc/blob/4.0.1/config.sample.yaml), [bridge setup](https://github.com/matrix-org/matrix-appservice-irc/blob/4.0.1/docs/bridge_setup.md), [image startup script](https://github.com/matrix-org/matrix-appservice-irc/blob/4.0.1/docker/start.sh). The image expects `/data/config.yaml` and `/data/appservice-registration-irc.yaml`.
 - QQ: an existing bridge checkout containing `src/qq_bridge/`, configured below.
 - WeCom: the in-repo bridge under `wecom/`, configured below.
+- Parenbot: standalone Matrix bot built from `matrix-parenbot` (`Client-Server /sync`, no appservice registration needed), configured below.
 
 For Discord and Telegram, follow the [mautrix Docker setup](https://docs.mau.fi/bridges/general/docker-setup.html) for initialization and registration generation. Initial startup may create config files and generate tokens. Replace the generated `example.com` domain and set the homeserver address before the next run; the images exit 0 even when registration generation fails for missing settings, so check that `registration.yaml` exists before registering the bridge. The profiles do not automatically restart; configure a restart policy only after initialization and registration are complete. Review the version's config before connecting to real rooms; do not print or commit configuration, tokens or registration files. IRC requires a configured registration file as described in its setup guide. Follow the relevant guide for credentials, storage, permissions and relay settings. Put file-based databases, keys and other persistent files under `/data`, or use a separately managed persistent database dedicated to that bridge.
 
@@ -88,6 +89,24 @@ export WECOM_UID="$(id -u)" WECOM_GID="$(id -g)"
 
 Copy `wecom/deploy/config.example.toml` to `$WECOM_DATA_DIR/config.toml` and choose `mode = "aibot"` (bidirectional AI Bot WebSocket over `wss://openws.work.weixin.qq.com`) or `mode = "webhook"` (outbound-only Group Robot Webhook). In `aibot` mode, stop any running bridge instance first (WeCom allows only one WebSocket connection per `bot_id`), then run `python -m wecom_bridge discover --config /data/config.toml` and `@`-mention the bot once in each target internal group to print its `chat_id` (required before WeCom permits proactive sends). Bind rooms 1:1 with per-room `[[room]].chat_id` or share one `wecom.chat_id` (where `[label]`/`#channel` prefixes, quoted relayed messages, or `allow_dm = true` route inbound messages to specific Matrix rooms). Copy `wecom/deploy/registration.example.yaml` to `$WECOM_DATA_DIR/registration.yaml`, replace the tokens and domain, and keep `url: http://matrix-relay-wecom:29336` unless you change `WECOM_NETWORK_ALIAS`. The bridge does not support encrypted Matrix rooms, external WeChat customer groups, or message recall.
 
+### Parenbot (standalone Matrix bot)
+
+`matrix-parenbot` is a lightweight standalone Rust Matrix bot using the Client-Server `/sync` API (unencrypted rooms). Build its image from the `matrix-parenbot` repository:
+
+```sh
+docker build -t matrix-parenbot:local /path/to/matrix-parenbot
+```
+
+Create its data directory, copy `config.example.toml` from `matrix-parenbot` to `$PARENBOT_DATA_DIR/config.toml`, and set the host user that owns it:
+
+```sh
+install -d -m 700 "$HOME/matrix-bridge-data/parenbot"
+export PARENBOT_DATA_DIR="$HOME/matrix-bridge-data/parenbot"
+export PARENBOT_UID="$(id -u)" PARENBOT_GID="$(id -g)"
+```
+
+No homeserver application-service registration is required; configure a regular Matrix bot account in `config.toml` and invite it to rooms.
+
 ## Operate
 
 From the repository root, after configuration and registration, select any combination of profiles:
@@ -97,6 +116,7 @@ docker compose -f deploy/compose.yaml --profile discord up -d
 docker compose -f deploy/compose.yaml --profile telegram --profile irc up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.qq.yaml --profile qq up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.wecom.yaml --profile wecom up -d
+docker compose -f deploy/compose.yaml -f deploy/compose.parenbot.yaml --profile parenbot up -d
 ```
 
 Each command affects the selected services; include all desired profiles when reconciling the full set. After starting a bridge, check its state, then verify registration, authentication and message delivery using the [integration checks](../docs/verification.md). Compose process status alone does not establish bridge readiness. For example:
@@ -129,12 +149,16 @@ These commands only render and validate Compose configuration; they do not requi
   export WECOM_DATA_DIR=/tmp/matrix-bridge-test/wecom
   export WECOM_UID=1000
   export WECOM_GID=1000
+  export PARENBOT_DATA_DIR=/tmp/matrix-bridge-test/parenbot
+  export PARENBOT_UID=1000
+  export PARENBOT_GID=1000
   for profile in discord telegram irc; do
     docker compose -f deploy/compose.yaml --profile "$profile" config --quiet || exit
   done
   docker compose -f deploy/compose.yaml --profile discord --profile telegram --profile irc config --quiet && \
     docker compose -f deploy/compose.yaml -f deploy/compose.qq.yaml --profile qq config --quiet && \
-    docker compose -f deploy/compose.yaml -f deploy/compose.wecom.yaml --profile wecom config --quiet
+    docker compose -f deploy/compose.yaml -f deploy/compose.wecom.yaml --profile wecom config --quiet && \
+    docker compose -f deploy/compose.yaml -f deploy/compose.parenbot.yaml --profile parenbot config --quiet
 )
 ```
 

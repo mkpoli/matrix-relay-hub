@@ -1871,6 +1871,97 @@ def test_a_quote_message_prefers_its_element_and_tolerates_empty_fields(tmp_path
     store.close()
 
 
+def test_qq_reply_routes_to_quoted_configured_room_and_preserves_chain(tmp_path):
+    rooms = [
+        RoomConfig(alias="#test:example.org", label="test"),
+        RoomConfig(alias="#other:example.org", label="other"),
+    ]
+    relay, store = make_relay(tmp_path, FakeQQ(), rooms=rooms)
+    relay._incoming = ROOM
+    store.add_message("Q0", "G", OTHER, "$other_parent", "REF_OTHER", "matrix")
+
+    asyncio.run(
+        relay._on_group_message(
+            qq_group_message("first reply", msg_id="Q1", ref_idx="REF_OTHER", own_idx="REF_R1")
+        )
+    )
+    asyncio.run(
+        relay._on_group_message(
+            qq_group_message("second reply", msg_id="Q2", ref_idx="REF_R1", own_idx="REF_R2")
+        )
+    )
+
+    (room1, _, payload1), (room2, _, payload2) = relay.matrix.sent
+    assert room1 == OTHER
+    assert payload1["m.relates_to"] == {"m.in_reply_to": {"event_id": "$other_parent"}}
+    first_event_id = store.event_for_qq("Q1")
+    assert store.ref_target("G", "REF_R1") == (OTHER, first_event_id)
+    assert room2 == OTHER
+    assert payload2["m.relates_to"] == {"m.in_reply_to": {"event_id": first_event_id}}
+    store.close()
+
+
+def test_qq_reply_to_unconfigured_or_roomless_target_omits_in_reply_to(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    store.add_message("Q0", "G", "!removed:example.org", "$gone", "REF_GONE", "matrix")
+    store.add_message("Q1", "G", None, "$noroom", "REF_NOROOM", "matrix")
+
+    asyncio.run(
+        relay._on_group_message(qq_group_message("to removed", msg_id="Q2", ref_idx="REF_GONE"))
+    )
+    asyncio.run(
+        relay._on_group_message(qq_group_message("to roomless", msg_id="Q3", ref_idx="REF_NOROOM"))
+    )
+
+    (room1, _, payload1), (room2, _, payload2) = relay.matrix.sent
+    assert room1 == ROOM
+    assert "m.relates_to" not in payload1
+    assert room2 == ROOM
+    assert "m.relates_to" not in payload2
+    store.close()
+
+
+def test_qq_reply_falls_back_to_next_routable_quote_target(tmp_path):
+    rooms = [
+        RoomConfig(alias="#test:example.org", label="test"),
+        RoomConfig(alias="#other:example.org", label="other"),
+    ]
+    relay, store = make_relay(tmp_path, FakeQQ(), rooms=rooms)
+    relay._incoming = ROOM
+    store.add_message("Q0", "G", None, "$roomless", "REF_ELEM", "matrix")
+    store.add_message("Q1", "G", OTHER, "$valid", "REF_SCENE", "matrix")
+    data = qq_group_message("fallback", msg_id="Q2", ref_idx="REF_SCENE")
+    data["message_type"] = 103
+    data["msg_elements"] = [{"msg_idx": "REF_ELEM"}]
+
+    asyncio.run(relay._on_group_message(data))
+
+    ((room, _, payload),) = relay.matrix.sent
+    assert room == OTHER
+    assert payload["m.relates_to"] == {"m.in_reply_to": {"event_id": "$valid"}}
+    store.close()
+
+
+def test_qq_reply_routes_to_quoted_room_even_when_incoming_unresolved(tmp_path):
+    rooms = [
+        RoomConfig(alias="#test:example.org", label="test"),
+        RoomConfig(alias="#other:example.org", label="other"),
+    ]
+    relay, store = make_relay(tmp_path, FakeQQ(), rooms=rooms)
+    relay._incoming = None
+    store.add_message("Q0", "G", OTHER, "$other_parent", "REF_OTHER", "matrix")
+
+    asyncio.run(
+        relay._on_group_message(qq_group_message("hi", msg_id="Q1", ref_idx="REF_OTHER"))
+    )
+
+    ((room, _, payload),) = relay.matrix.sent
+    assert room == OTHER
+    assert payload["m.relates_to"] == {"m.in_reply_to": {"event_id": "$other_parent"}}
+    store.close()
+
+
 def test_a_short_qq_text_keeps_its_markup_and_one_transaction(tmp_path):
     relay, store = make_relay(tmp_path, FakeQQ())
     relay._incoming = ROOM

@@ -519,3 +519,110 @@ def test_markdown_punctuation_around_a_link_is_kept():
     assert twitter.rewrite("`https://x.com/a/status/1`") == (
         "`https://fixupx.com/a/status/1`"
     )
+
+
+def test_parse_preview_html_detects_age_restricted_and_normal_cards():
+    restricted = (
+        '<html><head>'
+        '<meta name="rating" content="adult"/>'
+        '<meta property="og:description" content="Age-restricted adult content. '
+        'This content might not be appropriate for people under 18 years old."/>'
+        '<meta property="og:image" content="https://pbs.twimg.com/profile_images/1/a.jpg"/>'
+        "</head><body></body></html>"
+    )
+    assert twitter.parse_preview_html(restricted) == twitter.PreviewStatus(
+        unpreviewable=True, age_restricted=True
+    )
+
+    normal = (
+        '<html><head>'
+        '<meta property="og:description" content="just setting up my twttr"/>'
+        "</head><body></body></html>"
+    )
+    assert twitter.parse_preview_html(normal) == twitter.PreviewStatus(
+        unpreviewable=False, age_restricted=False
+    )
+
+    media_only = (
+        '<html><head>'
+        '<meta property="og:description" content=""/>'
+        '<meta property="og:image" content="https://pbs.twimg.com/media/abc.jpg"/>'
+        "</head><body></body></html>"
+    )
+    assert twitter.parse_preview_html(media_only) == twitter.PreviewStatus(
+        unpreviewable=False, age_restricted=False
+    )
+
+    empty = (
+        '<html><head>'
+        '<meta property="og:title" content="User on X"/>'
+        '<meta property="og:image" content="https://pbs.twimg.com/profile_images/1/a.jpg"/>'
+        "</head><body></body></html>"
+    )
+    assert twitter.parse_preview_html(empty) == twitter.PreviewStatus(
+        unpreviewable=True, age_restricted=False
+    )
+
+
+def test_probe_preview_reads_head_and_fails_closed():
+    link = twitter.find("https://x.com/Alice/status/123")[0]
+    assert asyncio.run(twitter.probe_preview(None, link)) == twitter.PreviewStatus(
+        False, False
+    )
+
+    class FakeContent:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        async def iter_chunked(self, _size):
+            for chunk in self._chunks:
+                yield chunk
+
+    class FakeResponse:
+        def __init__(self, status, url, body):
+            self.status = status
+            self.url = url
+            self.content = FakeContent([body])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def __init__(self, response):
+            self._response = response
+            self.headers = None
+
+        def get(self, url, *, headers=None, timeout=None, allow_redirects=True):
+            self.headers = headers
+            return self._response
+
+    age_html = (
+        b'<html><head><meta name="rating" content="adult"/></head><body>rest</body></html>'
+    )
+    session = FakeSession(FakeResponse(200, "https://x.com/Alice/status/123", age_html))
+    assert asyncio.run(twitter.probe_preview(session, link)) == twitter.PreviewStatus(
+        unpreviewable=True, age_restricted=True
+    )
+    assert "Discordbot" in session.headers["User-Agent"]
+
+    # Redirect off x.com or non-200 fails closed.
+    off_host = FakeSession(FakeResponse(200, "https://evil.example/x", age_html))
+    assert asyncio.run(twitter.probe_preview(off_host, link)) == twitter.PreviewStatus(
+        False, False
+    )
+    err_resp = FakeSession(FakeResponse(429, "https://x.com/Alice/status/123", b""))
+    assert asyncio.run(twitter.probe_preview(err_resp, link)) == twitter.PreviewStatus(
+        False, False
+    )
+
+
+def test_format_matrix_post_omits_fixup_url_and_marks_age_restricted():
+    link = twitter.find("https://x.com/2SC1815J/status/2116527795329495151")[0]
+    post = twitter.parse(TWEET, link)
+    text = twitter.format_matrix_post(post, age_restricted=True)
+    assert "[age-restricted]" in text
+    assert "そあん v2.0 の処理について。" in text
+    assert "fixupx.com" not in text

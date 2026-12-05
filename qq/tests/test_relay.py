@@ -5041,3 +5041,154 @@ def test_qq_attachment_converts_animated_webp_and_apng_to_gif_for_discord(tmp_pa
     assert relay.matrix.sent[2][2]["info"]["w"] == 64
     assert relay.matrix.sent[2][2]["info"]["h"] == 64
     store.close()
+
+
+def test_unpreviewable_x_post_expands_to_matrix_with_spoiler(tmp_path, monkeypatch):
+    from qq_bridge import twitter
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    uploaded = []
+
+    async def fake_upload(data, content_type, filename, user_id):
+        uploaded.append((data, content_type, filename, user_id))
+        return f"mxc://example.org/{filename}"
+
+    relay.matrix.upload = fake_upload
+
+    async def fake_fetch(session, link):
+        return _photo_post()
+
+    async def fake_probe(session, link):
+        return twitter.PreviewStatus(unpreviewable=True, age_restricted=True)
+
+    async def fake_download(session, attachment):
+        return b"\x89PNG\r\n\x1a\n" + b"0" * 16, "image/png"
+
+    async def fake_prepare(data, msgtype, mimetype, filename, **kwargs):
+        from qq_bridge.fit import Prepared
+
+        return Prepared(data, filename, 1)
+
+    monkeypatch.setattr("qq_bridge.relay.twitter.fetch", fake_fetch)
+    monkeypatch.setattr("qq_bridge.relay.twitter.probe_preview", fake_probe)
+    monkeypatch.setattr("qq_bridge.relay.twitter.download", fake_download)
+    monkeypatch.setattr("qq_bridge.relay.prepare", fake_prepare)
+
+    ev = text_event(body="see https://x.com/Alice/status/123")
+    ev["event_id"] = "$ev_x1"
+    asyncio.run(relay.handle_matrix_event(ev))
+    job = relay._twitter.get_nowait()
+    assert job["room_id"] == ROOM
+    assert job["matrix_event_id"] == "$ev_x1"
+
+    asyncio.run(relay._expand_tweet(job))
+    # Text + spoiler image posted to Matrix replying to $ev_x1.
+    assert len(relay.matrix.sent) == 2
+    text_room, text_user, text_content = relay.matrix.sent[0]
+    assert text_room == ROOM
+    assert text_user == relay.bot_mxid
+    assert text_content["msgtype"] == "m.text"
+    assert "[age-restricted]" in text_content["body"]
+    assert "fixupx.com" not in text_content["body"]
+    assert text_content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$ev_x1"}}
+
+    media_room, media_user, media_content = relay.matrix.sent[1]
+    assert media_room == ROOM
+    assert media_user == relay.bot_mxid
+    assert media_content["msgtype"] == "m.image"
+    assert media_content["filename"] == "SPOILER_tweet.png"
+    assert media_content["m.spoiler"] is True
+    assert media_content["page.codeberg.everypizza.msc4193.spoiler"] is True
+    assert media_content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$ev_x1"}}
+    assert uploaded[0][2] == "SPOILER_tweet.png"
+
+    # Repeating the job does not duplicate the Matrix expansion.
+    asyncio.run(relay._expand_tweet(job))
+    assert len(relay.matrix.sent) == 2
+    store.close()
+
+
+def test_previewable_x_post_does_not_expand_to_matrix(tmp_path, monkeypatch):
+    from qq_bridge import twitter
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+
+    async def fake_fetch(session, link):
+        return _tweet_post(link.status)
+
+    async def fake_probe(session, link):
+        return twitter.PreviewStatus(unpreviewable=False, age_restricted=False)
+
+    monkeypatch.setattr("qq_bridge.relay.twitter.fetch", fake_fetch)
+    monkeypatch.setattr("qq_bridge.relay.twitter.probe_preview", fake_probe)
+
+    ev = text_event(body="see https://x.com/Alice/status/123")
+    ev["event_id"] = "$ev_x2"
+    asyncio.run(relay.handle_matrix_event(ev))
+    job = relay._twitter.get_nowait()
+    asyncio.run(relay._expand_tweet(job))
+    assert len(qq.sent) == 1
+    assert relay.matrix.sent == []
+    store.close()
+
+
+def test_unpreviewable_non_adult_x_post_from_qq_expands_without_spoiler(
+    tmp_path, monkeypatch
+):
+    from qq_bridge import twitter
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    async def fake_upload(data, content_type, filename, user_id):
+        return f"mxc://example.org/{filename}"
+
+    relay.matrix.upload = fake_upload
+
+    async def fake_fetch(session, link):
+        return _photo_post()
+
+    async def fake_probe(session, link):
+        return twitter.PreviewStatus(unpreviewable=True, age_restricted=False)
+
+    async def fake_download(session, attachment):
+        return b"\x89PNG\r\n\x1a\n" + b"0" * 16, "image/png"
+
+    async def fake_prepare(data, msgtype, mimetype, filename, **kwargs):
+        from qq_bridge.fit import Prepared
+
+        return Prepared(data, filename, 1)
+
+    monkeypatch.setattr("qq_bridge.relay.twitter.fetch", fake_fetch)
+    monkeypatch.setattr("qq_bridge.relay.twitter.probe_preview", fake_probe)
+    monkeypatch.setattr("qq_bridge.relay.twitter.download", fake_download)
+    monkeypatch.setattr("qq_bridge.relay.prepare", fake_prepare)
+
+    asyncio.run(
+        relay._on_group_message(
+            {
+                "group_openid": "G",
+                "id": "Q9",
+                "author": {"member_openid": "m1", "username": "Bob"},
+                "content": "see https://x.com/Alice/status/123",
+            }
+        )
+    )
+    job = relay._twitter.get_nowait()
+    assert job["room_id"] == ROOM
+    assert job["matrix_event_id"] is not None
+    bridged_event_id = job["matrix_event_id"]
+
+    before = len(relay.matrix.sent)
+    asyncio.run(relay._expand_tweet(job))
+    added = relay.matrix.sent[before:]
+    assert len(added) == 2
+    assert added[0][2]["m.relates_to"] == {
+        "m.in_reply_to": {"event_id": bridged_event_id}
+    }
+    assert added[1][2]["filename"] == "tweet.png"
+    assert "m.spoiler" not in added[1][2]
+    store.close()

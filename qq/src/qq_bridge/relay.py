@@ -869,6 +869,8 @@ class Relay:
                         "group": self.cfg.qq.group,
                         "link": links[0],
                         "reply_id": None,
+                        "room_id": room_id,
+                        "matrix_event_id": event_id,
                     }
                 )
         elif msgtype in QQ_FILE_TYPES:
@@ -2208,6 +2210,8 @@ class Relay:
                         "group": group,
                         "link": links[0],
                         "reply_id": qq_id or None,
+                        "room_id": room_id,
+                        "matrix_event_id": sent[0] if sent else None,
                     }
                 )
 
@@ -2229,17 +2233,112 @@ class Relay:
         """Expand one link; False asks the pending-event retry to keep it."""
         link: twitter.Link = job["link"]
         group = job["group"]
-        if self.store.tweet_recent(group, link.status, 600):
+        room_id = job.get("room_id")
+        matrix_key = f"matrix:{room_id}" if room_id else None
+        qq_recent = self.store.tweet_recent(group, link.status, 600)
+        matrix_recent = bool(
+            matrix_key and self.store.tweet_recent(matrix_key, link.status, 600)
+        )
+        if qq_recent and (matrix_key is None or matrix_recent):
             log.debug("tweet %s was expanded recently", link.status)
             return True
         post = await twitter.fetch(self.matrix.session, link)
         if post is None:
             # A deleted or protected post will not appear on a retry either.
             return True
-        delivered = await self._send_tweet_post(post, group, job.get("reply_id"))
-        if delivered:
-            self.store.mark_tweet(group, link.status)
+        delivered = True
+        if not qq_recent:
+            delivered = await self._send_tweet_post(post, group, job.get("reply_id"))
+            if delivered:
+                self.store.mark_tweet(group, link.status)
+        if matrix_key and not matrix_recent:
+            preview = await twitter.probe_preview(self.matrix.session, link)
+            if preview.unpreviewable:
+                matrix_ok = await self._send_tweet_matrix(
+                    post,
+                    room_id,
+                    job.get("matrix_event_id"),
+                    spoiler=preview.age_restricted or post.sensitive,
+                    age_restricted=preview.age_restricted,
+                )
+                if matrix_ok:
+                    self.store.mark_tweet(matrix_key, link.status)
         return delivered
+
+    async def _send_tweet_matrix(
+        self,
+        post: twitter.Post,
+        room_id: str,
+        reply_event_id: str | None = None,
+        *,
+        spoiler: bool = False,
+        age_restricted: bool = False,
+    ) -> bool:
+        """Relay an X post to Matrix when Discord's own preview lacks content."""
+        content: dict = {
+            "msgtype": "m.text",
+            "body": twitter.format_matrix_post(post, age_restricted=age_restricted),
+        }
+        if reply_event_id:
+            content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_event_id}}
+        try:
+            await self.matrix.send_message(room_id, self.bot_mxid, content)
+        except (MatrixError, aiohttp.ClientError) as exc:
+            log.warning(
+                "cannot send expanded tweet %s to Matrix %s: %s",
+                post.link.status,
+                room_id,
+                exc,
+            )
+            return False
+        log.info("expanded unpreviewable tweet %s for Matrix %s", post.link.status, room_id)
+        for attachment in twitter.attachments(post):
+            downloaded = await twitter.download(self.matrix.session, attachment)
+            if downloaded is None:
+                continue
+            data, content_type = downloaded
+            if attachment.kind == "image":
+                msgtype = "m.image"
+                mimetype = content_type
+                suffix = {
+                    "image/jpeg": ".jpg",
+                    "image/png": ".png",
+                    "image/webp": ".webp",
+                    "image/gif": ".gif",
+                }.get(content_type, ".jpg")
+                filename = f"tweet{suffix}"
+            else:
+                msgtype = "m.video"
+                mimetype = "video/mp4"
+                filename = "tweet.mp4"
+            if spoiler:
+                filename = f"SPOILER_{filename}"
+            try:
+                mxc = await self.matrix.upload(data, mimetype, filename, self.bot_mxid)
+                media_content: dict = {
+                    "msgtype": msgtype,
+                    "body": filename,
+                    "filename": filename,
+                    "url": mxc,
+                    "info": {"mimetype": mimetype, "size": len(data)},
+                }
+                if spoiler:
+                    media_content["m.spoiler"] = True
+                    media_content["page.codeberg.everypizza.msc4193.spoiler"] = True
+                if reply_event_id:
+                    media_content["m.relates_to"] = {
+                        "m.in_reply_to": {"event_id": reply_event_id}
+                    }
+                await self.matrix.send_message(room_id, self.bot_mxid, media_content)
+            except (MatrixError, aiohttp.ClientError) as exc:
+                log.warning(
+                    "cannot upload expanded tweet %s %s to Matrix %s: %s",
+                    post.link.status,
+                    attachment.kind,
+                    room_id,
+                    exc,
+                )
+        return True
 
     async def _send_tweet_post(
         self, post: twitter.Post, group: str, reply_id: str | None = None

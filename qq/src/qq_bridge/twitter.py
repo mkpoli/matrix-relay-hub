@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import email.utils
+from html.parser import HTMLParser
 import logging
 import re
 import urllib.parse
@@ -27,7 +28,17 @@ log = logging.getLogger(__name__)
 
 API_ROOT = "https://api.fxtwitter.com"
 FIXUP_ROOT = "https://fixupx.com"
+X_ROOT = "https://x.com"
 USER_AGENT = "matrix-relay-hub-qq/1 (+https://github.com/mkpoli/matrix-relay-hub)"
+DISCORD_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+MAX_PREVIEW_HTML = 256 * 1024
+PREVIEW_MEDIA_PREFIXES = (
+    "/media/",
+    "/ext_tw_video_thumb/",
+    "/amplify_video_thumb/",
+    "/tweet_video_thumb/",
+)
+AGE_RESTRICTED_MARKERS = ("age-restricted adult content",)
 # QQ groups show Asia/Shanghai time, and the bridge's backfill uses it too.
 # Shanghai has kept UTC+8 since 1991, so a fixed offset needs no tzdata.
 SHANGHAI = datetime.timezone(datetime.timedelta(hours=8), "Asia/Shanghai")
@@ -69,6 +80,18 @@ class Link:
     @property
     def fixup_url(self) -> str:
         return f"{FIXUP_ROOT}/{self.handle}/status/{self.status}"
+
+    @property
+    def x_url(self) -> str:
+        return f"{X_ROOT}/{self.handle}/status/{self.status}"
+
+
+@dataclass(frozen=True)
+class PreviewStatus:
+    """Whether Discord's own X preview lacks post content, and whether X marked it adult."""
+
+    unpreviewable: bool
+    age_restricted: bool = False
 
 
 @dataclass(frozen=True)
@@ -420,6 +443,113 @@ def format_post(post: Post) -> str:
         lines.extend(("", "Poll: " + " · ".join(post.poll)))
     lines.extend(("", post.link.fixup_url))
     return "\n".join(lines).strip()
+
+
+def format_matrix_post(post: Post, *, age_restricted: bool = False) -> str:
+    """The Matrix/Discord fallback for an X post whose native preview is empty."""
+    head = f"[Twitter] {post.name} (@{post.handle})"
+    when = local_time(post.created)
+    if when:
+        head += f" · {when}"
+    lines = [head]
+    if post.replying_to:
+        lines.append(f"Replying to @{post.replying_to}")
+    if post.sensitive:
+        lines.append("[sensitive]")
+    elif age_restricted:
+        lines.append("[age-restricted]")
+    lines.append("")
+    lines.append(post.text or "[media only]")
+    if post.quote:
+        quote = f"Quoting {post.quote.name} (@{post.quote.handle})"
+        if post.quote.text:
+            quote += f": {post.quote.text}"
+        lines.extend(("", quote))
+    if post.poll:
+        lines.extend(("", "Poll: " + " · ".join(post.poll)))
+    return "\n".join(lines).strip()
+
+
+class _MetaParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta: dict[str, str] = {}
+        self.in_head = True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self.in_head or tag.lower() != "meta":
+            return
+        values = {k.lower(): (v or "") for k, v in attrs}
+        key = (values.get("property") or values.get("name") or "").strip().lower()
+        content = values.get("content")
+        if key and content is not None and key not in self.meta:
+            self.meta[key] = content
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "head":
+            self.in_head = False
+
+
+def _has_preview_media(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.hostname not in IMAGE_HOSTS:
+        return False
+    return any(parts.path.startswith(prefix) for prefix in PREVIEW_MEDIA_PREFIXES)
+
+
+def parse_preview_html(html_text: str) -> PreviewStatus:
+    """Inspect X's Discordbot HTML head to tell if Discord gets an empty/blocked card."""
+    parser = _MetaParser()
+    parser.feed(html_text)
+    meta = parser.meta
+    rating = meta.get("rating", "").strip().lower()
+    description = (
+        meta.get("og:description") or meta.get("twitter:description") or ""
+    ).strip()
+    desc_lower = description.lower()
+    if rating == "adult" or any(marker in desc_lower for marker in AGE_RESTRICTED_MARKERS):
+        return PreviewStatus(unpreviewable=True, age_restricted=True)
+    if description:
+        return PreviewStatus(unpreviewable=False, age_restricted=False)
+    image = (meta.get("og:image") or meta.get("twitter:image") or "").strip()
+    if _has_preview_media(image):
+        return PreviewStatus(unpreviewable=False, age_restricted=False)
+    return PreviewStatus(unpreviewable=True, age_restricted=False)
+
+
+async def probe_preview(
+    session: aiohttp.ClientSession | None, link: Link
+) -> PreviewStatus:
+    """Probe X as Discordbot to detect age-restricted or empty native embeds."""
+    if session is None:
+        return PreviewStatus(False, False)
+    headers = {"User-Agent": DISCORD_USER_AGENT, "Accept": "text/html"}
+    try:
+        async with session.get(
+            link.x_url, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=True
+        ) as response:
+            if response.status != 200:
+                log.debug("X preview probe returned %s for %s", response.status, link.status)
+                return PreviewStatus(False, False)
+            raw_url = getattr(response, "url", None)
+            host = urllib.parse.urlsplit(str(raw_url)).hostname if raw_url else None
+            if host is None or host.lower() not in LINK_HOSTS:
+                return PreviewStatus(False, False)
+            data = bytearray()
+            async for piece in response.content.iter_chunked(1 << 14):
+                data += piece
+                if b"</head>" in data.lower() or len(data) >= MAX_PREVIEW_HTML:
+                    break
+            html_text = bytes(data[:MAX_PREVIEW_HTML]).decode("utf-8", errors="replace")
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        log.debug("cannot probe X preview for %s: %s", link.status, exc)
+        return PreviewStatus(False, False)
+    return parse_preview_html(html_text)
 
 
 async def _content_length(session: aiohttp.ClientSession, url: str) -> int | None:

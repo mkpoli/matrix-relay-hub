@@ -2263,6 +2263,8 @@ class Relay:
                 )
                 if matrix_ok:
                     self.store.mark_tweet(matrix_key, link.status)
+                else:
+                    delivered = False
         return delivered
 
     async def _send_tweet_matrix(

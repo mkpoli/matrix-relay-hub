@@ -579,9 +579,10 @@ def test_probe_preview_reads_head_and_fails_closed():
                 yield chunk
 
     class FakeResponse:
-        def __init__(self, status, url, body):
+        def __init__(self, status, url, body, headers=None):
             self.status = status
             self.url = url
+            self.headers = headers or {}
             self.content = FakeContent([body])
 
         async def __aenter__(self):
@@ -591,13 +592,13 @@ def test_probe_preview_reads_head_and_fails_closed():
             return False
 
     class FakeSession:
-        def __init__(self, response):
-            self._response = response
-            self.headers = None
+        def __init__(self, responses):
+            self._responses = list(responses) if isinstance(responses, list) else [responses]
+            self.calls = []
 
         def get(self, url, *, headers=None, timeout=None, allow_redirects=True):
-            self.headers = headers
-            return self._response
+            self.calls.append((url, headers, allow_redirects))
+            return self._responses.pop(0)
 
     age_html = (
         b'<html><head><meta name="rating" content="adult"/></head><body>rest</body></html>'
@@ -606,13 +607,41 @@ def test_probe_preview_reads_head_and_fails_closed():
     assert asyncio.run(twitter.probe_preview(session, link)) == twitter.PreviewStatus(
         unpreviewable=True, age_restricted=True
     )
-    assert "Discordbot" in session.headers["User-Agent"]
+    assert "Discordbot" in session.calls[0][1]["User-Agent"]
+    assert session.calls[0][2] is False
 
-    # Redirect off x.com or non-200 fails closed.
-    off_host = FakeSession(FakeResponse(200, "https://evil.example/x", age_html))
-    assert asyncio.run(twitter.probe_preview(off_host, link)) == twitter.PreviewStatus(
-        False, False
+    # Same-host redirect is followed; off-host redirect is blocked BEFORE requesting it.
+    same_host = FakeSession(
+        [
+            FakeResponse(
+                302,
+                "https://x.com/Alice/status/123",
+                b"",
+                headers={"location": "https://mobile.x.com/Alice/status/123"},
+            ),
+            FakeResponse(200, "https://mobile.x.com/Alice/status/123", age_html),
+        ]
     )
+    assert asyncio.run(twitter.probe_preview(same_host, link)) == twitter.PreviewStatus(
+        unpreviewable=True, age_restricted=True
+    )
+    assert len(same_host.calls) == 2
+
+    off_host_redirect = FakeSession(
+        [
+            FakeResponse(
+                302,
+                "https://x.com/Alice/status/123",
+                b"",
+                headers={"location": "https://evil.example/internal"},
+            )
+        ]
+    )
+    assert asyncio.run(
+        twitter.probe_preview(off_host_redirect, link)
+    ) == twitter.PreviewStatus(False, False)
+    assert len(off_host_redirect.calls) == 1
+
     err_resp = FakeSession(FakeResponse(429, "https://x.com/Alice/status/123", b""))
     assert asyncio.run(twitter.probe_preview(err_resp, link)) == twitter.PreviewStatus(
         False, False

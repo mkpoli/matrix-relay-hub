@@ -529,27 +529,55 @@ async def probe_preview(
     if session is None:
         return PreviewStatus(False, False)
     headers = {"User-Agent": DISCORD_USER_AGENT, "Accept": "text/html"}
+    url = link.x_url
     try:
-        async with session.get(
-            link.x_url, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=True
-        ) as response:
-            if response.status != 200:
-                log.debug("X preview probe returned %s for %s", response.status, link.status)
-                return PreviewStatus(False, False)
-            raw_url = getattr(response, "url", None)
-            host = urllib.parse.urlsplit(str(raw_url)).hostname if raw_url else None
-            if host is None or host.lower() not in LINK_HOSTS:
-                return PreviewStatus(False, False)
-            data = bytearray()
-            async for piece in response.content.iter_chunked(1 << 14):
-                data += piece
-                if b"</head>" in data.lower() or len(data) >= MAX_PREVIEW_HTML:
-                    break
-            html_text = bytes(data[:MAX_PREVIEW_HTML]).decode("utf-8", errors="replace")
+        for _ in range(4):
+            async with session.get(
+                url, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=False
+            ) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location", "").strip()
+                    if not location:
+                        return PreviewStatus(False, False)
+                    next_url = urllib.parse.urljoin(url, location)
+                    parsed = urllib.parse.urlsplit(next_url)
+                    if (
+                        parsed.scheme != "https"
+                        or parsed.hostname is None
+                        or parsed.hostname.lower() not in LINK_HOSTS
+                    ):
+                        log.debug(
+                            "X preview probe blocked redirect for %s to %s",
+                            link.status,
+                            parsed.hostname,
+                        )
+                        return PreviewStatus(False, False)
+                    url = next_url
+                    continue
+                if response.status != 200:
+                    log.debug(
+                        "X preview probe returned %s for %s",
+                        response.status,
+                        link.status,
+                    )
+                    return PreviewStatus(False, False)
+                raw_url = getattr(response, "url", None)
+                host = urllib.parse.urlsplit(str(raw_url)).hostname if raw_url else None
+                if host is None or host.lower() not in LINK_HOSTS:
+                    return PreviewStatus(False, False)
+                data = bytearray()
+                async for piece in response.content.iter_chunked(1 << 14):
+                    data += piece
+                    if b"</head>" in data.lower() or len(data) >= MAX_PREVIEW_HTML:
+                        break
+                html_text = bytes(data[:MAX_PREVIEW_HTML]).decode(
+                    "utf-8", errors="replace"
+                )
+                return parse_preview_html(html_text)
+        return PreviewStatus(False, False)
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
         log.debug("cannot probe X preview for %s: %s", link.status, exc)
         return PreviewStatus(False, False)
-    return parse_preview_html(html_text)
 
 
 async def _content_length(session: aiohttp.ClientSession, url: str) -> int | None:

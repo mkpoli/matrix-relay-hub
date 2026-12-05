@@ -5192,3 +5192,48 @@ def test_unpreviewable_non_adult_x_post_from_qq_expands_without_spoiler(
     assert added[1][2]["filename"] == "tweet.png"
     assert "m.spoiler" not in added[1][2]
     store.close()
+
+
+def test_matrix_tweet_expansion_failure_retries_without_repeating_qq(
+    tmp_path, monkeypatch
+):
+    from qq_bridge import twitter
+    from qq_bridge.matrix import MatrixError
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    fail_once = [True]
+    orig_send = relay.matrix.send_message
+
+    async def flaky_send(room_id, user_id, content):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise MatrixError(502, "bad gateway")
+        return await orig_send(room_id, user_id, content)
+
+    relay.matrix.send_message = flaky_send
+
+    async def fake_fetch(session, link):
+        return _tweet_post(link.status)
+
+    async def fake_probe(session, link):
+        return twitter.PreviewStatus(unpreviewable=True, age_restricted=True)
+
+    monkeypatch.setattr("qq_bridge.relay.twitter.fetch", fake_fetch)
+    monkeypatch.setattr("qq_bridge.relay.twitter.probe_preview", fake_probe)
+
+    ev = text_event(body="see https://x.com/Alice/status/123")
+    ev["event_id"] = "$ev_retry"
+    asyncio.run(relay.handle_matrix_event(ev))
+    job = relay._twitter.get_nowait()
+
+    # First attempt: QQ succeeds, Matrix fails -> returns False so job retries.
+    assert asyncio.run(relay._expand_tweet(job)) is False
+    assert len(qq.sent) == 1
+    assert relay.matrix.sent == []
+
+    # Second attempt: QQ is skipped (already marked), Matrix succeeds -> returns True.
+    assert asyncio.run(relay._expand_tweet(job)) is True
+    assert len(qq.sent) == 1
+    assert len(relay.matrix.sent) == 1
+    store.close()

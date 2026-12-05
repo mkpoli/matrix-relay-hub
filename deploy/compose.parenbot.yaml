@@ -1,0 +1,14 @@
+services:
+  parenbot:
+    profiles: [parenbot]
+    image: ${PARENBOT_IMAGE:-matrix-parenbot:local}
+    user: "${PARENBOT_UID:?Set PARENBOT_UID to the data directory owner}:${PARENBOT_GID:?Set PARENBOT_GID to the data directory group}"
+    networks:
+      matrix:
+        aliases: ["${PARENBOT_NETWORK_ALIAS:-matrix-relay-parenbot}"]
+    volumes:
+      - type: bind
+        source: ${PARENBOT_DATA_DIR:-/var/empty/matrix-relay-hub/parenbot}
+        target: /data
+        bind:
+          create_host_path: false

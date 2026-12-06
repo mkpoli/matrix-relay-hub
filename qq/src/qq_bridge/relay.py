@@ -1377,7 +1377,7 @@ class Relay:
         return bool((limiter and limiter.exhausted()) or self._global.exhausted())
 
     async def _wait_limits(self, group: str) -> bool:
-        limiter = self._group_limiters.setdefault(group, RateLimiter(20, 1000))
+        limiter = self._group_limiters.setdefault(group, RateLimiter(20, self.cfg.qq.group_per_day))
         if not await limiter.acquire():
             log.warning("daily QQ message quota for %s is used up", group)
             return False

@@ -35,6 +35,7 @@ class QQConfig:
     incoming: str
     api_base: str = "https://api.bot.qq.com"
     intents: int = 1 << 25
+    group_per_day: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -96,6 +97,10 @@ def load(path: str | Path) -> Config:
     qq_raw = raw.get("qq")
     if not isinstance(qq_raw, dict):
         raise ConfigError("missing [qq] section")
+    group_per_day_raw = qq_raw.get("group_per_day")
+    if group_per_day_raw is not None:
+        if isinstance(group_per_day_raw, bool) or not isinstance(group_per_day_raw, int) or group_per_day_raw <= 0:
+            raise ConfigError("qq.group_per_day must be a positive integer")
     qq = QQConfig(
         app_id=qq_raw.get("app_id", ""),
         app_secret=qq_raw.get("app_secret", ""),
@@ -103,6 +108,7 @@ def load(path: str | Path) -> Config:
         incoming=_require(qq_raw, "incoming", "qq"),
         api_base=qq_raw.get("api_base", "https://api.bot.qq.com").rstrip("/"),
         intents=int(qq_raw.get("intents", 1 << 25)),
+        group_per_day=group_per_day_raw,
     )
     if not qq.incoming.startswith("#"):
         raise ConfigError("qq.incoming must be a room alias")

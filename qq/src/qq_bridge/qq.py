@@ -17,8 +17,8 @@ from .config import QQConfig
 log = logging.getLogger(__name__)
 
 RATE_LIMIT_CODES = {1100100, 304044, 304045, 304046, 304047, 304048, 304049, 304050}
-# Retryable chunked-upload business error codes (40093001: upload failed, 850027: timeout).
-RETRYABLE_UPLOAD_CODES = {40093001, 850027}
+# Retryable chunked-upload business error codes (40093001: upload failed, 850012: bdh need retry, 850027: timeout).
+RETRYABLE_UPLOAD_CODES = {40093001, 850012, 850027}
 TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=20)
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60)
@@ -251,18 +251,26 @@ class QQClient:
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
                         raise
-        response = await self.request(
-            "POST",
-            f"/v2/groups/{group_openid}/files",
-            json={
-                "file_type": file_type,
-                "file_name": filename,
-                "upload_id": upload_id,
-                "srv_send_msg": False,
-            },
-            timeout=UPLOAD_TIMEOUT,
-        )
-        return response["file_info"]
+        for attempt in range(5):
+            try:
+                response = await self.request(
+                    "POST",
+                    f"/v2/groups/{group_openid}/files",
+                    json={
+                        "file_type": file_type,
+                        "file_name": filename,
+                        "upload_id": upload_id,
+                        "srv_send_msg": False,
+                    },
+                    timeout=UPLOAD_TIMEOUT,
+                )
+                return response["file_info"]
+            except QQError as exc:
+                if exc.retryable and attempt < 4:
+                    await asyncio.sleep(1.0 * (2**attempt))
+                    continue
+                raise
+        raise AssertionError("unreachable")
 
     async def send_group_media(
         self,

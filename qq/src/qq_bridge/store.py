@@ -289,6 +289,14 @@ class Store:
             (event_id,),
         ).fetchall()
 
+    def last_group_message(self, group_openid: str) -> tuple[str, str | None] | None:
+        """Return `(direction, event_id)` for the most recent stored message in `group_openid`."""
+        row = self.conn.execute(
+            "SELECT direction, event_id FROM messages WHERE group_openid = ? ORDER BY rowid DESC LIMIT 1",
+            (group_openid,),
+        ).fetchone()
+        return (row["direction"], row["event_id"]) if row else None
+
     def forget_messages(self, qq_ids: list[str]) -> None:
         self.conn.executemany("DELETE FROM messages WHERE qq_id = ?", [(qq_id,) for qq_id in qq_ids])
 

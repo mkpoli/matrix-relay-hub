@@ -1436,8 +1436,10 @@ class Relay:
                         self._retry_later(job)
                     return False
                 self._remember_sent(job["group"], job["room"], job["event_id"], response)
-                if event_id:
+                if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id
+                else:
+                    self._last_sent_event = ""
                 log.info("sent to QQ group %s: %s", job["group"], response.get("id"))
                 return True
 
@@ -1555,6 +1557,15 @@ class Relay:
             log.exception("failed to re-encode media for QQ")
             return UNREADABLE
 
+    def _event_interleaved(self, group: str, event_id: str) -> bool:
+        """Return True when another message appeared in `group` after `event_id`."""
+        if not event_id:
+            return False
+        if self._last_sent_event is not None:
+            return self._last_sent_event != event_id
+        last = self.store.last_group_message(group)
+        return last is not None and (last[0] != "matrix" or last[1] != event_id)
+
     async def _deliver_media(self, job: dict, result: Prepared | str) -> None:
         event_id = job.get("event_id") or ""
         media_index = int(job.get("media_index") or 0)
@@ -1588,24 +1599,24 @@ class Relay:
 
         skip_label = bool(job.get("skip_label"))
         skip_labels = int(job.get("skip_labels") or 0)
-        # If a slow custom emoji crossed MEDIA_WAIT and another event sent in
-        # between, restore speaker attribution so it never lands under another
-        # speaker's message.
+        restored_attribution = False
+        # If a media retry or slow custom emoji lands after another message in
+        # the QQ group, restore speaker attribution so it never appears under
+        # another speaker's message.
         if (
             skip_label
-            and job.get("custom_emoji")
             and not job.get("reaction")
-            and self._last_sent_event
-            and event_id
-            and self._last_sent_event != event_id
+            and self._event_interleaved(job["group"], event_id)
         ):
             skip_label = False
             skip_labels = 0
+            restored_attribution = True
         custom_caption = job.get("caption")
         fallback_text = job.get("fallback_text")
         media_caption = ""
         if (
             not skip_label
+            and not restored_attribution
             and custom_caption is None
             and not job.get("sticker")
             and not job.get("custom_emoji")
@@ -1916,8 +1927,7 @@ class Relay:
 
         assert response is not None
         self._remember_sent(job["group"], job["room"], job["event_id"], response)
-        if event_id:
-            self._last_sent_event = event_id
+        self._last_sent_event = event_id or ""
         mark_media_done()
         log.info("sent media to QQ group %s: %s", job["group"], response.get("id"))
 
@@ -2012,6 +2022,7 @@ class Relay:
         member_id = author.get("member_openid") or author.get("id")
         if not member_id:
             return
+        self._last_sent_event = ""
         name = author.get("username") or str(member_id)[:8]
         self.store.set_member(group, member_id, name, author.get("member_role"))
         content = str(data.get("content") or "")
@@ -2379,6 +2390,7 @@ class Relay:
             else:
                 return delivered
             delivered = True
+            self._last_sent_event = ""
             if reply_id:
                 seq += 1
         if not delivered:

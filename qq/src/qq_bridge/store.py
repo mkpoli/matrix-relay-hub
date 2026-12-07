@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS tweets (
     PRIMARY KEY (group_openid, status_id)
 );
 
+CREATE TABLE IF NOT EXISTS og_previews (
+    group_openid TEXT NOT NULL,
+    url_key TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (group_openid, url_key)
+);
+
 CREATE TABLE IF NOT EXISTS media_progress (
     event_id TEXT PRIMARY KEY,
     labels_sent INTEGER NOT NULL DEFAULT 0,
@@ -467,6 +474,27 @@ class Store:
             ON CONFLICT(group_openid, status_id) DO UPDATE SET ts = excluded.ts
             """,
             (group_openid, status_id, now),
+        )
+
+    # -- Open Graph previews ----------------------------------------------
+
+    def og_recent(self, group_openid: str, url_key: str, seconds: int) -> bool:
+        """Whether this group already got an OG preview for `url_key` within `seconds`."""
+        row = self.conn.execute(
+            "SELECT 1 FROM og_previews WHERE group_openid = ? AND url_key = ? AND ts >= ?",
+            (group_openid, url_key, int(time.time()) - seconds),
+        ).fetchone()
+        return row is not None
+
+    def mark_og(self, group_openid: str, url_key: str) -> None:
+        now = int(time.time())
+        self.conn.execute("DELETE FROM og_previews WHERE ts < ?", (now - 86_400,))
+        self.conn.execute(
+            """
+            INSERT INTO og_previews(group_openid, url_key, ts) VALUES(?, ?, ?)
+            ON CONFLICT(group_openid, url_key) DO UPDATE SET ts = excluded.ts
+            """,
+            (group_openid, url_key, now),
         )
 
     # -- transactions -----------------------------------------------------

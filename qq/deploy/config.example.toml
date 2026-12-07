@@ -30,3 +30,10 @@ label = "welcome"
 # Expand X/Twitter links into the post's text and pictures. When false, links
 # are relayed unchanged.
 enabled = true
+
+[og]
+# Generate Open Graph link previews (summary + og:image) for QQ only.
+enabled = true
+# Optional domain filters (match exact host or subdomains).
+# allow_domains = ["example.org"]
+# deny_domains = ["internal.example.org"]

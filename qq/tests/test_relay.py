@@ -1,6 +1,6 @@
 import asyncio
 
-from qq_bridge.config import Config, MatrixConfig, QQConfig, RoomConfig
+from qq_bridge.config import Config, MatrixConfig, OGConfig, QQConfig, RoomConfig
 from qq_bridge.formatting import chunk
 from qq_bridge.qq import QQError
 from qq_bridge.relay import Relay
@@ -128,7 +128,9 @@ class FakeMatrix:
         return "mxc://example.org/upload"
 
 
-def make_relay(tmp_path, qq, rooms=None, *, relay_reactions=True, twitter=True):
+def make_relay(
+    tmp_path, qq, rooms=None, *, relay_reactions=True, twitter=True, og_cfg=None
+):
     rooms = rooms or (RoomConfig(alias="#in:example.org", label="in"),)
     cfg = Config(
         matrix=MatrixConfig(
@@ -145,6 +147,7 @@ def make_relay(tmp_path, qq, rooms=None, *, relay_reactions=True, twitter=True):
         state_path=tmp_path / "state.sqlite3",
         relay_reactions=relay_reactions,
         twitter=twitter,
+        og=og_cfg if og_cfg is not None else OGConfig(),
     )
     store = Store(cfg.state_path)
     relay = Relay(cfg, store, FakeMatrix(), qq)
@@ -5413,4 +5416,275 @@ def test_retried_file_restores_speaker_attribution_after_restart_with_intervenin
         ("text", "[D] Alice:", None),
         ("media", "FILEINFO", None, None),
     ]
+    store.close()
+
+
+def test_og_preview_for_matrix_link_sends_summary_and_image_to_qq_only(tmp_path, monkeypatch):
+    from qq_bridge import og
+    from qq_bridge.fit import QQ_IMAGE, Prepared
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    card = og.Card(
+        url="https://proj.example.org/release",
+        title="Release v2",
+        description="Highlights and benchmarks.",
+        site_name="Our Project",
+        image="https://proj.example.org/og.png",
+    )
+
+    async def fake_fetch(session, url, **_kwargs):
+        assert url == "https://proj.example.org/release"
+        return card
+
+    async def fake_download(session, image_url):
+        assert image_url == "https://proj.example.org/og.png"
+        return b"\x89PNG\r\n\x1a\npng", "image/png"
+
+    async def fake_prepare(data, msgtype, mimetype, filename, force=False):
+        return Prepared(data, filename, QQ_IMAGE)
+
+    monkeypatch.setattr("qq_bridge.relay.og.fetch", fake_fetch)
+    monkeypatch.setattr("qq_bridge.relay.og.download_image", fake_download)
+    monkeypatch.setattr("qq_bridge.relay.prepare", fake_prepare)
+
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(body="check https://proj.example.org/release")
+        )
+    )
+    assert relay._twitter.empty()
+    job = relay._og.get_nowait()
+    assert job["url"] == "https://proj.example.org/release"
+    assert job["reply_id"] is None
+
+    delivered = asyncio.run(relay._expand_og(job))
+    assert delivered is True
+    assert qq.sent == [
+        (
+            "G",
+            "[Our Project] Release v2\n\nHighlights and benchmarks.\n\nhttps://proj.example.org/release",
+            None,
+        )
+    ]
+    assert qq.uploads == [("G", "og.png", QQ_IMAGE)]
+    assert qq.media == [("G", "FILEINFO")]
+    assert qq.text_replies == [(None, 1)]
+    assert qq.media_replies == [(None, 1)]
+    assert relay.matrix.sent == []
+    store.close()
+
+
+def test_og_preview_for_qq_link_replies_passively_and_never_posts_to_matrix(
+    tmp_path, monkeypatch
+):
+    from qq_bridge import og
+    from qq_bridge.fit import QQ_IMAGE, Prepared
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    card = og.Card(
+        url="https://proj.example.org/docs",
+        title="Docs",
+        description="Guide.",
+        site_name="Our Project",
+        image="https://proj.example.org/og.jpg",
+    )
+
+    async def fake_fetch(session, url, **_kwargs):
+        return card
+
+    async def fake_download(session, image_url):
+        return b"\xff\xd8\xffjpg", "image/jpeg"
+
+    async def fake_prepare(data, msgtype, mimetype, filename, force=False):
+        return Prepared(data, filename, QQ_IMAGE)
+
+    monkeypatch.setattr("qq_bridge.relay.og.fetch", fake_fetch)
+    monkeypatch.setattr("qq_bridge.relay.og.download_image", fake_download)
+    monkeypatch.setattr("qq_bridge.relay.prepare", fake_prepare)
+
+    asyncio.run(
+        relay._on_group_message(
+            {
+                "group_openid": "G",
+                "id": "Q42",
+                "author": {"member_openid": "m1", "username": "Bob"},
+                "content": "see https://proj.example.org/docs",
+            }
+        )
+    )
+    matrix_count_before = len(relay.matrix.sent)
+    job = relay._og.get_nowait()
+    assert job["reply_id"] == "Q42"
+
+    delivered = asyncio.run(relay._expand_og(job))
+    assert delivered is True
+    assert qq.text_replies == [("Q42", 1)]
+    assert qq.media == [("G", "FILEINFO")]
+    assert qq.media_replies == [("Q42", 2)]
+    assert len(relay.matrix.sent) == matrix_count_before
+    store.close()
+
+
+def test_og_preview_is_deduplicated_and_persists_across_reopen(tmp_path, monkeypatch):
+    from qq_bridge import og
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    card = og.Card(
+        url="https://proj.example.org/page",
+        title="Page",
+        description="Summary",
+        site_name="Proj",
+        image=None,
+    )
+
+    async def fake_fetch(session, url, **_kwargs):
+        return card
+
+    monkeypatch.setattr("qq_bridge.relay.og.fetch", fake_fetch)
+    job = {"group": "G", "url": "https://proj.example.org/page", "reply_id": None}
+    assert asyncio.run(relay._expand_og(job)) is True
+    assert asyncio.run(relay._expand_og(job)) is True
+    assert len(qq.sent) == 1
+    path = relay.cfg.state_path
+    store.close()
+
+    reopened = Store(path)
+    assert reopened.og_recent("G", "https://proj.example.org/page", 600) is True
+    reopened.close()
+
+
+def test_og_skips_twitter_links_and_respects_toggle(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(body="see https://x.com/Alice/status/123")
+        )
+    )
+    assert not relay._twitter.empty()
+    assert relay._og.empty()
+    store.close()
+
+    relay_off, store_off = make_relay(
+        tmp_path / "off", FakeQQ(), og_cfg=OGConfig(enabled=False)
+    )
+    asyncio.run(
+        relay_off.handle_matrix_event(
+            text_event(body="see https://proj.example.org/page")
+        )
+    )
+    assert relay_off._og.empty()
+    store_off.close()
+
+
+def test_config_loads_and_validates_og_section(tmp_path):
+    from qq_bridge.config import ConfigError, load
+
+    base = """
+[matrix]
+homeserver = "http://hs"
+domain = "example.org"
+as_token = "as"
+hs_token = "hs"
+bot_mxid = "@qqbot:example.org"
+
+[qq]
+group = "G"
+incoming = "#in:example.org"
+
+[[room]]
+alias = "#in:example.org"
+label = "in"
+"""
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        base
+        + """
+[og]
+enabled = true
+allow_domains = ["Example.Org", ".docs.mkpo.li"]
+deny_domains = ["private.example.org"]
+""",
+        encoding="utf-8",
+    )
+    cfg = load(cfg_path)
+    assert cfg.og == OGConfig(
+        enabled=True,
+        allow_domains=("example.org", "docs.mkpo.li"),
+        deny_domains=("private.example.org",),
+    )
+
+    cfg_path.write_text(base + '\n[og]\nenabled = "yes"\n', encoding="utf-8")
+    try:
+        load(cfg_path)
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("expected ConfigError for non-boolean og.enabled")
+
+
+def test_malformed_port_url_still_relays_matrix_message(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    body = "bad ports https://example.org:bad/page and https://example.org:99999/page"
+    asyncio.run(relay.handle_matrix_event(text_event(body=body)))
+    queued = relay._queue.get_nowait()
+    assert body in queued["text"]
+    assert relay._og.empty()
+    store.close()
+
+
+def test_mixed_twitter_and_og_qq_message_uses_distinct_msg_seq(tmp_path, monkeypatch):
+    from qq_bridge import og
+    from qq_bridge.fit import QQ_IMAGE, Prepared
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    async def fake_tweet_fetch(session, link):
+        return _tweet_post(link.status)
+
+    async def fake_og_fetch(session, url, **_kwargs):
+        return og.Card(
+            url=url,
+            title="Project",
+            description="Summary",
+            site_name="Proj",
+            image="https://proj.example.org/og.png",
+        )
+
+    async def fake_og_download(session, image_url):
+        return b"\x89PNG\r\n\x1a\npng", "image/png"
+
+    async def fake_prepare(data, msgtype, mimetype, filename, force=False):
+        return Prepared(data, filename, QQ_IMAGE)
+
+    monkeypatch.setattr("qq_bridge.relay.twitter.fetch", fake_tweet_fetch)
+    monkeypatch.setattr("qq_bridge.relay.og.fetch", fake_og_fetch)
+    monkeypatch.setattr("qq_bridge.relay.og.download_image", fake_og_download)
+    monkeypatch.setattr("qq_bridge.relay.prepare", fake_prepare)
+
+    asyncio.run(
+        relay._on_group_message(
+            {
+                "group_openid": "G",
+                "id": "Q99",
+                "author": {"member_openid": "m1", "username": "Bob"},
+                "content": "https://x.com/Alice/status/123 and https://proj.example.org/a",
+            }
+        )
+    )
+    tweet_job = relay._twitter.get_nowait()
+    og_job = relay._og.get_nowait()
+    asyncio.run(relay._expand_tweet(tweet_job))
+    asyncio.run(relay._expand_og(og_job))
+
+    all_replies = qq.text_replies + qq.media_replies
+    assert [msg_id for msg_id, _ in all_replies] == ["Q99", "Q99", "Q99"]
+    seqs = [seq for _, seq in all_replies]
+    assert seqs == [1, 2, 3]
     store.close()

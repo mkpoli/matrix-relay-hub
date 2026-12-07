@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlsplit
 
-from . import twitter
+from . import og, twitter
 from .config import Config
 from .fit import (
     QQ_AUDIO,
@@ -425,9 +425,12 @@ class Relay:
         self._joined: set[tuple[str, str]] = set()
         self._names: dict[tuple[str, str], tuple[str, float]] = {}
         self._queue: asyncio.Queue[dict] = asyncio.Queue()
-        # Link expansion runs beside the send loop so a slow FixTweet call does
-        # not hold up the conversation.
+        # Link expansion runs beside the send loop so a slow FixTweet or OG
+        # fetch does not hold up the conversation.
         self._twitter: asyncio.Queue[dict] = asyncio.Queue()
+        self._og: asyncio.Queue[dict] = asyncio.Queue()
+        # Shared passive-reply sequence budget per inbound QQ msg_id (max 5).
+        self._reply_seq: dict[str, int] = {}
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -452,6 +455,7 @@ class Relay:
             asyncio.create_task(self._consume_matrix()),
             asyncio.create_task(self._send_loop()),
             asyncio.create_task(self._twitter_loop()),
+            asyncio.create_task(self._og_loop()),
             asyncio.create_task(self._prepare_loop(self._images)),
             asyncio.create_task(self._prepare_loop(self._videos)),
             asyncio.create_task(self._retry_rooms()),
@@ -599,6 +603,10 @@ class Relay:
     def _queue_twitter(self, job: dict) -> None:
         """Queue a link expansion; it counts like any other job for the event."""
         self._put(job, self._twitter)
+
+    def _queue_og(self, job: dict) -> None:
+        """Queue an OG preview for QQ; it counts like any other job for the event."""
+        self._put(job, self._og)
 
     def _finish(self, job: dict) -> None:
         event_id = job.get("event_id")
@@ -802,6 +810,16 @@ class Relay:
             if not body.strip():
                 return
             links = twitter.find(body) if self.cfg.twitter else []
+            og_links = (
+                og.find(
+                    body,
+                    skip_twitter=self.cfg.twitter,
+                    allow_domains=self.cfg.og.allow_domains,
+                    deny_domains=self.cfg.og.deny_domains,
+                )
+                if self.cfg.og.enabled
+                else []
+            )
             if links:
                 body = twitter.rewrite(body)
             name = await self._display_name(room_id, sender)
@@ -871,6 +889,14 @@ class Relay:
                         "reply_id": None,
                         "room_id": room_id,
                         "matrix_event_id": event_id,
+                    }
+                )
+            if og_links:
+                self._queue_og(
+                    {
+                        "group": self.cfg.qq.group,
+                        "url": og_links[0],
+                        "reply_id": None,
                     }
                 )
         elif msgtype in QQ_FILE_TYPES:
@@ -2226,6 +2252,25 @@ class Relay:
                         "matrix_event_id": sent[0] if sent else None,
                     }
                 )
+            og_links = (
+                og.find(
+                    body,
+                    skip_twitter=self.cfg.twitter,
+                    allow_domains=self.cfg.og.allow_domains,
+                    deny_domains=self.cfg.og.deny_domains,
+                )
+                if self.cfg.og.enabled
+                else []
+            )
+            if og_links:
+                self._queue_og(
+                    {
+                        "group": group,
+                        "url": og_links[0],
+                        "reply_id": qq_id or None,
+                        "pending": None,
+                    }
+                )
 
     # -- link expansion ---------------------------------------------------
 
@@ -2354,6 +2399,19 @@ class Relay:
                 )
         return True
 
+    def _next_reply_seq(self, reply_id: str | None) -> int | None:
+        """Allocate the next passive-reply msg_seq (1..5) shared across preview workers."""
+        if not reply_id:
+            return 1
+        seq = self._reply_seq.get(reply_id, 0) + 1
+        if seq > 5:
+            return None
+        if len(self._reply_seq) >= 512 and reply_id not in self._reply_seq:
+            oldest = next(iter(self._reply_seq))
+            self._reply_seq.pop(oldest, None)
+        self._reply_seq[reply_id] = seq
+        return seq
+
     async def _send_tweet_post(
         self, post: twitter.Post, group: str, reply_id: str | None = None
     ) -> bool:
@@ -2364,10 +2422,10 @@ class Relay:
         `message_reference`.
         """
         text = twitter.format_post(post)
-        seq = 1
         delivered = False
         for part in chunk(text):
-            if reply_id and seq > 5:
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
                 break
             if not await self._wait_limits(group):
                 return delivered
@@ -2392,15 +2450,13 @@ class Relay:
                 return delivered
             delivered = True
             self._last_sent_event = ""
-            if reply_id:
-                seq += 1
         if not delivered:
             return False
         log.info("expanded tweet %s for %s", post.link.status, group)
         if post.sensitive:
             return True
         for attachment in twitter.attachments(post):
-            if reply_id and seq > 5:
+            if reply_id and self._reply_seq.get(reply_id, 0) >= 5:
                 break
             downloaded = await twitter.download(self.matrix.session, attachment)
             if downloaded is None:
@@ -2430,6 +2486,9 @@ class Relay:
                     exc,
                 )
                 continue
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
+                break
             if not await self._wait_limits(group):
                 return True
             for attempt in range(2):
@@ -2468,8 +2527,134 @@ class Relay:
                     )
                     break
                 break
-            if reply_id:
-                seq += 1
+        return True
+
+    async def _og_loop(self) -> None:
+        while True:
+            job = await self._og.get()
+            delivered = False
+            try:
+                delivered = await self._expand_og(job)
+            except Exception:
+                log.exception("failed to generate an OG preview")
+            if not delivered:
+                self._retry_later(job)
+            self._finish(job)
+
+    async def _expand_og(self, job: dict) -> bool:
+        """Generate one QQ-only OG preview; False asks pending-event retry to keep it."""
+        url: str = job["url"]
+        group: str = job["group"]
+        url_key = og.normalize_url_key(url)
+        if self.store.og_recent(group, url_key, 600):
+            log.debug("OG preview for %s was sent recently", _redact_url_for_log(url))
+            return True
+        card = await og.fetch(
+            self.matrix.session,
+            url,
+            skip_twitter=self.cfg.twitter,
+            allow_domains=self.cfg.og.allow_domains,
+            deny_domains=self.cfg.og.deny_domains,
+        )
+        if card is None:
+            return True
+        final_key = og.normalize_url_key(card.url)
+        if final_key != url_key and self.store.og_recent(group, final_key, 600):
+            self.store.mark_og(group, url_key)
+            return True
+        delivered = await self._send_og_card(card, group, job.get("reply_id"))
+        if delivered:
+            self.store.mark_og(group, url_key)
+            if final_key != url_key:
+                self.store.mark_og(group, final_key)
+        return delivered
+
+    async def _send_og_card(
+        self, card: og.Card, group: str, reply_id: str | None = None
+    ) -> bool:
+        """Send an OG text summary and optional og:image to QQ only."""
+        text = og.format_card(card)
+        delivered = False
+        for part in chunk(text):
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
+                break
+            if not await self._wait_limits(group):
+                return delivered
+            for attempt in range(3):
+                try:
+                    await self.qq.send_group_text(
+                        group,
+                        part,
+                        msg_id=reply_id,
+                        msg_seq=seq,
+                    )
+                except QQError as exc:
+                    if exc.rate_limited and attempt < 2:
+                        await asyncio.sleep(3 * (attempt + 1))
+                        continue
+                    log.warning("cannot send an OG preview to %s: %s", group, exc)
+                    return delivered
+                break
+            else:
+                return delivered
+            delivered = True
+            self._last_sent_event = ""
+        if not delivered:
+            return False
+        log.info("sent OG preview for %s to %s", _redact_url_for_log(card.url), group)
+        if not card.image or (reply_id and self._reply_seq.get(reply_id, 0) >= 5):
+            return True
+        downloaded = await og.download_image(self.matrix.session, card.image)
+        if downloaded is None:
+            return True
+        data, content_type = downloaded
+        suffix = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(content_type, ".jpg")
+        filename = f"og{suffix}"
+        try:
+            prepared = await prepare(data, "m.image", content_type, filename)
+        except Unfit as exc:
+            log.info("cannot prepare OG image %s: %s", _redact_url_for_log(card.image), exc)
+            return True
+        seq = self._next_reply_seq(reply_id)
+        if seq is None:
+            return True
+        if not await self._wait_limits(group):
+            return True
+        for attempt in range(2):
+            try:
+                info = await self.qq.upload_group_media(
+                    group, prepared.data, prepared.filename, prepared.file_type
+                )
+                await self.qq.send_group_media(
+                    group, info, msg_id=reply_id, msg_seq=seq
+                )
+            except QQError as exc:
+                if exc.code == QQ_FORMAT_REFUSED and attempt == 0:
+                    log.info(
+                        "QQ refused the format of OG image %s; re-encoding",
+                        _redact_url_for_log(card.image),
+                    )
+                    try:
+                        prepared = await prepare(
+                            data, "m.image", content_type, filename, force=True
+                        )
+                    except Unfit as unfit:
+                        log.info(
+                            "cannot re-encode OG image %s: %s",
+                            _redact_url_for_log(card.image),
+                            unfit,
+                        )
+                        break
+                    continue
+                log.warning("cannot send OG image to %s: %s", group, exc)
+                break
+            break
         return True
 
     async def _resolve_faces(self, content: str) -> dict[int, str]:

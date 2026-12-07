@@ -51,6 +51,15 @@ class RoomConfig:
 
 
 @dataclass(frozen=True)
+class OGConfig:
+    """Open Graph link preview generation for QQ."""
+
+    enabled: bool = True
+    allow_domains: tuple[str, ...] = ()
+    deny_domains: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     matrix: MatrixConfig
     qq: QQConfig
@@ -60,6 +69,7 @@ class Config:
     state_path: Path
     relay_reactions: bool = True
     twitter: bool = True
+    og: OGConfig = OGConfig()
 
 
 def _require(section: dict, key: str, where: str) -> str:
@@ -147,6 +157,28 @@ def load(path: str | Path) -> Config:
     if not isinstance(twitter_enabled, bool):
         raise ConfigError("twitter.enabled must be a boolean")
 
+    og_raw = raw.get("og", {})
+    if not isinstance(og_raw, dict):
+        raise ConfigError("[og] must be a table")
+    og_enabled = og_raw.get("enabled", True)
+    if not isinstance(og_enabled, bool):
+        raise ConfigError("og.enabled must be a boolean")
+    og_allow_raw = og_raw.get("allow_domains", [])
+    if not isinstance(og_allow_raw, list) or not all(isinstance(x, str) for x in og_allow_raw):
+        raise ConfigError("og.allow_domains must be a list of strings")
+    og_deny_raw = og_raw.get("deny_domains", [])
+    if not isinstance(og_deny_raw, list) or not all(isinstance(x, str) for x in og_deny_raw):
+        raise ConfigError("og.deny_domains must be a list of strings")
+    og_cfg = OGConfig(
+        enabled=og_enabled,
+        allow_domains=tuple(
+            cleaned for x in og_allow_raw if (cleaned := x.strip().lower().strip("."))
+        ),
+        deny_domains=tuple(
+            cleaned for x in og_deny_raw if (cleaned := x.strip().lower().strip("."))
+        ),
+    )
+
     state = raw.get("state")
     state_path = Path(state) if state else path.parent / "state.sqlite3"
 
@@ -159,4 +191,5 @@ def load(path: str | Path) -> Config:
         state_path=state_path,
         relay_reactions=bool(raw.get("relay_reactions", True)),
         twitter=twitter_enabled,
+        og=og_cfg,
     )

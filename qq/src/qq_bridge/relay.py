@@ -2268,6 +2268,7 @@ class Relay:
                         "group": group,
                         "url": og_links[0],
                         "reply_id": qq_id or None,
+                        "pending": None,
                     }
                 )
 

@@ -1131,7 +1131,7 @@ class Relay:
         try:
             member = await self.matrix.member(room_id, user_id)
             name = (member or {}).get("displayname")
-        except MatrixError:
+        except (MatrixError, aiohttp.ClientError, asyncio.TimeoutError):
             name = None
         if not name:
             name = user_id[1:].split(":", 1)[0]
@@ -2022,18 +2022,19 @@ class Relay:
         member_id = author.get("member_openid") or author.get("id")
         if not member_id:
             return
-        self._last_sent_event = ""
         name = author.get("username") or str(member_id)[:8]
         self.store.set_member(group, member_id, name, author.get("member_role"))
         content = str(data.get("content") or "")
         command_text = strip_leading_mentions(content)
         if command_text.startswith("!qq"):
+            self._last_sent_event = ""
             await self._command(group, command_text, str(data.get("id") or "") or None)
             return
         qq_id = str(data.get("id") or "")
         if qq_id and self.store.event_for_qq(qq_id):
             log.debug("dropping redelivered QQ message %s", qq_id)
             return
+        self._last_sent_event = ""
         quoted_target = next(
             (
                 target

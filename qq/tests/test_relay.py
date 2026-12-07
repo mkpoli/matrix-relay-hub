@@ -5237,3 +5237,180 @@ def test_matrix_tweet_expansion_failure_retries_without_repeating_qq(
     assert len(qq.sent) == 1
     assert len(relay.matrix.sent) == 1
     store.close()
+
+
+def test_file_media_sends_speaker_label_before_file(tmp_path):
+    from qq_bridge.fit import QQ_FILE, Prepared
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    ev = {
+        "room_id": ROOM,
+        "sender": "@discord_1:example.org",
+        "type": "m.room.message",
+        "event_id": "$file-ok",
+        "content": {
+            "msgtype": "m.file",
+            "body": "paper.pdf",
+            "filename": "paper.pdf",
+            "url": "mxc://example.org/paper",
+            "info": {"mimetype": "application/pdf"},
+        },
+    }
+
+    async def go():
+        await relay.handle_matrix_event(ev)
+        job = relay._queue.get_nowait()
+        relay._images.get_nowait()
+        job["ready"].set_result(Prepared(b"%PDF-1.4", "paper.pdf", QQ_FILE))
+        await relay._send_media(job)
+
+    asyncio.run(go())
+    assert qq.order == [
+        ("text", "[D] Alice:", None),
+        ("media", "FILEINFO", None, None),
+    ]
+    store.close()
+
+
+def test_retried_file_restores_speaker_attribution_after_intervening_message(tmp_path):
+    class BusyOnceQQ(FakeQQ):
+        def __init__(self):
+            super().__init__()
+            self.fail_media = True
+
+        async def send_group_media(self, group, file_info, *, content=None, reference=None, **kwargs):
+            if self.fail_media:
+                raise QQError(50015006, "系统繁忙，请稍后重试", status=500)
+            return await super().send_group_media(
+                group, file_info, content=content, reference=reference, **kwargs
+            )
+
+    qq = BusyOnceQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay.matrix.names["@bob:example.org"] = "Bob"
+    file_ev = {
+        "room_id": ROOM,
+        "sender": "@discord_1:example.org",
+        "type": "m.room.message",
+        "event_id": "$file-retry",
+        "content": {
+            "msgtype": "m.file",
+            "body": "paper.pdf",
+            "filename": "paper.pdf",
+            "url": "mxc://example.org/paper",
+            "info": {"mimetype": "application/pdf"},
+        },
+    }
+    (seq1,) = store.accept_transaction("t-file-retry-1", [file_ev])
+    relay.incoming.put_nowait((seq1, file_ev))
+    asyncio.run(_run_media_loops(relay, lambda: bool(qq.sent) and not relay._outstanding))
+    assert qq.order == [("text", "[D] Alice:", None)]
+    assert _pending(store)
+
+    # Another speaker posts while the file is waiting to retry.
+    bob_ev = text_event(body="hello", sender="@bob:example.org") | {"event_id": "$bob-mid"}
+    (seq2,) = store.accept_transaction("t-file-retry-2", [bob_ev])
+    relay.incoming.put_nowait((seq2, bob_ev))
+    asyncio.run(_run_media_loops(relay, lambda: len(qq.sent) >= 2 and not relay._outstanding))
+
+    qq.fail_media = False
+    relay._claim_pending(idle=0)
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice:", None),
+        ("text", "[M] Bob: hello", None),
+        ("text", "[D] Alice:", None),
+        ("media", "FILEINFO", None, None),
+    ]
+    store.close()
+
+
+def test_retried_captioned_file_restores_only_speaker_label_after_intervening_qq_message(tmp_path):
+    class BusyOnceQQ(FakeQQ):
+        def __init__(self):
+            super().__init__()
+            self.fail_media = True
+
+        async def send_group_media(self, group, file_info, *, content=None, reference=None, **kwargs):
+            if self.fail_media:
+                raise QQError(50015006, "系统繁忙，请稍后重试", status=500)
+            return await super().send_group_media(
+                group, file_info, content=content, reference=reference, **kwargs
+            )
+
+    qq = BusyOnceQQ()
+    relay, store = make_relay(tmp_path, qq)
+    file_ev = {
+        "room_id": ROOM,
+        "sender": "@discord_1:example.org",
+        "type": "m.room.message",
+        "event_id": "$file-cap-retry",
+        "content": {
+            "msgtype": "m.file",
+            "body": "Here is the PDF",
+            "filename": "paper.pdf",
+            "url": "mxc://example.org/paper",
+            "info": {"mimetype": "application/pdf"},
+        },
+    }
+    (seq,) = store.accept_transaction("t-file-cap-retry", [file_ev])
+    relay.incoming.put_nowait((seq, file_ev))
+    asyncio.run(_run_media_loops(relay, lambda: bool(qq.sent) and not relay._outstanding))
+    assert qq.order == [("text", "[D] Alice: Here is the PDF", None)]
+
+    # A QQ member speaks in the group before the retry fires.
+    asyncio.run(relay.inject_qq_message("G", "M1", "QQUser", "hi"))
+
+    qq.fail_media = False
+    relay._claim_pending(idle=0)
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice: Here is the PDF", None),
+        ("text", "[D] Alice:", None),
+        ("media", "FILEINFO", None, None),
+    ]
+    store.close()
+
+
+def test_retried_file_restores_speaker_attribution_after_restart_with_intervening_message(tmp_path):
+    class FailMediaQQ(FakeQQ):
+        async def send_group_media(self, *args, **kwargs):
+            raise QQError(50015006, "busy", status=500)
+
+    qq1 = FailMediaQQ()
+    relay1, store = make_relay(tmp_path, qq1)
+    relay1.matrix.names["@bob:example.org"] = "Bob"
+    file_ev = {
+        "room_id": ROOM,
+        "sender": "@discord_1:example.org",
+        "type": "m.room.message",
+        "event_id": "$file-restart-retry",
+        "content": {
+            "msgtype": "m.file",
+            "body": "paper.pdf",
+            "filename": "paper.pdf",
+            "url": "mxc://example.org/paper",
+            "info": {"mimetype": "application/pdf"},
+        },
+    }
+    (seq1,) = store.accept_transaction("t-file-restart-1", [file_ev])
+    relay1.incoming.put_nowait((seq1, file_ev))
+    asyncio.run(_run_media_loops(relay1, lambda: bool(qq1.sent) and not relay1._outstanding))
+
+    # Another message lands in the group before the bridge restarts.
+    bob_ev = text_event(body="after", sender="@bob:example.org") | {"event_id": "$bob-after"}
+    (seq2,) = store.accept_transaction("t-file-restart-2", [bob_ev])
+    relay1.incoming.put_nowait((seq2, bob_ev))
+    asyncio.run(_run_media_loops(relay1, lambda: len(qq1.sent) >= 2 and not relay1._outstanding))
+
+    qq2 = FakeQQ()
+    relay2 = Relay(relay1.cfg, store, FakeMatrix(), qq2)
+    relay2._labels = dict(relay1._labels)
+    relay2._claim_pending(idle=0)
+    asyncio.run(_run_media_loops(relay2, lambda: not _pending(store)))
+    assert qq2.order == [
+        ("text", "[D] Alice:", None),
+        ("media", "FILEINFO", None, None),
+    ]
+    store.close()

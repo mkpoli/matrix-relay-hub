@@ -1,0 +1,498 @@
+"""Fetch Open Graph metadata and preview images for links sent to QQ.
+
+QQ groups drop or mangle Open Graph previews for many web pages. The bridge
+reads a link's HTML head, formats a compact text summary, and downloads its
+preview image for the QQ group only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from html.parser import HTMLParser
+import ipaddress
+import logging
+import re
+import socket
+import urllib.parse
+
+import aiohttp
+
+from . import twitter
+
+log = logging.getLogger(__name__)
+
+USER_AGENT = "matrix-relay-hub-qq/1 (+https://github.com/mkpoli/matrix-relay-hub)"
+FETCH_TIMEOUT = aiohttp.ClientTimeout(total=12)
+DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=30)
+MAX_HTML = 256 * 1024
+MAX_IMAGE = 20 * 1024 * 1024
+MAX_REDIRECTS = 5
+
+MAX_TITLE = 200
+MAX_DESCRIPTION = 350
+MAX_SITE_NAME = 80
+
+URL_RE = re.compile(r"https?://[^\s<>\"'`]+")
+URL_TRAIL = ".,;:!?*`。、，"
+CLOSING_PAIRS = {")": "(", "]": "[", "}": "{"}
+HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
+UNSUPPORTED_IMAGE_TYPES = frozenset({"image/svg+xml"})
+NON_HTML_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".ico",
+        ".svg",
+        ".avif",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".mkv",
+        ".avi",
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".flac",
+        ".m4a",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".pdf",
+        ".apk",
+        ".exe",
+        ".dmg",
+        ".iso",
+    }
+)
+BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+BLOCKED_HOSTS = frozenset({"localhost"})
+
+
+@dataclass(frozen=True)
+class Card:
+    url: str
+    title: str
+    description: str
+    site_name: str
+    image: str | None
+
+
+def _strip_url_trail(raw: str) -> str:
+    while raw:
+        last = raw[-1]
+        if last in URL_TRAIL:
+            raw = raw[:-1]
+            continue
+        opener = CLOSING_PAIRS.get(last)
+        if opener is not None and raw.count(last) > raw.count(opener):
+            raw = raw[:-1]
+            continue
+        break
+    return raw
+
+
+def normalize_domain(domain: str) -> str:
+    return domain.strip().lower().strip(".")
+
+
+def host_matches(host: str, patterns: tuple[str, ...]) -> bool:
+    normalized = host.strip().lower().rstrip(".")
+    for pattern in patterns:
+        cleaned = normalize_domain(pattern)
+        if not cleaned:
+            continue
+        if normalized == cleaned or normalized.endswith(f".{cleaned}"):
+            return True
+    return False
+
+
+def normalize_url_key(url: str) -> str:
+    """Canonical deduplication key for a URL (lowercase host, no fragment)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    port = parts.port
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    if ":" in host:
+        netloc = f"[{host}]" if (port is None or default_port) else f"[{host}]:{port}"
+    else:
+        netloc = host if (port is None or default_port) else f"{host}:{port}"
+    path = parts.path or "/"
+    return urllib.parse.urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def find(
+    text: str,
+    *,
+    skip_twitter: bool = True,
+    allow_domains: tuple[str, ...] = (),
+    deny_domains: tuple[str, ...] = (),
+) -> list[str]:
+    """Distinct public HTTP(S) links in `text`, in reading order."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in URL_RE.finditer(text or ""):
+        raw = _strip_url_trail(match.group(0))
+        if not raw:
+            continue
+        try:
+            parts = urllib.parse.urlsplit(raw)
+        except ValueError:
+            continue
+        if parts.scheme.lower() not in ("http", "https"):
+            continue
+        if parts.username is not None or parts.password is not None:
+            continue
+        host = (parts.hostname or "").lower().rstrip(".")
+        if not _is_public_host_syntax(host):
+            continue
+        if skip_twitter and twitter.find(raw):
+            continue
+        if allow_domains and not host_matches(host, allow_domains):
+            continue
+        if deny_domains and host_matches(host, deny_domains):
+            continue
+        lower_path = parts.path.lower()
+        if any(lower_path.endswith(suffix) for suffix in NON_HTML_SUFFIXES):
+            continue
+        key = normalize_url_key(raw)
+        if key in seen:
+            continue
+        seen.add(key)
+        urls.append(raw)
+    return urls
+
+
+def _is_public_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return (
+        address.is_global
+        and not address.is_private
+        and not address.is_loopback
+        and not address.is_link_local
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_unspecified
+    )
+
+
+def _is_public_host_syntax(host: str) -> bool:
+    if not host:
+        return False
+    lower = host.lower().rstrip(".")
+    if lower in BLOCKED_HOSTS or lower.endswith(BLOCKED_HOST_SUFFIXES):
+        return False
+    try:
+        ip = ipaddress.ip_address(lower)
+    except ValueError:
+        # Reject single-label hostnames (e.g. Docker service names like "synapse").
+        return "." in lower
+    return _is_public_ip(ip)
+
+
+async def _resolve_public_host(host: str, port: int) -> bool:
+    """Resolve `host` and confirm every returned address is globally routable."""
+    if not _is_public_host_syntax(host):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError) as exc:
+        log.debug("cannot resolve %s: %s", host, exc)
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        if not _is_public_ip(ip):
+            log.debug("blocked non-public IP %s for host %s", raw_ip, host)
+            return False
+    return True
+
+
+async def _validate_url(url: str) -> str | None:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    if not await _resolve_public_host(host, port):
+        return None
+    return url
+
+
+def _clean_text(value: str, limit: int) -> str:
+    collapsed = " ".join(value.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
+
+
+class _HeadParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta: dict[str, str] = {}
+        self._in_head = True
+        self._in_title = False
+        self._title_parts: list[str] = []
+
+    @property
+    def title(self) -> str:
+        return "".join(self._title_parts).strip()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower == "body":
+            self._in_head = False
+            self._in_title = False
+            return
+        if not self._in_head:
+            return
+        if lower == "title":
+            self._in_title = True
+            return
+        if lower != "meta":
+            return
+        values = {k.lower(): (v or "") for k, v in attrs}
+        key = (values.get("property") or values.get("name") or "").strip().lower()
+        content = values.get("content")
+        if key and content is not None:
+            cleaned = content.strip()
+            if cleaned and key not in self.meta:
+                self.meta[key] = cleaned
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower == "title":
+            self._in_title = False
+        elif lower == "head":
+            self._in_head = False
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_head and self._in_title:
+            self._title_parts.append(data)
+
+
+def parse(html_text: str, page_url: str) -> Card | None:
+    """Extract an Open Graph / Twitter / meta preview card from HTML."""
+    parser = _HeadParser()
+    parser.feed(html_text)
+    meta = parser.meta
+
+    og_title = meta.get("og:title") or meta.get("twitter:title") or ""
+    og_description = (
+        meta.get("og:description")
+        or meta.get("twitter:description")
+        or ""
+    )
+    meta_description = meta.get("description") or ""
+    site_name = meta.get("og:site_name") or ""
+    raw_image = (
+        meta.get("og:image:secure_url")
+        or meta.get("og:image")
+        or meta.get("og:image:url")
+        or meta.get("twitter:image")
+        or meta.get("twitter:image:src")
+        or ""
+    )
+
+    has_social_meta = bool(og_title or og_description or raw_image or site_name)
+    html_title = parser.title
+
+    # Avoid noisy previews on plain pages or login walls that only expose <title>.
+    if not has_social_meta and not (html_title and meta_description):
+        return None
+
+    title = _clean_text(og_title or html_title, MAX_TITLE)
+    description = _clean_text(og_description or meta_description, MAX_DESCRIPTION)
+    site_name = _clean_text(site_name, MAX_SITE_NAME)
+
+    image: str | None = None
+    if raw_image:
+        resolved = urllib.parse.urljoin(page_url, raw_image)
+        try:
+            parts = urllib.parse.urlsplit(resolved)
+        except ValueError:
+            parts = None
+        if parts is not None and parts.scheme.lower() in ("http", "https") and parts.hostname:
+            image = resolved
+
+    if not (title or description or image):
+        return None
+
+    return Card(
+        url=page_url,
+        title=title,
+        description=description,
+        site_name=site_name,
+        image=image,
+    )
+
+
+def format_card(card: Card) -> str:
+    """Format an OG card as a compact QQ group message."""
+    host = (urllib.parse.urlsplit(card.url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    label = card.site_name or host or "Link"
+    if card.title and card.title.lower() != label.lower():
+        head = f"[{label}] {card.title}"
+    else:
+        head = f"[{label}]"
+    lines = [head]
+    if card.description and card.description != card.title:
+        lines.extend(("", card.description))
+    lines.extend(("", card.url))
+    return "\n".join(lines).strip()
+
+
+async def fetch(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    skip_twitter: bool = True,
+    allow_domains: tuple[str, ...] = (),
+    deny_domains: tuple[str, ...] = (),
+) -> Card | None:
+    """Fetch a public HTML page and return its parsed OG card, or None."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+    }
+    current = url
+    try:
+        for _ in range(MAX_REDIRECTS + 1):
+            if await _validate_url(current) is None:
+                log.debug("OG fetch blocked non-public URL %s", current)
+                return None
+            host = (urllib.parse.urlsplit(current).hostname or "").lower().rstrip(".")
+            if skip_twitter and twitter.find(current):
+                return None
+            if allow_domains and not host_matches(host, allow_domains):
+                return None
+            if deny_domains and host_matches(host, deny_domains):
+                return None
+            async with session.get(
+                current, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=False
+            ) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location", "").strip()
+                    if not location:
+                        return None
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                if response.status != 200:
+                    log.debug("OG fetch returned %s for %s", response.status, current)
+                    return None
+                raw_type = response.headers.get("content-type", "")
+                content_type = raw_type.split(";", 1)[0].strip().lower()
+                if content_type not in HTML_CONTENT_TYPES:
+                    return None
+                data = bytearray()
+                async for piece in response.content.iter_chunked(1 << 14):
+                    data += piece
+                    lower = data.lower()
+                    if (
+                        b"</head>" in lower
+                        or b"<body" in lower
+                        or len(data) >= MAX_HTML
+                    ):
+                        break
+                charset = response.charset or "utf-8"
+                try:
+                    html_text = bytes(data[:MAX_HTML]).decode(charset, errors="replace")
+                except LookupError:
+                    html_text = bytes(data[:MAX_HTML]).decode("utf-8", errors="replace")
+                return parse(html_text, current)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        log.debug("cannot fetch OG metadata for %s: %s", url, exc)
+        return None
+    return None
+
+
+async def download_image(
+    session: aiohttp.ClientSession, url: str, max_bytes: int = MAX_IMAGE
+) -> tuple[bytes, str] | None:
+    """Download a public OG preview image; returns (bytes, content_type) or None."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "image/jpeg,image/png,image/webp,image/gif,image/*;q=0.8",
+    }
+    current = url
+    try:
+        for _ in range(MAX_REDIRECTS + 1):
+            if await _validate_url(current) is None:
+                log.debug("OG image blocked non-public URL %s", current)
+                return None
+            async with session.get(
+                current, headers=headers, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False
+            ) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location", "").strip()
+                    if not location:
+                        return None
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                if response.status != 200:
+                    log.debug("OG image returned %s for %s", response.status, current)
+                    return None
+                raw_type = response.headers.get("content-type", "")
+                content_type = raw_type.split(";", 1)[0].strip().lower()
+                if not content_type.startswith("image/") or content_type in UNSUPPORTED_IMAGE_TYPES:
+                    log.debug("OG image %s has unsupported type %s", current, content_type)
+                    return None
+                if (response.content_length or 0) > max_bytes:
+                    log.debug("OG image %s exceeds %d bytes", current, max_bytes)
+                    return None
+                data = bytearray()
+                async for piece in response.content.iter_chunked(1 << 16):
+                    data += piece
+                    if len(data) > max_bytes:
+                        log.debug("OG image %s grew over %d bytes", current, max_bytes)
+                        return None
+                if not data:
+                    return None
+                return bytes(data), content_type
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        log.debug("cannot download OG image %s: %s", url, exc)
+        return None
+    return None

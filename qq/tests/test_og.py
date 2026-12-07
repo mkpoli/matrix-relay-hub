@@ -1,0 +1,281 @@
+import asyncio
+import socket
+
+from qq_bridge import og
+
+
+class _FakeContent:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+
+    async def iter_chunked(self, _size: int):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        status: int = 200,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        charset: str | None = "utf-8",
+        content_length: int | None = None,
+    ) -> None:
+        self.status = status
+        self.headers = headers or {}
+        self.charset = charset
+        self.content_length = content_length if content_length is not None else len(body)
+        self.content = _FakeContent([body] if body else [])
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, responses: dict[str, _FakeResponse]) -> None:
+        self.responses = responses
+        self.calls: list[str] = []
+
+    def get(self, url: str, **_kwargs):
+        self.calls.append(url)
+        return self.responses[url]
+
+
+def _allow_public_dns(monkeypatch, ip: str = "93.184.216.34") -> None:
+    async def fake_resolve(host: str, port: int) -> bool:
+        if not og._is_public_host_syntax(host):
+            return False
+        return og._is_public_ip(og.ipaddress.ip_address(ip))
+
+    monkeypatch.setattr(og, "_resolve_public_host", fake_resolve)
+
+
+def test_find_extracts_public_urls_and_skips_twitter_and_binaries():
+    text = (
+        "Check https://mkpo.li/posts/hello, "
+        "https://en.wikipedia.org/wiki/Open_Graph_(protocol)! "
+        "https://x.com/Alice/status/123 "
+        "https://example.org/pic.png "
+        "https://mkpo.li/posts/hello#section"
+    )
+    assert og.find(text) == [
+        "https://mkpo.li/posts/hello",
+        "https://en.wikipedia.org/wiki/Open_Graph_(protocol)",
+    ]
+
+
+def test_find_includes_twitter_when_skip_twitter_is_false():
+    assert og.find("https://x.com/Alice/status/123", skip_twitter=False) == [
+        "https://x.com/Alice/status/123"
+    ]
+
+
+def test_find_rejects_private_local_and_credentialed_urls():
+    text = (
+        "http://localhost:8008/admin "
+        "http://127.0.0.1/test "
+        "http://10.0.0.5/internal "
+        "http://192.168.1.1/router "
+        "http://100.64.0.1/tailscale "
+        "http://[::1]/v6 "
+        "http://[::ffff:127.0.0.1]/mapped "
+        "http://synapse:8008/_matrix "
+        "https://app.local/foo "
+        "https://api.internal/bar "
+        "https://user:pass@example.org/secret"
+    )
+    assert og.find(text) == []
+
+
+def test_find_honors_allow_and_deny_domains():
+    text = "https://docs.mkpo.li/a https://mkpo.li/b https://other.org/c https://skip.mkpo.li/d"
+    assert og.find(
+        text,
+        allow_domains=("mkpo.li",),
+        deny_domains=("skip.mkpo.li",),
+    ) == ["https://docs.mkpo.li/a", "https://mkpo.li/b"]
+
+
+def test_parse_reads_og_tags_and_resolves_relative_image():
+    html = """
+    <html><head>
+      <meta property="og:site_name" content="My Project" />
+      <meta property="og:title" content="Release v2.0" />
+      <meta property="og:description" content="Fast   and\nclean preview." />
+      <meta property="og:image" content="/assets/og.png" />
+    </head><body><meta property="og:title" content="Ignored" /></body></html>
+    """
+    card = og.parse(html, "https://proj.example.org/blog/v2")
+    assert card == og.Card(
+        url="https://proj.example.org/blog/v2",
+        title="Release v2.0",
+        description="Fast and clean preview.",
+        site_name="My Project",
+        image="https://proj.example.org/assets/og.png",
+    )
+
+
+def test_parse_falls_back_to_title_and_meta_description():
+    html = """
+    <html><head>
+      <title>Project Docs</title>
+      <meta name="description" content="Documentation index" />
+    </head></html>
+    """
+    card = og.parse(html, "https://docs.example.org/")
+    assert card == og.Card(
+        url="https://docs.example.org/",
+        title="Project Docs",
+        description="Documentation index",
+        site_name="",
+        image=None,
+    )
+
+
+def test_parse_ignores_bare_title_without_social_or_description():
+    html = "<html><head><title>Sign in</title></head></html>"
+    assert og.parse(html, "https://example.org/login") is None
+
+
+def test_format_card_formats_site_title_description_and_url():
+    card = og.Card(
+        url="https://www.example.org/post",
+        title="Hello World",
+        description="A short summary.",
+        site_name="Example",
+        image=None,
+    )
+    assert og.format_card(card) == (
+        "[Example] Hello World\n\nA short summary.\n\nhttps://www.example.org/post"
+    )
+
+
+def test_format_card_uses_host_when_site_name_missing_and_avoids_repeats():
+    card = og.Card(
+        url="https://www.example.org/post",
+        title="example.org",
+        description="example.org",
+        site_name="",
+        image=None,
+    )
+    assert og.format_card(card) == "[example.org]\n\nhttps://www.example.org/post"
+
+
+def test_fetch_follows_public_redirect_and_parses_html(monkeypatch):
+    _allow_public_dns(monkeypatch)
+    session = _FakeSession(
+        {
+            "https://short.example.org/a": _FakeResponse(
+                302, headers={"location": "https://proj.example.org/post"}
+            ),
+            "https://proj.example.org/post": _FakeResponse(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                body=(
+                    b'<html><head><meta property="og:title" content="Post">'
+                    b'<meta property="og:image" content="/og.jpg"></head></html>'
+                ),
+            ),
+        }
+    )
+    card = asyncio.run(og.fetch(session, "https://short.example.org/a"))
+    assert card == og.Card(
+        url="https://proj.example.org/post",
+        title="Post",
+        description="",
+        site_name="",
+        image="https://proj.example.org/og.jpg",
+    )
+
+
+def test_fetch_blocks_redirect_to_private_host_or_denied_domain(monkeypatch):
+    _allow_public_dns(monkeypatch)
+    session_private = _FakeSession(
+        {
+            "https://short.example.org/a": _FakeResponse(
+                302, headers={"location": "http://127.0.0.1/secret"}
+            ),
+        }
+    )
+    assert asyncio.run(og.fetch(session_private, "https://short.example.org/a")) is None
+    assert session_private.calls == ["https://short.example.org/a"]
+
+    session_denied = _FakeSession(
+        {
+            "https://short.example.org/b": _FakeResponse(
+                302, headers={"location": "https://blocked.example.org/page"}
+            ),
+        }
+    )
+    assert (
+        asyncio.run(
+            og.fetch(
+                session_denied,
+                "https://short.example.org/b",
+                deny_domains=("blocked.example.org",),
+            )
+        )
+        is None
+    )
+    assert session_denied.calls == ["https://short.example.org/b"]
+
+
+def test_fetch_rejects_non_html_content(monkeypatch):
+    _allow_public_dns(monkeypatch)
+    session = _FakeSession(
+        {
+            "https://example.org/download": _FakeResponse(
+                200,
+                headers={"content-type": "application/pdf"},
+                body=b"%PDF-1.7",
+            )
+        }
+    )
+    assert asyncio.run(og.fetch(session, "https://example.org/download")) is None
+
+
+def test_resolve_public_host_rejects_dns_returning_private_ip(monkeypatch):
+    loop = asyncio.new_event_loop()
+    try:
+
+        async def fake_getaddrinfo(host, port, type=0):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", port))]
+
+        monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+        assert loop.run_until_complete(og._resolve_public_host("rebind.example.org", 443)) is False
+    finally:
+        loop.close()
+
+
+def test_download_image_accepts_raster_and_rejects_svg_and_oversized(monkeypatch):
+    _allow_public_dns(monkeypatch)
+    session = _FakeSession(
+        {
+            "https://example.org/og.png": _FakeResponse(
+                200, headers={"content-type": "image/png"}, body=b"\x89PNG\r\n\x1a\n123"
+            ),
+            "https://example.org/og.svg": _FakeResponse(
+                200, headers={"content-type": "image/svg+xml"}, body=b"<svg/>"
+            ),
+            "https://example.org/huge.jpg": _FakeResponse(
+                200,
+                headers={"content-type": "image/jpeg"},
+                body=b"x" * 64,
+                content_length=64,
+            ),
+        }
+    )
+    assert asyncio.run(og.download_image(session, "https://example.org/og.png")) == (
+        b"\x89PNG\r\n\x1a\n123",
+        "image/png",
+    )
+    assert asyncio.run(og.download_image(session, "https://example.org/og.svg")) is None
+    assert (
+        asyncio.run(og.download_image(session, "https://example.org/huge.jpg", max_bytes=32))
+        is None
+    )

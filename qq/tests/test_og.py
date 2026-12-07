@@ -279,3 +279,47 @@ def test_download_image_accepts_raster_and_rejects_svg_and_oversized(monkeypatch
         asyncio.run(og.download_image(session, "https://example.org/huge.jpg", max_bytes=32))
         is None
     )
+
+
+def test_find_ignores_malformed_ports():
+    text = (
+        "https://example.org:bad/page "
+        "https://example.org:99999/page "
+        "https://example.org/ok"
+    )
+    assert og.find(text) == ["https://example.org/ok"]
+    assert og.normalize_url_key("https://example.org:bad/page") == "https://example.org:bad/page"
+
+
+def test_public_resolver_pins_public_and_blocks_private_ips():
+    class FakeInnerResolver:
+        def __init__(self, ips: list[str]) -> None:
+            self.ips = ips
+
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return [
+                {
+                    "hostname": host,
+                    "host": ip,
+                    "port": port,
+                    "family": family,
+                    "proto": 6,
+                    "flags": 0,
+                }
+                for ip in self.ips
+            ]
+
+        async def close(self):
+            return None
+
+    public_resolver = og._PublicResolver(FakeInnerResolver(["93.184.216.34"]))
+    result = asyncio.run(public_resolver.resolve("example.org", 443))
+    assert [entry["host"] for entry in result] == ["93.184.216.34"]
+
+    rebind_resolver = og._PublicResolver(FakeInnerResolver(["93.184.216.34", "127.0.0.1"]))
+    try:
+        asyncio.run(rebind_resolver.resolve("rebind.example.org", 443))
+    except OSError:
+        pass
+    else:
+        raise AssertionError("expected OSError when any resolved IP is non-public")

@@ -5624,3 +5624,67 @@ deny_domains = ["private.example.org"]
         pass
     else:
         raise AssertionError("expected ConfigError for non-boolean og.enabled")
+
+
+def test_malformed_port_url_still_relays_matrix_message(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    body = "bad ports https://example.org:bad/page and https://example.org:99999/page"
+    asyncio.run(relay.handle_matrix_event(text_event(body=body)))
+    queued = relay._queue.get_nowait()
+    assert body in queued["text"]
+    assert relay._og.empty()
+    store.close()
+
+
+def test_mixed_twitter_and_og_qq_message_uses_distinct_msg_seq(tmp_path, monkeypatch):
+    from qq_bridge import og
+    from qq_bridge.fit import QQ_IMAGE, Prepared
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    async def fake_tweet_fetch(session, link):
+        return _tweet_post(link.status)
+
+    async def fake_og_fetch(session, url, **_kwargs):
+        return og.Card(
+            url=url,
+            title="Project",
+            description="Summary",
+            site_name="Proj",
+            image="https://proj.example.org/og.png",
+        )
+
+    async def fake_og_download(session, image_url):
+        return b"\x89PNG\r\n\x1a\npng", "image/png"
+
+    async def fake_prepare(data, msgtype, mimetype, filename, force=False):
+        return Prepared(data, filename, QQ_IMAGE)
+
+    monkeypatch.setattr("qq_bridge.relay.twitter.fetch", fake_tweet_fetch)
+    monkeypatch.setattr("qq_bridge.relay.og.fetch", fake_og_fetch)
+    monkeypatch.setattr("qq_bridge.relay.og.download_image", fake_og_download)
+    monkeypatch.setattr("qq_bridge.relay.prepare", fake_prepare)
+
+    asyncio.run(
+        relay._on_group_message(
+            {
+                "group_openid": "G",
+                "id": "Q99",
+                "author": {"member_openid": "m1", "username": "Bob"},
+                "content": "https://x.com/Alice/status/123 and https://proj.example.org/a",
+            }
+        )
+    )
+    tweet_job = relay._twitter.get_nowait()
+    og_job = relay._og.get_nowait()
+    asyncio.run(relay._expand_tweet(tweet_job))
+    asyncio.run(relay._expand_og(og_job))
+
+    all_replies = qq.text_replies + qq.media_replies
+    assert [msg_id for msg_id, _ in all_replies] == ["Q99", "Q99", "Q99"]
+    seqs = [seq for _, seq in all_replies]
+    assert seqs == [1, 2, 3]
+    store.close()

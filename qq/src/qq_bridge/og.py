@@ -8,6 +8,7 @@ preview image for the QQ group only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import ipaddress
@@ -17,6 +18,8 @@ import socket
 import urllib.parse
 
 import aiohttp
+import aiohttp.abc
+import aiohttp.resolver
 
 from . import twitter
 
@@ -119,11 +122,11 @@ def normalize_url_key(url: str) -> str:
     """Canonical deduplication key for a URL (lowercase host, no fragment)."""
     try:
         parts = urllib.parse.urlsplit(url)
+        port = parts.port
     except ValueError:
         return url
     scheme = parts.scheme.lower()
     host = (parts.hostname or "").lower().rstrip(".")
-    port = parts.port
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     if ":" in host:
         netloc = f"[{host}]" if (port is None or default_port) else f"[{host}]:{port}"
@@ -149,6 +152,7 @@ def find(
             continue
         try:
             parts = urllib.parse.urlsplit(raw)
+            _ = parts.port
         except ValueError:
             continue
         if parts.scheme.lower() not in ("http", "https"):
@@ -237,9 +241,53 @@ async def _resolve_public_host(host: str, port: int) -> bool:
     return True
 
 
-async def _validate_url(url: str) -> str | None:
+class _PublicResolver(aiohttp.abc.AbstractResolver):
+    """Resolver that validates every DNS answer is globally routable before connect."""
+
+    def __init__(self, inner: aiohttp.abc.AbstractResolver | None = None) -> None:
+        self._inner = inner or aiohttp.resolver.DefaultResolver()
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> list[aiohttp.abc.ResolveResult]:
+        if not _is_public_host_syntax(host):
+            raise OSError(f"blocked non-public host {host}")
+        results = await self._inner.resolve(host, port, family)
+        if not results:
+            raise OSError(f"no DNS results for {host}")
+        for entry in results:
+            raw_ip = str(entry["host"]).split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(raw_ip)
+            except ValueError as exc:
+                raise OSError(f"invalid resolved IP for {host}") from exc
+            if not _is_public_ip(ip):
+                log.debug("blocked non-public IP %s for host %s", raw_ip, host)
+                raise OSError(f"blocked non-public IP for {host}")
+        return results
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
+@contextlib.asynccontextmanager
+async def _request_session(session: aiohttp.ClientSession | None):
+    """Use a DNS-pinned public-only connector for real HTTP requests."""
+    if session is not None and not isinstance(session, aiohttp.ClientSession):
+        yield session
+        return
+    connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)
+    async with aiohttp.ClientSession(connector=connector, trust_env=False) as pinned:
+        yield pinned
+
+
+async def _validate_url(url: str, *, resolve_dns: bool = True) -> str | None:
     try:
         parts = urllib.parse.urlsplit(url)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
     except ValueError:
         return None
     scheme = parts.scheme.lower()
@@ -248,13 +296,9 @@ async def _validate_url(url: str) -> str | None:
     if parts.username is not None or parts.password is not None:
         return None
     host = parts.hostname
-    if not host:
+    if not host or not _is_public_host_syntax(host):
         return None
-    try:
-        port = parts.port or (443 if scheme == "https" else 80)
-    except ValueError:
-        return None
-    if not await _resolve_public_host(host, port):
+    if resolve_dns and not await _resolve_public_host(host, port):
         return None
     return url
 
@@ -386,7 +430,7 @@ def format_card(card: Card) -> str:
 
 
 async def fetch(
-    session: aiohttp.ClientSession,
+    session: aiohttp.ClientSession | None,
     url: str,
     *,
     skip_twitter: bool = True,
@@ -398,101 +442,110 @@ async def fetch(
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
     }
+    use_pinned = session is None or isinstance(session, aiohttp.ClientSession)
     current = url
     try:
-        for _ in range(MAX_REDIRECTS + 1):
-            if await _validate_url(current) is None:
-                log.debug("OG fetch blocked non-public URL %s", current)
-                return None
-            host = (urllib.parse.urlsplit(current).hostname or "").lower().rstrip(".")
-            if skip_twitter and twitter.find(current):
-                return None
-            if allow_domains and not host_matches(host, allow_domains):
-                return None
-            if deny_domains and host_matches(host, deny_domains):
-                return None
-            async with session.get(
-                current, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=False
-            ) as response:
-                if response.status in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location", "").strip()
-                    if not location:
+        async with _request_session(session) as client:
+            for _ in range(MAX_REDIRECTS + 1):
+                if await _validate_url(current, resolve_dns=not use_pinned) is None:
+                    log.debug("OG fetch blocked non-public URL %s", current)
+                    return None
+                host = (urllib.parse.urlsplit(current).hostname or "").lower().rstrip(".")
+                if skip_twitter and twitter.find(current):
+                    return None
+                if allow_domains and not host_matches(host, allow_domains):
+                    return None
+                if deny_domains and host_matches(host, deny_domains):
+                    return None
+                async with client.get(
+                    current, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=False
+                ) as response:
+                    if response.status in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location", "").strip()
+                        if not location:
+                            return None
+                        current = urllib.parse.urljoin(current, location)
+                        continue
+                    if response.status != 200:
+                        log.debug("OG fetch returned %s for %s", response.status, current)
                         return None
-                    current = urllib.parse.urljoin(current, location)
-                    continue
-                if response.status != 200:
-                    log.debug("OG fetch returned %s for %s", response.status, current)
-                    return None
-                raw_type = response.headers.get("content-type", "")
-                content_type = raw_type.split(";", 1)[0].strip().lower()
-                if content_type not in HTML_CONTENT_TYPES:
-                    return None
-                data = bytearray()
-                async for piece in response.content.iter_chunked(1 << 14):
-                    data += piece
-                    lower = data.lower()
-                    if (
-                        b"</head>" in lower
-                        or b"<body" in lower
-                        or len(data) >= MAX_HTML
-                    ):
-                        break
-                charset = response.charset or "utf-8"
-                try:
-                    html_text = bytes(data[:MAX_HTML]).decode(charset, errors="replace")
-                except LookupError:
-                    html_text = bytes(data[:MAX_HTML]).decode("utf-8", errors="replace")
-                return parse(html_text, current)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    raw_type = response.headers.get("content-type", "")
+                    content_type = raw_type.split(";", 1)[0].strip().lower()
+                    if content_type not in HTML_CONTENT_TYPES:
+                        return None
+                    data = bytearray()
+                    async for piece in response.content.iter_chunked(1 << 14):
+                        data += piece
+                        lower = data.lower()
+                        if (
+                            b"</head>" in lower
+                            or b"<body" in lower
+                            or len(data) >= MAX_HTML
+                        ):
+                            break
+                    charset = response.charset or "utf-8"
+                    try:
+                        html_text = bytes(data[:MAX_HTML]).decode(charset, errors="replace")
+                    except LookupError:
+                        html_text = bytes(data[:MAX_HTML]).decode("utf-8", errors="replace")
+                    return parse(html_text, current)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
         log.debug("cannot fetch OG metadata for %s: %s", url, exc)
         return None
     return None
 
 
 async def download_image(
-    session: aiohttp.ClientSession, url: str, max_bytes: int = MAX_IMAGE
+    session: aiohttp.ClientSession | None, url: str, max_bytes: int = MAX_IMAGE
 ) -> tuple[bytes, str] | None:
     """Download a public OG preview image; returns (bytes, content_type) or None."""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "image/jpeg,image/png,image/webp,image/gif,image/*;q=0.8",
     }
+    use_pinned = session is None or isinstance(session, aiohttp.ClientSession)
     current = url
     try:
-        for _ in range(MAX_REDIRECTS + 1):
-            if await _validate_url(current) is None:
-                log.debug("OG image blocked non-public URL %s", current)
-                return None
-            async with session.get(
-                current, headers=headers, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False
-            ) as response:
-                if response.status in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location", "").strip()
-                    if not location:
+        async with _request_session(session) as client:
+            for _ in range(MAX_REDIRECTS + 1):
+                if await _validate_url(current, resolve_dns=not use_pinned) is None:
+                    log.debug("OG image blocked non-public URL %s", current)
+                    return None
+                async with client.get(
+                    current, headers=headers, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False
+                ) as response:
+                    if response.status in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location", "").strip()
+                        if not location:
+                            return None
+                        current = urllib.parse.urljoin(current, location)
+                        continue
+                    if response.status != 200:
+                        log.debug("OG image returned %s for %s", response.status, current)
                         return None
-                    current = urllib.parse.urljoin(current, location)
-                    continue
-                if response.status != 200:
-                    log.debug("OG image returned %s for %s", response.status, current)
-                    return None
-                raw_type = response.headers.get("content-type", "")
-                content_type = raw_type.split(";", 1)[0].strip().lower()
-                if not content_type.startswith("image/") or content_type in UNSUPPORTED_IMAGE_TYPES:
-                    log.debug("OG image %s has unsupported type %s", current, content_type)
-                    return None
-                if (response.content_length or 0) > max_bytes:
-                    log.debug("OG image %s exceeds %d bytes", current, max_bytes)
-                    return None
-                data = bytearray()
-                async for piece in response.content.iter_chunked(1 << 16):
-                    data += piece
-                    if len(data) > max_bytes:
-                        log.debug("OG image %s grew over %d bytes", current, max_bytes)
+                    raw_type = response.headers.get("content-type", "")
+                    content_type = raw_type.split(";", 1)[0].strip().lower()
+                    if (
+                        not content_type.startswith("image/")
+                        or content_type in UNSUPPORTED_IMAGE_TYPES
+                    ):
+                        log.debug(
+                            "OG image %s has unsupported type %s", current, content_type
+                        )
                         return None
-                if not data:
-                    return None
-                return bytes(data), content_type
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if (response.content_length or 0) > max_bytes:
+                        log.debug("OG image %s exceeds %d bytes", current, max_bytes)
+                        return None
+                    data = bytearray()
+                    async for piece in response.content.iter_chunked(1 << 16):
+                        data += piece
+                        if len(data) > max_bytes:
+                            log.debug("OG image %s grew over %d bytes", current, max_bytes)
+                            return None
+                    if not data:
+                        return None
+                    return bytes(data), content_type
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
         log.debug("cannot download OG image %s: %s", url, exc)
         return None
     return None

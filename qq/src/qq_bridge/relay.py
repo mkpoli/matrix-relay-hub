@@ -429,6 +429,8 @@ class Relay:
         # fetch does not hold up the conversation.
         self._twitter: asyncio.Queue[dict] = asyncio.Queue()
         self._og: asyncio.Queue[dict] = asyncio.Queue()
+        # Shared passive-reply sequence budget per inbound QQ msg_id (max 5).
+        self._reply_seq: dict[str, int] = {}
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -2396,6 +2398,19 @@ class Relay:
                 )
         return True
 
+    def _next_reply_seq(self, reply_id: str | None) -> int | None:
+        """Allocate the next passive-reply msg_seq (1..5) shared across preview workers."""
+        if not reply_id:
+            return 1
+        seq = self._reply_seq.get(reply_id, 0) + 1
+        if seq > 5:
+            return None
+        if len(self._reply_seq) >= 512 and reply_id not in self._reply_seq:
+            oldest = next(iter(self._reply_seq))
+            self._reply_seq.pop(oldest, None)
+        self._reply_seq[reply_id] = seq
+        return seq
+
     async def _send_tweet_post(
         self, post: twitter.Post, group: str, reply_id: str | None = None
     ) -> bool:
@@ -2406,10 +2421,10 @@ class Relay:
         `message_reference`.
         """
         text = twitter.format_post(post)
-        seq = 1
         delivered = False
         for part in chunk(text):
-            if reply_id and seq > 5:
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
                 break
             if not await self._wait_limits(group):
                 return delivered
@@ -2434,15 +2449,13 @@ class Relay:
                 return delivered
             delivered = True
             self._last_sent_event = ""
-            if reply_id:
-                seq += 1
         if not delivered:
             return False
         log.info("expanded tweet %s for %s", post.link.status, group)
         if post.sensitive:
             return True
         for attachment in twitter.attachments(post):
-            if reply_id and seq > 5:
+            if reply_id and self._reply_seq.get(reply_id, 0) >= 5:
                 break
             downloaded = await twitter.download(self.matrix.session, attachment)
             if downloaded is None:
@@ -2472,6 +2485,9 @@ class Relay:
                     exc,
                 )
                 continue
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
+                break
             if not await self._wait_limits(group):
                 return True
             for attempt in range(2):
@@ -2510,8 +2526,6 @@ class Relay:
                     )
                     break
                 break
-            if reply_id:
-                seq += 1
         return True
 
     async def _og_loop(self) -> None:
@@ -2559,10 +2573,10 @@ class Relay:
     ) -> bool:
         """Send an OG text summary and optional og:image to QQ only."""
         text = og.format_card(card)
-        seq = 1
         delivered = False
         for part in chunk(text):
-            if reply_id and seq > 5:
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
                 break
             if not await self._wait_limits(group):
                 return delivered
@@ -2585,12 +2599,10 @@ class Relay:
                 return delivered
             delivered = True
             self._last_sent_event = ""
-            if reply_id:
-                seq += 1
         if not delivered:
             return False
         log.info("sent OG preview for %s to %s", _redact_url_for_log(card.url), group)
-        if not card.image or (reply_id and seq > 5):
+        if not card.image or (reply_id and self._reply_seq.get(reply_id, 0) >= 5):
             return True
         downloaded = await og.download_image(self.matrix.session, card.image)
         if downloaded is None:
@@ -2607,6 +2619,9 @@ class Relay:
             prepared = await prepare(data, "m.image", content_type, filename)
         except Unfit as exc:
             log.info("cannot prepare OG image %s: %s", _redact_url_for_log(card.image), exc)
+            return True
+        seq = self._next_reply_seq(reply_id)
+        if seq is None:
             return True
         if not await self._wait_limits(group):
             return True

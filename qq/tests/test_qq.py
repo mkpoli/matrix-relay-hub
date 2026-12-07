@@ -484,3 +484,65 @@ def test_upload_part_finish_retries_40093001_and_marks_error_retryable(monkeypat
     assert finish_attempts == 3
     assert exc_info.value.code == 40093001
     assert exc_info.value.retryable is True
+
+
+def test_chunked_merge_retries_850012_without_reuploading_chunks(monkeypatch):
+    data = b"B" * (DIRECT_UPLOAD_LIMIT + 1024)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr("qq_bridge.qq.asyncio.sleep", fake_sleep)
+
+    class OkPutResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def text(self):
+            return ""
+
+    class CountingSession:
+        def __init__(self):
+            self.puts = 0
+
+        def put(self, url, *, data, timeout):
+            self.puts += 1
+            return OkPutResponse()
+
+    session = CountingSession()
+    client = QQClient(
+        QQConfig(app_id="", app_secret="", group="G", incoming="#in"), session
+    )
+    merge_attempts = 0
+
+    async def flaky_merge(method, path, **kwargs):
+        nonlocal merge_attempts
+        if path.endswith("/upload_prepare"):
+            return {
+                "upload_id": "U_BDH",
+                "block_size": str(len(data)),
+                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+            }
+        if path.endswith("/upload_part_finish"):
+            return {}
+        if path.endswith("/files"):
+            merge_attempts += 1
+            if merge_attempts < 3:
+                raise QQError(850012, "large file upload, bdh need retry", status=400)
+            return {"file_info": "BDH_RECOVERED"}
+        raise AssertionError(path)
+
+    client.request = flaky_merge
+    assert (
+        asyncio.run(client.upload_group_media("G", data, "big.pdf", 4))
+        == "BDH_RECOVERED"
+    )
+    assert session.puts == 1
+    assert merge_attempts == 3
+    assert sleeps == [1.0, 2.0]

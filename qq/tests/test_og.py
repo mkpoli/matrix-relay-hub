@@ -344,3 +344,71 @@ def test_public_resolver_pins_public_and_blocks_private_ips():
         pass
     else:
         raise AssertionError("expected OSError when any resolved IP is non-public")
+
+
+def test_is_homepage_url_matches_roots_and_locales_only():
+    assert og.is_homepage_url("https://glyphatlas.org/")
+    assert og.is_homepage_url("https://glyphatlas.org")
+    assert og.is_homepage_url("https://glyphatlas.org/zh-Hant")
+    assert og.is_homepage_url("https://rare.glyphatlas.org/zh-Hans/")
+    assert og.is_homepage_url("https://ids.mkpo.li/en")
+    assert not og.is_homepage_url("https://glyphatlas.org/zh-Hant/crop/123")
+    assert not og.is_homepage_url("https://glyphatlas.org/zh-Hant/roadmap")
+    assert not og.is_homepage_url("https://ids.mkpo.li/#%E2%BF%B0%E6%9C%A8%E5%8A%9F")
+    assert not og.is_homepage_url("https://glyphatlas.org/?q=test")
+
+
+def test_fetch_skips_homepage_image_for_configured_domains(monkeypatch):
+    html = (
+        '<html><head>'
+        '<meta property="og:title" content="Glyph Atlas">'
+        '<meta property="og:description" content="Historical character crops">'
+        '<meta property="og:image" content="https://glyphatlas.org/og-default.png">'
+        '</head></html>'
+    ).encode()
+
+    class FakeContent:
+        async def iter_chunked(self, _size):
+            yield html
+
+    class FakeResp:
+        status = 200
+        headers = {"content-type": "text/html; charset=utf-8"}
+        charset = "utf-8"
+        content = FakeContent()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def get(self, _url, **_kwargs):
+            return FakeResp()
+
+    async def fake_validate(u, **_kwargs):
+        return u
+
+    monkeypatch.setattr(og, "_validate_url", fake_validate)
+
+    home_card = asyncio.run(
+        og.fetch(
+            FakeSession(),
+            "https://glyphatlas.org/zh-Hant",
+            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+        )
+    )
+    assert home_card is not None
+    assert home_card.title == "Glyph Atlas"
+    assert home_card.image is None
+
+    sub_card = asyncio.run(
+        og.fetch(
+            FakeSession(),
+            "https://glyphatlas.org/zh-Hant/crop/42",
+            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+        )
+    )
+    assert sub_card is not None
+    assert sub_card.image == "https://glyphatlas.org/og-default.png"

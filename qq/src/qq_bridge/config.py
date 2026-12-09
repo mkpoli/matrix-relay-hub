@@ -57,6 +57,7 @@ class OGConfig:
     enabled: bool = True
     allow_domains: tuple[str, ...] = ()
     deny_domains: tuple[str, ...] = ()
+    skip_homepage_image_domains: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,11 @@ def load(path: str | Path) -> Config:
     og_deny_raw = og_raw.get("deny_domains", [])
     if not isinstance(og_deny_raw, list) or not all(isinstance(x, str) for x in og_deny_raw):
         raise ConfigError("og.deny_domains must be a list of strings")
+    og_skip_home_raw = og_raw.get("skip_homepage_image_domains", [])
+    if not isinstance(og_skip_home_raw, list) or not all(
+        isinstance(x, str) for x in og_skip_home_raw
+    ):
+        raise ConfigError("og.skip_homepage_image_domains must be a list of strings")
     og_cfg = OGConfig(
         enabled=og_enabled,
         allow_domains=tuple(
@@ -210,6 +216,9 @@ def load(path: str | Path) -> Config:
         ),
         deny_domains=tuple(
             cleaned for x in og_deny_raw if (cleaned := x.strip().lower().strip("."))
+        ),
+        skip_homepage_image_domains=tuple(
+            cleaned for x in og_skip_home_raw if (cleaned := x.strip().lower().strip("."))
         ),
     )
 

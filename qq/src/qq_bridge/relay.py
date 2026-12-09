@@ -446,6 +446,9 @@ class Relay:
         self._reply_seq: dict[str, int] = {}
         # Recent inbound QQ msg_ids per group (valid 5 min) for passive replies that bypass the 1000/day proactive cap.
         self._passive_pool: dict[str, list[tuple[str, float]]] = {}
+        # Recent GROUP_AT_MESSAGE_CREATE texts seen by persona bots, so native @bot mentions in QQ
+        # are preserved as Matrix m.mentions even when QQ strips @bot from GROUP_MESSAGE_CREATE.
+        self._recent_persona_at: list[tuple[str, str, float]] = []
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -528,6 +531,35 @@ class Relay:
             msg_id = data.get("id")
             if isinstance(msg_id, str) and msg_id:
                 self._record_passive_msg_id(group, msg_id)
+        if event_type == "GROUP_AT_MESSAGE_CREATE":
+            at_text = strip_leading_mentions(str(data.get("content") or "")).strip()
+            now = time.monotonic()
+            self._recent_persona_at = [
+                entry for entry in self._recent_persona_at if now - entry[2] <= 10.0
+            ]
+            self._recent_persona_at.append((persona_name, at_text, now))
+
+    def _consume_persona_at(self, content: str) -> list[str]:
+        """Match a primary-bot GROUP_MESSAGE_CREATE against recent persona GROUP_AT_MESSAGE_CREATE events."""
+        if not self._recent_persona_at:
+            return []
+        now = time.monotonic()
+        norm = strip_leading_mentions(content).strip()
+        kept: list[tuple[str, str, float]] = []
+        matched_users: list[str] = []
+        for pname, at_text, ts in self._recent_persona_at:
+            if now - ts > 10.0:
+                continue
+            if at_text == norm:
+                persona = self._personas_by_name.get(pname)
+                if persona:
+                    for user in persona.matrix_users:
+                        if user not in matched_users:
+                            matched_users.append(user)
+                continue
+            kept.append((pname, at_text, ts))
+        self._recent_persona_at = kept
+        return matched_users
 
     def resume_pending(self) -> None:
         """Queue the events a previous run left undelivered; only the bridge
@@ -2380,6 +2412,7 @@ class Relay:
             face_images,
             sticker_image=sticker_image,
         )
+        persona_mentions = self._consume_persona_at(content)
         fallback_body, fallback_html = ("", "")
         sticker_fallback = ""
         if sticker_image:
@@ -2398,6 +2431,8 @@ class Relay:
                     payload["formatted_body"] = html_body
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+                if persona_mentions and index == 0:
+                    payload["m.mentions"] = {"user_ids": persona_mentions}
                 try:
                     event_id = await self.matrix.send_message(room_id, ghost, payload)
                     sent.append(event_id)

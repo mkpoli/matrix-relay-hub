@@ -5878,3 +5878,54 @@ strip_prefix = true
     assert loaded.personas[0].matrix_users == ("@fish:example.org",)
     assert loaded.personas[0].app_id == "2"
     assert loaded.personas[0].strip_prefix is True
+
+
+def test_persona_group_at_mention_is_preserved_in_matrix_m_mentions(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        # QQ delivers GROUP_AT_MESSAGE_CREATE to persona bot with @bot already stripped,
+        # followed by GROUP_MESSAGE_CREATE to primary bot with the same stripped text.
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {"group_openid": "G_FISH", "id": "QAT1", "content": " 嗷嗷叫"},
+        )
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "QM1",
+                "author": {"member_openid": "m1", "username": "你家胡妹"},
+                "content": " 嗷嗷叫",
+            }
+        )
+
+    asyncio.run(go())
+    assert len(matrix.sent) == 1
+    payload = matrix.sent[0][2]
+    assert payload["body"] == "嗷嗷叫"
+    assert payload["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+    store.close()

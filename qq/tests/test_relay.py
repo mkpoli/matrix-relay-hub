@@ -5688,3 +5688,45 @@ def test_mixed_twitter_and_og_qq_message_uses_distinct_msg_seq(tmp_path, monkeyp
     seqs = [seq for _, seq in all_replies]
     assert seqs == [1, 2, 3]
     store.close()
+
+
+def test_passive_reply_pool_allocates_five_slots_per_inbound_msg_id_and_rotates(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+
+    async def go():
+        await relay._on_group_message(
+            {
+                "group_openid": "G",
+                "id": "Q1",
+                "author": {"member_openid": "m1", "username": "Alice"},
+                "content": "first",
+            }
+        )
+        await relay._on_group_message(
+            {
+                "group_openid": "G",
+                "id": "Q2",
+                "author": {"member_openid": "m2", "username": "Bob"},
+                "content": "second",
+            }
+        )
+        # 6 Matrix->QQ sends consume Q1 (seq 1..5), then rotate to Q2 (seq 1).
+        for idx in range(6):
+            ev = text_event(body=f"reply {idx}") | {"event_id": f"$r{idx}"}
+            await relay.handle_matrix_event(ev)
+        while not relay._queue.empty():
+            await relay._send_text(relay._queue.get_nowait())
+
+    asyncio.run(go())
+    assert qq.text_replies == [
+        ("Q1", 1),
+        ("Q1", 2),
+        ("Q1", 3),
+        ("Q1", 4),
+        ("Q1", 5),
+        ("Q2", 1),
+    ]
+    store.close()
+

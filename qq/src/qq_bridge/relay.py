@@ -2797,6 +2797,7 @@ class Relay:
             skip_twitter=self.cfg.twitter,
             allow_domains=self.cfg.og.allow_domains,
             deny_domains=self.cfg.og.deny_domains,
+            skip_homepage_image_domains=self.cfg.og.skip_homepage_image_domains,
         )
         if card is None:
             return True

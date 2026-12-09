@@ -37,6 +37,8 @@ enabled = true
 # Optional domain filters (match exact host or subdomains).
 # allow_domains = ["example.org"]
 # deny_domains = ["internal.example.org"]
+# Skip sending og:image for root / locale homepages on these domains (subpages still send images).
+# skip_homepage_image_domains = ["example.org"]
 
 [translate]
 # Send a QQ-only follow-up translation for non-Chinese Matrix messages.

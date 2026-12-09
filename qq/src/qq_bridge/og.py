@@ -479,6 +479,20 @@ def _rewrite_fetch_url(url: str) -> str:
     return url
 
 
+_LOCALE_ROOT_RE = re.compile(
+    r"(?:en|ja|ko|vi|zh(?:-(?:hans|hant|cn|tw|hk))?)", re.IGNORECASE
+)
+
+
+def is_homepage_url(url: str) -> bool:
+    """Return True when url points to a site root or bare locale homepage (no subpage/query/fragment)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.query or parts.fragment:
+        return False
+    seg = parts.path.strip("/")
+    return not seg or bool(_LOCALE_ROOT_RE.fullmatch(seg))
+
+
 async def fetch(
     session: aiohttp.ClientSession | None,
     url: str,
@@ -486,6 +500,7 @@ async def fetch(
     skip_twitter: bool = True,
     allow_domains: tuple[str, ...] = (),
     deny_domains: tuple[str, ...] = (),
+    skip_homepage_image_domains: tuple[str, ...] = (),
 ) -> Card | None:
     """Fetch a public HTML page and return its parsed OG card, or None."""
     headers = {
@@ -538,7 +553,22 @@ async def fetch(
                         html_text = bytes(data[:MAX_HTML]).decode(charset, errors="replace")
                     except LookupError:
                         html_text = bytes(data[:MAX_HTML]).decode("utf-8", errors="replace")
-                    return parse(html_text, current)
+                    card = parse(html_text, current)
+                    if (
+                        card is not None
+                        and card.image
+                        and skip_homepage_image_domains
+                        and host_matches(host, skip_homepage_image_domains)
+                        and (is_homepage_url(card.url) or is_homepage_url(url))
+                    ):
+                        return Card(
+                            url=card.url,
+                            title=card.title,
+                            description=card.description,
+                            site_name=card.site_name,
+                            image=None,
+                        )
+                    return card
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
         log.debug("cannot fetch OG metadata for %s: %s", url, exc)
         return None

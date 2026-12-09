@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlsplit
 
 from . import og, translate, twitter
-from .config import Config
+from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
     QQ_FILE_TYPES,
@@ -394,11 +394,23 @@ class Relay:
         store: Store,
         matrix: MatrixClient,
         qq: QQClient,
+        *,
+        persona_clients: dict[str, QQClient] | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.matrix = matrix
         self.qq = qq
+        self._persona_clients: dict[str, QQClient] = dict(persona_clients or {})
+        self._personas_by_name: dict[str, PersonaConfig] = {p.name: p for p in cfg.personas}
+        self._sender_persona: dict[str, PersonaConfig] = {
+            user: p for p in cfg.personas for user in p.matrix_users
+        }
+        self._persona_groups: dict[str, str] = {}
+        for p in cfg.personas:
+            bound = p.group or (store.meta(f"persona_group:{p.name}") or "")
+            if bound:
+                self._persona_groups[p.name] = bound
         self.domain = cfg.matrix.domain
         self.bot_mxid = cfg.matrix.bot_mxid
         # (pending id, event) pairs from the appservice; the id is None for
@@ -464,6 +476,58 @@ class Relay:
             asyncio.create_task(self._prepare_loop(self._videos)),
             asyncio.create_task(self._retry_rooms()),
         ]
+
+    def _persona_route(self, sender: str) -> tuple[str | None, str, bool]:
+        """Return (persona_name, group_openid, strip_prefix) for a Matrix sender."""
+        persona = self._sender_persona.get(sender)
+        if persona is None:
+            return None, self.cfg.qq.group, False
+        if persona.name not in self._persona_clients:
+            return None, self.cfg.qq.group, False
+        group = self._persona_groups.get(persona.name) or persona.group
+        if not group:
+            return None, self.cfg.qq.group, False
+        return persona.name, group, persona.strip_prefix
+
+    def _qq_for_job(self, job: dict) -> QQClient:
+        pname = job.get("persona")
+        if pname and pname in self._persona_clients:
+            return self._persona_clients[pname]
+        return self.qq
+
+    def _qq_for_group(self, group_openid: str) -> QQClient:
+        if group_openid == self.cfg.qq.group:
+            return self.qq
+        for pname, bound in self._persona_groups.items():
+            if bound == group_openid and pname in self._persona_clients:
+                return self._persona_clients[pname]
+        return self.qq
+
+    async def on_persona_qq_event(
+        self, persona_name: str, event_type: str, data: dict
+    ) -> None:
+        """Handle QQ gateway events for a persona bot without duplicating QQ->Matrix relay.
+
+        Learns the persona's bot-scoped group_openid and collects inbound msg_ids
+        into its passive-reply pool so persona messages bypass the 1000/day proactive cap.
+        """
+        group = data.get("group_openid")
+        if not isinstance(group, str) or not group:
+            return
+        if event_type in (
+            "GROUP_ADD_ROBOT",
+            "GROUP_AT_MESSAGE_CREATE",
+            "GROUP_MESSAGE_CREATE",
+        ):
+            persona = self._personas_by_name.get(persona_name)
+            if persona and not persona.group and self._persona_groups.get(persona_name) != group:
+                self._persona_groups[persona_name] = group
+                self.store.set_meta(f"persona_group:{persona_name}", group)
+                log.info("persona %s bound to QQ group %s", persona_name, group)
+        if event_type in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+            msg_id = data.get("id")
+            if isinstance(msg_id, str) and msg_id:
+                self._record_passive_msg_id(group, msg_id)
 
     def resume_pending(self) -> None:
         """Queue the events a previous run left undelivered; only the bridge
@@ -743,6 +807,7 @@ class Relay:
                 log.debug("ignoring an event already carried to QQ: %s", event_id)
                 return
 
+        persona_name, target_group, strip_prefix = self._persona_route(sender)
         if msgtype in ("m.text", "m.emote"):
             html_body, custom_emojis, emoji_only = _extract_message_emojis(content)
             if emoji_only:
@@ -775,7 +840,9 @@ class Relay:
                         self._enqueue_media(
                             {
                                 "kind": "media",
-                                "group": self.cfg.qq.group,
+                                "group": target_group,
+                                "persona": persona_name,
+                                "strip_prefix": strip_prefix,
                                 "room": room_id,
                                 "event_id": event_id,
                                 "sender": sender,
@@ -797,7 +864,9 @@ class Relay:
                         self._enqueue_media(
                             {
                                 "kind": "media",
-                                "group": self.cfg.qq.group,
+                                "group": target_group,
+                                "persona": persona_name,
+                                "strip_prefix": strip_prefix,
                                 "room": room_id,
                                 "event_id": event_id,
                                 "sender": sender,
@@ -840,18 +909,22 @@ class Relay:
                 )
                 if reply_name:
                     name = f"{name} → {reply_name}"
-            source = f"[{source_tag(sender)}] "
-            tag = f"[{label}] " if self._tagged else ""
-            text = (
-                f"{source}{tag}* {name} {body}"
-                if msgtype == "m.emote"
-                else f"{source}{tag}{name}: {body}"
-            )
+            if strip_prefix:
+                room_tag = f"[{label}] " if (self._tagged and room_id != self._incoming) else ""
+                text = f"{room_tag}* {body}" if msgtype == "m.emote" else f"{room_tag}{body}"
+            else:
+                source = f"[{source_tag(sender)}] "
+                tag = f"[{label}] " if self._tagged else ""
+                text = (
+                    f"{source}{tag}* {name} {body}"
+                    if msgtype == "m.emote"
+                    else f"{source}{tag}{name}: {body}"
+                )
             reply_to = self._reply_event_id(content)
             reference = self._reply_reference(event)
             mention_ref = False
             if reply_to is None and reference is None:
-                reference = self._mention_reference(self.cfg.qq.group, content, body)
+                reference = self._mention_reference(target_group, content, body)
                 mention_ref = reference is not None
             parts = chunk(text)
             media_sent = int(progress["media_sent"]) if progress is not None else 0
@@ -862,13 +935,16 @@ class Relay:
                 self._put(
                     {
                         "kind": "text",
-                        "group": self.cfg.qq.group,
+                        "group": target_group,
+                        "persona": persona_name,
                         "room": room_id,
                         "event_id": event_id,
                         "text": part,
                         "reference": reference if index == 0 else None,
                         "reply_to": reply_to if index == 0 else None,
-                        "fallback_unquoted": bool(sticker or custom_emojis or mention_ref),
+                        "fallback_unquoted": bool(
+                            sticker or custom_emojis or mention_ref or persona_name
+                        ),
                     }
                 )
             total = len(custom_emojis)
@@ -878,7 +954,9 @@ class Relay:
                 self._enqueue_media(
                     {
                         "kind": "media",
-                        "group": self.cfg.qq.group,
+                        "group": target_group,
+                        "persona": persona_name,
+                        "strip_prefix": strip_prefix,
                         "room": room_id,
                         "event_id": event_id,
                         "sender": sender,
@@ -936,7 +1014,9 @@ class Relay:
             self._enqueue_media(
                 {
                     "kind": "media",
-                    "group": self.cfg.qq.group,
+                    "group": target_group,
+                    "persona": persona_name,
+                    "strip_prefix": strip_prefix,
                     "room": room_id,
                     "event_id": event_id,
                     "sender": sender,
@@ -1010,10 +1090,15 @@ class Relay:
                 log.debug("ignoring reaction to unbridged event %s", target)
                 return
             reference_event = target
+        persona_name, target_group, strip_prefix = self._persona_route(sender)
         name = await self._display_name(room_id, sender)
-        source = f"[{source_tag(sender)}] "
-        tag = f"[{label}] " if self._tagged else ""
-        text = chunk(f"{source}{tag}{name} reacted with {emoji}")[0]
+        if strip_prefix:
+            room_tag = f"[{label}] " if (self._tagged and room_id != self._incoming) else ""
+            text = chunk(f"{room_tag}reacted with {emoji}")[0]
+        else:
+            source = f"[{source_tag(sender)}] "
+            tag = f"[{label}] " if self._tagged else ""
+            text = chunk(f"{source}{tag}{name} reacted with {emoji}")[0]
         if is_custom_mxc:
             discord_meta = content.get("fi.mau.discord.reaction")
             animated = bool(
@@ -1022,7 +1107,9 @@ class Relay:
             self._enqueue_media(
                 {
                     "kind": "media",
-                    "group": self.cfg.qq.group,
+                    "group": target_group,
+                    "persona": persona_name,
+                    "strip_prefix": strip_prefix,
                     "room": room_id,
                     "event_id": event_id,
                     "sender": sender,
@@ -1048,12 +1135,14 @@ class Relay:
         self._put(
             {
                 "kind": "text",
-                "group": self.cfg.qq.group,
+                "group": target_group,
+                "persona": persona_name,
                 "room": room_id,
                 "event_id": event_id,
                 "text": text,
                 "reference": reference,
                 "reference_event": reference_event,
+                "fallback_unquoted": bool(persona_name),
             }
         )
 
@@ -1235,7 +1324,9 @@ class Relay:
         recalled = []
         for row in self.store.qq_messages_for_event(event_id):
             try:
-                await self.qq.delete_group_message(row["group_openid"], row["qq_id"])
+                await self._qq_for_group(row["group_openid"]).delete_group_message(
+                    row["group_openid"], row["qq_id"]
+                )
             except QQError as exc:
                 log.info("cannot recall QQ message %s: %s", row["qq_id"], exc)
                 if _transient(exc):
@@ -1529,6 +1620,7 @@ class Relay:
         if not await self._wait_limits(job["group"]):
             self._retry_later(job)
             return False
+        qq = self._qq_for_job(job)
         passive_id, passive_seq = self._take_passive_slot(job["group"], job.get("msg_id"))
         while True:
             for attempt in range(3):
@@ -1539,7 +1631,7 @@ class Relay:
                     )
                     return False
                 try:
-                    response = await self.qq.send_group_text(
+                    response = await qq.send_group_text(
                         job["group"],
                         og.encode_urls_in_text(job["text"]),
                         reference=reference,
@@ -1784,8 +1876,9 @@ class Relay:
                 job["group"], job["content"], media_caption
             )
 
+        strip_prefix = bool(job.get("strip_prefix"))
         speaker = ""
-        if not skip_label and custom_caption is None:
+        if not skip_label and custom_caption is None and not strip_prefix:
             prefix = await self._sender_prefix(job["room"], job["sender"])
             reply_name = await self._reply_target_name(
                 job["room"],
@@ -1799,6 +1892,19 @@ class Relay:
             label_parts: list[str] = []
         elif custom_caption is not None:
             label_parts = [custom_caption]
+        elif strip_prefix:
+            room_label = self._labels.get(job["room"], "")
+            room_tag = (
+                f"[{room_label}] "
+                if (self._tagged and job["room"] != self._incoming and room_label)
+                else ""
+            )
+            if media_caption:
+                label_parts = chunk(f"{room_tag}{media_caption}")
+            elif room_tag:
+                label_parts = [chunk(room_tag.strip())[0]]
+            else:
+                label_parts = []
         elif media_caption:
             label_parts = chunk(f"{speaker}: {media_caption}")
         else:
@@ -1883,12 +1989,13 @@ class Relay:
 
         # Upload before posting the label so a format-refusal re-encode or
         # transient upload error never sends a duplicate label.
+        qq = self._qq_for_job(job)
         forced = bool(job.get("force"))
         prepared = result
         file_info: str | None = None
         while True:
             try:
-                file_info = await self.qq.upload_group_media(
+                file_info = await qq.upload_group_media(
                     job["group"], prepared.data, prepared.filename, prepared.file_type
                 )
                 break
@@ -1975,6 +2082,7 @@ class Relay:
             sent_ok = await self._send_text(
                 {
                     "group": job["group"],
+                    "persona": job.get("persona"),
                     "room": job["room"],
                     "event_id": job["event_id"],
                     "text": part,
@@ -2017,7 +2125,7 @@ class Relay:
                     log.debug("dropping media %s, redacted before send attempt", event_id)
                     return
                 try:
-                    response = await self.qq.send_group_media(
+                    response = await qq.send_group_media(
                         job["group"],
                         file_info,
                         content=None,
@@ -2078,7 +2186,7 @@ class Relay:
                 self._retry_later(job)
                 return
             try:
-                file_info = await self.qq.upload_group_media(
+                file_info = await qq.upload_group_media(
                     job["group"], reprepared.data, reprepared.filename, reprepared.file_type
                 )
             except QQError as exc:

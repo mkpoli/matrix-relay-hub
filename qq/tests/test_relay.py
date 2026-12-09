@@ -5463,7 +5463,7 @@ def test_og_preview_for_matrix_link_sends_summary_and_image_to_qq_only(tmp_path,
     assert qq.sent == [
         (
             "G",
-            "[Our Project] Release v2\n\nHighlights and benchmarks.\n\nhttps://proj.example.org/release",
+            "🔗 Release v2 · Our Project\n▎ Highlights and benchmarks.\nhttps://proj.example.org/release",
             None,
         )
     ]

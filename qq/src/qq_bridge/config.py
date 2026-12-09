@@ -73,6 +73,25 @@ class TranslateConfig:
 
 
 @dataclass(frozen=True)
+class PersonaConfig:
+    """Dedicated QQ bot account that speaks natively for specific Matrix user(s)."""
+
+    name: str
+    matrix_users: tuple[str, ...]
+    app_id: str
+    app_secret: str
+    group: str = ""
+    strip_prefix: bool = True
+    api_base: str = "https://api.bot.qq.com"
+    intents: int = 1 << 25
+    group_per_day: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.app_id and self.app_secret)
+
+
+@dataclass(frozen=True)
 class Config:
     matrix: MatrixConfig
     qq: QQConfig
@@ -84,6 +103,7 @@ class Config:
     twitter: bool = True
     og: OGConfig = OGConfig()
     translate: TranslateConfig = TranslateConfig()
+    personas: tuple[PersonaConfig, ...] = ()
 
 
 def _require(section: dict, key: str, where: str) -> str:
@@ -236,6 +256,55 @@ def load(path: str | Path) -> Config:
         timeout=float(translate_timeout),
     )
 
+    personas_raw = raw.get("persona", [])
+    if not isinstance(personas_raw, list):
+        raise ConfigError("[[persona]] must be a list of tables")
+    personas: list[PersonaConfig] = []
+    seen_persona_names: set[str] = set()
+    seen_persona_users: set[str] = set()
+    for index, entry in enumerate(personas_raw):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"persona[{index}] must be a table")
+        pname = _require(entry, "name", f"persona[{index}]").strip()
+        if not pname or pname in seen_persona_names:
+            raise ConfigError(f"duplicate or empty persona name {pname!r}")
+        users_raw = entry.get("matrix_users")
+        if (
+            not isinstance(users_raw, list)
+            or not users_raw
+            or not all(isinstance(u, str) and u.strip().startswith("@") for u in users_raw)
+        ):
+            raise ConfigError(f"persona[{index}].matrix_users must be a non-empty list of Matrix user IDs")
+        users = tuple(u.strip() for u in users_raw)
+        for u in users:
+            if u in seen_persona_users:
+                raise ConfigError(f"Matrix user {u!r} assigned to multiple personas")
+            seen_persona_users.add(u)
+        strip_prefix = entry.get("strip_prefix", True)
+        if not isinstance(strip_prefix, bool):
+            raise ConfigError(f"persona[{index}].strip_prefix must be a boolean")
+        p_group_per_day = entry.get("group_per_day")
+        if p_group_per_day is not None:
+            if isinstance(p_group_per_day, bool) or not isinstance(p_group_per_day, int) or p_group_per_day <= 0:
+                raise ConfigError(f"persona[{index}].group_per_day must be a positive integer")
+        p_group = entry.get("group", "")
+        if not isinstance(p_group, str):
+            raise ConfigError(f"persona[{index}].group must be a string")
+        seen_persona_names.add(pname)
+        personas.append(
+            PersonaConfig(
+                name=pname,
+                matrix_users=users,
+                app_id=str(entry.get("app_id", "")).strip(),
+                app_secret=str(entry.get("app_secret", "")).strip(),
+                group=p_group.strip(),
+                strip_prefix=strip_prefix,
+                api_base=str(entry.get("api_base", qq.api_base)).rstrip("/"),
+                intents=int(entry.get("intents", qq.intents)),
+                group_per_day=p_group_per_day,
+            )
+        )
+
     state = raw.get("state")
     state_path = Path(state) if state else path.parent / "state.sqlite3"
 
@@ -250,4 +319,5 @@ def load(path: str | Path) -> Config:
         twitter=twitter_enabled,
         og=og_cfg,
         translate=translate_cfg,
+        personas=tuple(personas),
     )

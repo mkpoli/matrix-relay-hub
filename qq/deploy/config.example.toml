@@ -48,3 +48,14 @@ enabled = false
 # Matrix user IDs whose messages are never translated (e.g. the translator bot itself).
 # skip_senders = ["@translator:example.org"]
 # timeout = 20.0
+
+# Optional dedicated QQ bot account(s) that speak natively for specific Matrix user(s)
+# (with their own QQ avatar, name, passive-reply pool, and 1,000/day proactive quota).
+# [[persona]]
+# name = "fish"
+# matrix_users = ["@fish:example.org"]
+# app_id = "CHANGE"
+# app_secret = "CHANGE"
+# Optional bot-scoped group_openid (auto-learned on first group event if omitted).
+# group = ""
+# strip_prefix = true

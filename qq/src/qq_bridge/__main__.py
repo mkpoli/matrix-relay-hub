@@ -67,7 +67,22 @@ async def run(cfg: config.Config) -> None:
         store = Store(cfg.state_path)
         matrix = MatrixClient(cfg.matrix, session)
         qq = QQClient(cfg.qq, session)
-        relay = Relay(cfg, store, matrix, qq)
+        persona_clients: dict[str, QQClient] = {}
+        for persona in cfg.personas:
+            if not persona.enabled:
+                log.warning("persona %s app_id/app_secret are empty; disabled", persona.name)
+                continue
+            p_qq_cfg = config.QQConfig(
+                app_id=persona.app_id,
+                app_secret=persona.app_secret,
+                group=persona.group,
+                incoming=cfg.qq.incoming,
+                api_base=persona.api_base,
+                intents=persona.intents,
+                group_per_day=persona.group_per_day,
+            )
+            persona_clients[persona.name] = QQClient(p_qq_cfg, session)
+        relay = Relay(cfg, store, matrix, qq, persona_clients=persona_clients)
         app = AppService(cfg.matrix, store, relay.incoming)
         await relay.start()
         relay.resume_pending()
@@ -80,6 +95,14 @@ async def run(cfg: config.Config) -> None:
         else:
             log.warning("qq.app_id / qq.app_secret are empty; gateway disabled")
 
+        persona_tasks: list[asyncio.Task] = []
+        for pname, pclient in persona_clients.items():
+            async def _on_persona(event_type: str, data: dict, name: str = pname) -> None:
+                await relay.on_persona_qq_event(name, event_type, data)
+
+            persona_tasks.append(asyncio.create_task(pclient.run(_on_persona)))
+            log.info("QQ persona gateway started: %s", pname)
+
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -88,10 +111,12 @@ async def run(cfg: config.Config) -> None:
         await stop.wait()
         log.info("shutting down")
 
-        if qq_task:
-            qq_task.cancel()
+        for task in [t for t in (qq_task, *persona_tasks) if t is not None]:
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await qq_task
+                await task
+        for pclient in persona_clients.values():
+            await pclient.close()
         await qq.close()
         await relay.stop()
         await app.stop()

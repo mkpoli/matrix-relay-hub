@@ -5773,3 +5773,108 @@ def test_matrix_origin_og_preview_uses_passive_reply_pool_and_retires_bad_id(tmp
     assert qq.media_replies == [("Q_FRESH", 2)]
     store.close()
 
+
+def test_persona_bot_routes_fish_messages_and_auto_learns_group_and_passive_slots(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@fish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        # Before fish bot has learned its group_openid, messages fall back to primary bot.
+        await relay.handle_matrix_event(
+            text_event(sender="@fish:example.org", body="before bind") | {"event_id": "$f0"}
+        )
+        await relay._send_text(relay._queue.get_nowait())
+
+        # Persona bot receives a QQ group event: learns group_openid + passive msg_id,
+        # without duplicating QQ->Matrix relay.
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_MESSAGE_CREATE",
+            {"group_openid": "G_FISH", "id": "QF1", "content": "hi"},
+        )
+
+        # Now fish speaks natively through fish_qq without [M] [中文] prefix, using passive slot QF1.
+        await relay.handle_matrix_event(
+            text_event(sender="@fish:example.org", body="收到，馬上去查～ 🐳") | {"event_id": "$f1"}
+        )
+        # Other users still route through primary_qq with full prefix.
+        await relay.handle_matrix_event(
+            text_event(sender="@alice:example.org", body="hello") | {"event_id": "$a1"}
+        )
+        while not relay._queue.empty():
+            await relay._send_text(relay._queue.get_nowait())
+
+    asyncio.run(go())
+    assert store.meta("persona_group:fish") == "G_FISH"
+    # No QQ->Matrix relay was triggered by on_persona_qq_event.
+    assert matrix.sent == []
+    # Primary bot got the pre-bind fallback + Alice's message.
+    assert len(primary_qq.sent) == 2
+    assert "before bind" in primary_qq.sent[0][1]
+    assert "hello" in primary_qq.sent[1][1]
+    # Fish bot got fish's message cleanly stripped of [M] prefix and sent passively via QF1.
+    assert fish_qq.sent == [("G_FISH", "收到，馬上去查～ 🐳", None)]
+    assert fish_qq.text_replies == [("QF1", 1)]
+    store.close()
+
+
+def test_config_loads_persona_entries(tmp_path):
+    from qq_bridge import config
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+[matrix]
+homeserver = "http://127.0.0.1:8008"
+domain = "example.org"
+as_token = "a"
+hs_token = "h"
+bot_mxid = "@qq:example.org"
+
+[qq]
+app_id = "1"
+app_secret = "s"
+group = "G"
+incoming = "#zh:example.org"
+
+[[room]]
+alias = "#zh:example.org"
+label = "中文"
+
+[[persona]]
+name = "fish"
+matrix_users = ["@fish:example.org"]
+app_id = "2"
+app_secret = "s2"
+strip_prefix = true
+""",
+        encoding="utf-8",
+    )
+    loaded = config.load(cfg_file)
+    assert len(loaded.personas) == 1
+    assert loaded.personas[0].name == "fish"
+    assert loaded.personas[0].matrix_users == ("@fish:example.org",)
+    assert loaded.personas[0].app_id == "2"
+    assert loaded.personas[0].strip_prefix is True

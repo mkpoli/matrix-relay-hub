@@ -411,6 +411,14 @@ class Relay:
             bound = p.group or (store.meta(f"persona_group:{p.name}") or "")
             if bound:
                 self._persona_groups[p.name] = bound
+        raw_echo_ids = store.meta("persona_member_openids") or ""
+        try:
+            loaded_echo_ids = json.loads(raw_echo_ids) if raw_echo_ids else []
+        except ValueError:
+            loaded_echo_ids = []
+        self._persona_member_openids: set[str] = {
+            str(mid) for mid in loaded_echo_ids if isinstance(mid, str) and mid
+        }
         self.domain = cfg.matrix.domain
         self.bot_mxid = cfg.matrix.bot_mxid
         # (pending id, event) pairs from the appservice; the id is None for
@@ -538,6 +546,27 @@ class Relay:
                 entry for entry in self._recent_persona_at if now - entry[2] <= 10.0
             ]
             self._recent_persona_at.append((persona_name, at_text, now))
+
+    def _is_persona_echo(self, member_id: str, name: str) -> bool:
+        """Return True when an inbound QQ message on the primary bot was actually sent by one of our persona bots."""
+        if not self._persona_clients:
+            return False
+        if member_id in self._persona_member_openids:
+            return True
+        bot_names = {
+            uname
+            for client in self._persona_clients.values()
+            if (uname := str(getattr(client, "bot_username", "") or "").strip())
+        }
+        if name and name in bot_names:
+            self._persona_member_openids.add(member_id)
+            self.store.set_meta(
+                "persona_member_openids",
+                json.dumps(sorted(self._persona_member_openids)),
+            )
+            log.info("learned persona bot member_openid %s (%s); suppressing echo", member_id, name)
+            return True
+        return False
 
     def _consume_persona_at(self, content: str) -> list[str]:
         """Match a primary-bot GROUP_MESSAGE_CREATE against recent persona GROUP_AT_MESSAGE_CREATE events."""
@@ -2337,6 +2366,9 @@ class Relay:
         if not member_id:
             return
         name = author.get("username") or str(member_id)[:8]
+        if self._is_persona_echo(str(member_id), str(name)):
+            log.debug("ignoring echo from persona bot %s (%s)", name, member_id)
+            return
         self.store.set_member(group, member_id, name, author.get("member_role"))
         content = str(data.get("content") or "")
         command_text = strip_leading_mentions(content)

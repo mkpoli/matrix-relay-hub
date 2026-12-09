@@ -85,6 +85,8 @@ class QQClient:
         self._events: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
         self._handler = None
         self._worker: asyncio.Task | None = None
+        self.bot_username: str = ""
+        self.bot_id: str = ""
 
     async def access_token(self, force: bool = False) -> str:
         async with self._token_lock:
@@ -376,6 +378,8 @@ class QQClient:
                                     connected_ok = True
                                     backoff = 1
                                     user = payload["d"].get("user", {})
+                                    self.bot_username = str(user.get("username") or "")
+                                    self.bot_id = str(user.get("id") or "")
                                     log.info(
                                         "gateway ready as %s (%s)",
                                         user.get("username"),

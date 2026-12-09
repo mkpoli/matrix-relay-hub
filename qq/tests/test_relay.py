@@ -5929,3 +5929,56 @@ def test_persona_group_at_mention_is_preserved_in_matrix_m_mentions(tmp_path):
     assert payload["body"] == "嗷嗷叫"
     assert payload["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
     store.close()
+
+
+def test_primary_bot_suppresses_persona_bot_echo_and_persists_member_openid(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    fish_qq.bot_username = "大肥魚"
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        # Primary bot receives GROUP_MESSAGE_CREATE for a message posted by persona bot 大肥魚.
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "Q_ECHO_1",
+                "author": {"member_openid": "FISH_BOT_OID", "username": "大肥魚"},
+                "content": "收到，馬上去查～ 🐳",
+            }
+        )
+        # Even if username later changes, persisted member_openid still suppresses echo.
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "Q_ECHO_2",
+                "author": {"member_openid": "FISH_BOT_OID", "username": "other"},
+                "content": "echo 2",
+            }
+        )
+
+    asyncio.run(go())
+    assert matrix.sent == []
+    assert "FISH_BOT_OID" in (store.meta("persona_member_openids") or "")
+    store.close()

@@ -62,6 +62,7 @@ def should_translate(
 
     han = 0
     kana = 0
+    non_no_kana = 0
     hangul = 0
     other_letters = 0
     for ch in cleaned:
@@ -69,17 +70,24 @@ def should_translate(
             han += 1
         elif _is_kana(ch):
             kana += 1
+            if ch != "の":
+                non_no_kana += 1
         elif _is_hangul(ch):
             hangul += 1
         elif ch.isalpha():
             other_letters += 1
 
     # Japanese (hiragana/katakana) or Korean (hangul), even when mixed with Kanji/Hanja.
+    # Suppress a lone decorative 'の' inside otherwise Chinese text.
     if kana + hangul >= 2:
+        return True
+    if hangul == 1 and (han + other_letters >= 1):
+        return True
+    if non_no_kana == 1 and (han + other_letters >= 2):
         return True
 
     # Primarily Chinese text (including Chinese mixed with short English/technical terms).
-    if han > 0 and kana == 0 and hangul == 0:
+    if han > 0 and non_no_kana == 0 and hangul == 0:
         if other_letters < 6 or (han / (han + other_letters)) >= 0.25:
             return False
 

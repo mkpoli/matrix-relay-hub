@@ -1072,7 +1072,8 @@ class Relay:
 
     def _reference_for_event(self, event_id: str) -> str | None:
         row = self.store.conn.execute(
-            "SELECT qq_id, ref_idx FROM messages WHERE event_id = ?", (event_id,)
+            "SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND direction != 'translation' ORDER BY rowid LIMIT 1",
+            (event_id,),
         ).fetchone()
         if not row:
             return None
@@ -1341,20 +1342,34 @@ class Relay:
             return f"{source}{tag}{who}: {body}"
 
         self.store.supersede(target, "edited")
-        self._put(
-            {
-                "kind": "edit",
+        edit_job: dict = {
+            "kind": "edit",
+            "group": self.cfg.qq.group,
+            "room": room_id,
+            "event_id": target,
+            "edit_id": edit_id,
+            "sent_ts": sent_ts,
+            "text": line(name),
+            "marked": line(f"{name} ✎"),
+            "raw_body": raw_body,
+            "stripped_html": new_stripped_html,
+        }
+        if self.cfg.translate.enabled and translate.should_translate(
+            body,
+            sender=sender,
+            skip_senders=self.cfg.translate.skip_senders,
+        ):
+            edit_job["translate_job"] = {
                 "group": self.cfg.qq.group,
                 "room": room_id,
+                "room_label": label,
                 "event_id": target,
-                "edit_id": edit_id,
-                "sent_ts": sent_ts,
-                "text": line(name),
-                "marked": line(f"{name} ✎"),
-                "raw_body": raw_body,
-                "stripped_html": new_stripped_html,
+                "sender": sender,
+                "sender_name": name,
+                "text": body,
+                "edit_ts": sent_ts,
             }
-        )
+        self._put(edit_job)
 
     async def _send_edit(self, job: dict) -> None:
         """Recall the original's QQ copy, then send the edited text in its place. A recall that
@@ -1401,12 +1416,21 @@ class Relay:
             self._record_edit_state(target, job["raw_body"], job.get("stripped_html", ""))
         self.store.mark_edit_done(job["edit_id"], job["event_id"], job.get("sent_ts", 0))
         log.info("relayed an edit of %s (%s)", job["event_id"], "kept" if refused else "recalled")
+        translate_job = job.get("translate_job")
+        if translate_job and self.store.superseded(target) != "redacted":
+            self._queue_translate(translate_job)
 
     # -- outbound queue ---------------------------------------------------
 
+    def _translation_stale(self, event_id: str, edit_ts: int | None = None) -> bool:
+        superseded = self.store.superseded(event_id)
+        if edit_ts is not None:
+            return superseded == "redacted" or self.store.newest_edit(event_id) > edit_ts
+        return bool(superseded)
+
     def _defer_for_target(self, job: dict) -> bool:
-        """Hold a reaction until an in-flight target message finishes delivering."""
-        ref_event = job.get("reference_event")
+        """Hold a reaction or translation until an in-flight target message finishes delivering."""
+        ref_event = job.get("reference_event") or job.get("translation_of")
         if (
             not ref_event
             or job.get("reference") is not None
@@ -1468,8 +1492,9 @@ class Relay:
             return False
         reference = job.get("reference")
         translation_of = job.get("translation_of")
+        edit_ts = job.get("edit_ts")
         if translation_of:
-            if self.store.superseded(translation_of):
+            if self._translation_stale(translation_of, edit_ts):
                 log.debug(
                     "dropping translation for %s, edited or redacted since",
                     translation_of,
@@ -1477,6 +1502,9 @@ class Relay:
                 return False
             target_ref = self._reference_for_event(translation_of)
             if target_ref is None:
+                if self._inflight_events.get(translation_of):
+                    self._inflight_waiters.setdefault(translation_of, []).append(job)
+                    return False
                 log.debug(
                     "skipping translation; target %s was not delivered to QQ",
                     translation_of,
@@ -1501,6 +1529,12 @@ class Relay:
             return False
         while True:
             for attempt in range(3):
+                if translation_of and self._translation_stale(translation_of, edit_ts):
+                    log.debug(
+                        "dropping translation for %s before send, superseded since",
+                        translation_of,
+                    )
+                    return False
                 try:
                     response = await self.qq.send_group_text(
                         job["group"],
@@ -1519,7 +1553,7 @@ class Relay:
                     ):
                         log.info(
                             "QQ refused reference on %s (%s); sending unquoted",
-                            event_id,
+                            event_id or translation_of,
                             exc,
                         )
                         reference = None
@@ -1528,7 +1562,16 @@ class Relay:
                     if _transient(exc):
                         self._retry_later(job)
                     return False
-                self._remember_sent(job["group"], job["room"], job["event_id"], response)
+                if translation_of:
+                    self._remember_sent(
+                        job["group"],
+                        job["room"],
+                        translation_of,
+                        response,
+                        direction="translation",
+                    )
+                else:
+                    self._remember_sent(job["group"], job["room"], job["event_id"], response)
                 if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id
                 else:
@@ -2025,7 +2068,13 @@ class Relay:
         log.info("sent media to QQ group %s: %s", job["group"], response.get("id"))
 
     def _remember_sent(
-        self, group: str, room: str, event_id: str, response: dict
+        self,
+        group: str,
+        room: str,
+        event_id: str,
+        response: dict,
+        *,
+        direction: str = "matrix",
     ) -> None:
         if not room or not event_id or event_id.startswith("command-"):
             return
@@ -2033,7 +2082,7 @@ class Relay:
         if not qq_id:
             return
         ref_idx = (response.get("ext_info") or {}).get("ref_idx")
-        self.store.add_message(qq_id, group, room, event_id, ref_idx, "matrix")
+        self.store.add_message(qq_id, group, room, event_id, ref_idx, direction)
 
     # -- QQ -> Matrix -----------------------------------------------------
 
@@ -2621,7 +2670,8 @@ class Relay:
         if not self.cfg.translate.enabled:
             return False
         event_id = str(job.get("event_id") or "")
-        if event_id and self.store.superseded(event_id):
+        edit_ts = job.get("edit_ts")
+        if event_id and self._translation_stale(event_id, edit_ts):
             return False
         translated = await translate.request_translation(
             self.matrix.session,
@@ -2635,7 +2685,7 @@ class Relay:
         )
         if not translated:
             return False
-        if event_id and self.store.superseded(event_id):
+        if event_id and self._translation_stale(event_id, edit_ts):
             return False
         formatted = translate.format_translation(translated, self.cfg.translate.label)
         parts = chunk(formatted)
@@ -2650,6 +2700,7 @@ class Relay:
                     "reference": None,
                     "reply_to": event_id if index == 0 else None,
                     "translation_of": event_id,
+                    "edit_ts": edit_ts,
                     "fallback_unquoted": True,
                 }
             )

@@ -290,9 +290,9 @@ class Store:
         ).fetchone()[0]
 
     def qq_messages_for_event(self, event_id: str) -> list[sqlite3.Row]:
-        """Every QQ message a Matrix event was sent as, in the order they went out."""
+        """Every QQ message a Matrix event was sent as (including translations), in send order."""
         return self.conn.execute(
-            "SELECT * FROM messages WHERE event_id = ? AND direction = 'matrix' ORDER BY rowid",
+            "SELECT * FROM messages WHERE event_id = ? AND direction IN ('matrix', 'translation') ORDER BY rowid",
             (event_id,),
         ).fetchall()
 

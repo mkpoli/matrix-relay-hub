@@ -90,12 +90,15 @@ def test_should_translate_detects_non_chinese_and_skips_chinese_and_excluded_sen
     # Non-Chinese languages -> True
     assert translate.should_translate("Hello everyone, check this out!") is True
     assert translate.should_translate("新しいフォントを追加しました") is True
+    assert translate.should_translate("お疲れ様") is True
+    assert translate.should_translate("ご注意") is True
     assert translate.should_translate("안녕하세요 여러분") is True
     assert translate.should_translate("What is the reading of 𠀀 in Guangyun?") is True
     assert translate.should_translate("Xin chào mọi người") is True
 
-    # Primarily Chinese (Simplified or Traditional, including mixed technical terms) -> False
+    # Primarily Chinese (Simplified or Traditional, including mixed technical terms or lone decorative の) -> False
     assert translate.should_translate("大家好，這是中文訊息") is False
+    assert translate.should_translate("小明的の筆記") is False
     assert translate.should_translate("我在看 PR 的 CI 日誌") is False
     assert translate.should_translate("这个功能已经修好了") is False
 
@@ -272,7 +275,12 @@ def test_relay_sends_quoted_followup_translation_and_skips_excluded_and_chinese(
         assert qq.sent[0] == ("G1", "[M] alice: Hello everyone, nice to meet you!", None)
         assert qq.sent[1] == ("G1", "[譯] 大家好，這是翻譯！", "REF_1")
         assert len(translate_calls) == 1
+        # Translation copy is tracked for recall & reply routing without inflating sent_count
         assert store.sent_count("$ev1") == 1
+        assert [row["qq_id"] for row in store.qq_messages_for_event("$ev1")] == ["QQ_1", "QQ_2"]
+        assert relay._reference_for_event("$ev1") == "REF_1"
+        assert store.event_for_qq("QQ_2") == "$ev1"
+        assert store.ref_target("G1", "REF_2") == ("!r1:example.org", "$ev1")
 
         # 2. Message from excluded sender (translator bot) -> forwarded, NOT translated
         await relay.handle_matrix_event(
@@ -401,6 +409,14 @@ def test_relay_translates_media_caption(tmp_path: Path, monkeypatch):
         tr_job = relay._translate.get_nowait()
         assert await relay._run_translate(tr_job) is True
         assert captured == ["Look at this photo"]
+
+        # While $img1 is still in flight without a QQ ref, translation is parked instead of dropped
+        media_job = relay._queue.get_nowait()
+        assert media_job["kind"] == "media"
+        relay._inflight_events["$img1"] = 1
+        followup_job = relay._queue.get_nowait()
+        assert await relay._send_text(followup_job) is False
+        assert relay._inflight_waiters.get("$img1") == [followup_job]
         store.close()
 
     asyncio.run(go())

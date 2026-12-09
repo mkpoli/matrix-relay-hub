@@ -60,6 +60,19 @@ class OGConfig:
 
 
 @dataclass(frozen=True)
+class TranslateConfig:
+    """QQ-only translation of non-Chinese Matrix messages via an HTTP endpoint."""
+
+    enabled: bool = False
+    url: str = ""
+    token: str = ""
+    label: str = "譯"
+    target_language: str = "zh-Hant"
+    skip_senders: tuple[str, ...] = ()
+    timeout: float = 20.0
+
+
+@dataclass(frozen=True)
 class Config:
     matrix: MatrixConfig
     qq: QQConfig
@@ -70,6 +83,7 @@ class Config:
     relay_reactions: bool = True
     twitter: bool = True
     og: OGConfig = OGConfig()
+    translate: TranslateConfig = TranslateConfig()
 
 
 def _require(section: dict, key: str, where: str) -> str:
@@ -179,6 +193,49 @@ def load(path: str | Path) -> Config:
         ),
     )
 
+    translate_raw = raw.get("translate", {})
+    if not isinstance(translate_raw, dict):
+        raise ConfigError("[translate] must be a table")
+    translate_enabled = translate_raw.get("enabled", False)
+    if not isinstance(translate_enabled, bool):
+        raise ConfigError("translate.enabled must be a boolean")
+    translate_url = translate_raw.get("url", "")
+    if not isinstance(translate_url, str):
+        raise ConfigError("translate.url must be a string")
+    translate_url = translate_url.strip()
+    if translate_enabled and not translate_url.startswith(("http://", "https://")):
+        raise ConfigError("translate.url must be an http(s) URL when translate.enabled is true")
+    translate_token = translate_raw.get("token", "")
+    if not isinstance(translate_token, str):
+        raise ConfigError("translate.token must be a string")
+    translate_label = translate_raw.get("label", "譯")
+    if not isinstance(translate_label, str):
+        raise ConfigError("translate.label must be a string")
+    translate_target = translate_raw.get("target_language", "zh-Hant")
+    if not isinstance(translate_target, str) or not translate_target.strip():
+        raise ConfigError("translate.target_language must be a non-empty string")
+    translate_skip_raw = translate_raw.get("skip_senders", [])
+    if not isinstance(translate_skip_raw, list) or not all(
+        isinstance(x, str) for x in translate_skip_raw
+    ):
+        raise ConfigError("translate.skip_senders must be a list of strings")
+    translate_timeout = translate_raw.get("timeout", 20.0)
+    if (
+        isinstance(translate_timeout, bool)
+        or not isinstance(translate_timeout, (int, float))
+        or translate_timeout <= 0
+    ):
+        raise ConfigError("translate.timeout must be a positive number")
+    translate_cfg = TranslateConfig(
+        enabled=translate_enabled,
+        url=translate_url,
+        token=translate_token.strip(),
+        label=translate_label.strip(),
+        target_language=translate_target.strip(),
+        skip_senders=tuple(cleaned for x in translate_skip_raw if (cleaned := x.strip())),
+        timeout=float(translate_timeout),
+    )
+
     state = raw.get("state")
     state_path = Path(state) if state else path.parent / "state.sqlite3"
 
@@ -192,4 +249,5 @@ def load(path: str | Path) -> Config:
         relay_reactions=bool(raw.get("relay_reactions", True)),
         twitter=twitter_enabled,
         og=og_cfg,
+        translate=translate_cfg,
     )

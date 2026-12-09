@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlsplit
 
-from . import og, twitter
+from . import og, translate, twitter
 from .config import Config
 from .fit import (
     QQ_AUDIO,
@@ -429,6 +429,7 @@ class Relay:
         # fetch does not hold up the conversation.
         self._twitter: asyncio.Queue[dict] = asyncio.Queue()
         self._og: asyncio.Queue[dict] = asyncio.Queue()
+        self._translate: asyncio.Queue[dict] = asyncio.Queue(maxsize=256)
         # Shared passive-reply sequence budget per inbound QQ msg_id (max 5).
         self._reply_seq: dict[str, int] = {}
         # Media keeps its place in the send queue but is downloaded and shrunk
@@ -456,6 +457,7 @@ class Relay:
             asyncio.create_task(self._send_loop()),
             asyncio.create_task(self._twitter_loop()),
             asyncio.create_task(self._og_loop()),
+            asyncio.create_task(self._translate_loop()),
             asyncio.create_task(self._prepare_loop(self._images)),
             asyncio.create_task(self._prepare_loop(self._videos)),
             asyncio.create_task(self._retry_rooms()),
@@ -607,6 +609,13 @@ class Relay:
     def _queue_og(self, job: dict) -> None:
         """Queue an OG preview for QQ; it counts like any other job for the event."""
         self._put(job, self._og)
+
+    def _queue_translate(self, job: dict) -> None:
+        """Queue a best-effort QQ-only translation without blocking relay delivery."""
+        try:
+            self._translate.put_nowait(job)
+        except asyncio.QueueFull:
+            log.debug("translation queue full; dropping translation for %s", job.get("event_id"))
 
     def _finish(self, job: dict) -> None:
         event_id = job.get("event_id")
@@ -899,6 +908,28 @@ class Relay:
                         "reply_id": None,
                     }
                 )
+            if (
+                self.cfg.translate.enabled
+                and not sticker
+                and text_sent == 0
+                and event_id
+                and translate.should_translate(
+                    body,
+                    sender=sender,
+                    skip_senders=self.cfg.translate.skip_senders,
+                )
+            ):
+                self._queue_translate(
+                    {
+                        "group": self.cfg.qq.group,
+                        "room": room_id,
+                        "room_label": label,
+                        "event_id": event_id,
+                        "sender": sender,
+                        "sender_name": name,
+                        "text": body,
+                    }
+                )
         elif msgtype in QQ_FILE_TYPES:
             self._enqueue_media(
                 {
@@ -914,6 +945,25 @@ class Relay:
                     "media_total": 1,
                 }
             )
+            if self.cfg.translate.enabled and not sticker and event_id:
+                caption = _media_caption(content)
+                if caption and translate.should_translate(
+                    caption,
+                    sender=sender,
+                    skip_senders=self.cfg.translate.skip_senders,
+                ):
+                    name = await self._display_name(room_id, sender)
+                    self._queue_translate(
+                        {
+                            "group": self.cfg.qq.group,
+                            "room": room_id,
+                            "room_label": label,
+                            "event_id": event_id,
+                            "sender": sender,
+                            "sender_name": name,
+                            "text": caption,
+                        }
+                    )
 
     async def _handle_reaction(
         self, event: dict, room_id: str, sender: str, label: str
@@ -1417,7 +1467,24 @@ class Relay:
             log.debug("dropping a queued part of %s, edited or redacted since", event_id)
             return False
         reference = job.get("reference")
-        if reference is None and job.get("reference_event"):
+        translation_of = job.get("translation_of")
+        if translation_of:
+            if self.store.superseded(translation_of):
+                log.debug(
+                    "dropping translation for %s, edited or redacted since",
+                    translation_of,
+                )
+                return False
+            target_ref = self._reference_for_event(translation_of)
+            if target_ref is None:
+                log.debug(
+                    "skipping translation; target %s was not delivered to QQ",
+                    translation_of,
+                )
+                return False
+            if reference is None and job.get("reply_to"):
+                reference = target_ref
+        elif reference is None and job.get("reference_event"):
             reference = self._reference_for_event(job["reference_event"])
             if reference is None:
                 log.debug(
@@ -1960,7 +2027,7 @@ class Relay:
     def _remember_sent(
         self, group: str, room: str, event_id: str, response: dict
     ) -> None:
-        if not room or event_id.startswith("command-"):
+        if not room or not event_id or event_id.startswith("command-"):
             return
         qq_id = response.get("id")
         if not qq_id:
@@ -2540,6 +2607,53 @@ class Relay:
             if not delivered:
                 self._retry_later(job)
             self._finish(job)
+
+    async def _translate_loop(self) -> None:
+        while True:
+            job = await self._translate.get()
+            try:
+                await self._run_translate(job)
+            except Exception:
+                log.exception("failed to translate event %s", job.get("event_id"))
+
+    async def _run_translate(self, job: dict) -> bool:
+        """Translate one Matrix message and queue a QQ-only follow-up quoting it."""
+        if not self.cfg.translate.enabled:
+            return False
+        event_id = str(job.get("event_id") or "")
+        if event_id and self.store.superseded(event_id):
+            return False
+        translated = await translate.request_translation(
+            self.matrix.session,
+            url=self.cfg.translate.url,
+            token=self.cfg.translate.token,
+            text=str(job.get("text") or ""),
+            target_language=self.cfg.translate.target_language,
+            sender=str(job.get("sender_name") or ""),
+            room=str(job.get("room_label") or ""),
+            timeout=self.cfg.translate.timeout,
+        )
+        if not translated:
+            return False
+        if event_id and self.store.superseded(event_id):
+            return False
+        formatted = translate.format_translation(translated, self.cfg.translate.label)
+        parts = chunk(formatted)
+        for index, part in enumerate(parts):
+            self._queue.put_nowait(
+                {
+                    "kind": "text",
+                    "group": job["group"],
+                    "room": job["room"],
+                    "event_id": "",
+                    "text": part,
+                    "reference": None,
+                    "reply_to": event_id if index == 0 else None,
+                    "translation_of": event_id,
+                    "fallback_unquoted": True,
+                }
+            )
+        return True
 
     async def _expand_og(self, job: dict) -> bool:
         """Generate one QQ-only OG preview; False asks pending-event retry to keep it."""

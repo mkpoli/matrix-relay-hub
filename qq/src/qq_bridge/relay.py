@@ -52,7 +52,7 @@ from .store import Store
 
 log = logging.getLogger(__name__)
 
-MAX_MEDIA_DOWNLOAD = 40 * 1024 * 1024
+MAX_MEDIA_DOWNLOAD = 120 * 1024 * 1024
 _MAX_DECLARED_SIZE_BYTES = 10**18
 
 
@@ -1437,7 +1437,7 @@ class Relay:
                 try:
                     response = await self.qq.send_group_text(
                         job["group"],
-                        job["text"],
+                        og.encode_urls_in_text(job["text"]),
                         reference=reference,
                         msg_id=job.get("msg_id"),
                     )

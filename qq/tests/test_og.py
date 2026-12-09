@@ -176,6 +176,17 @@ def test_rewrite_fetch_url_promotes_ids_workshop_hash_fragment():
     assert og._rewrite_fetch_url("https://example.org/#section") == "https://example.org/#section"
 
 
+def test_ascii_url_and_encode_urls_in_text_for_qq_highlighting():
+    raw = "https://commons.wikimedia.org/wiki/Category:輶軒使者絕代語釋別國方言"
+    enc = og.ascii_url(raw)
+    assert enc.isascii()
+    assert "%E8%BC%B6%E8%BB%92" in enc
+    assert og.ascii_url(enc) == enc
+    msg = f"[M] [中文] 大肥魚: {raw} 看看"
+    out = og.encode_urls_in_text(msg)
+    assert out == f"[M] [中文] 大肥魚: {enc} 看看"
+
+
 def test_fetch_follows_public_redirect_and_parses_html(monkeypatch):
     _allow_public_dns(monkeypatch)
     session = _FakeSession(

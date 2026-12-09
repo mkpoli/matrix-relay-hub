@@ -412,6 +412,33 @@ def parse(html_text: str, page_url: str) -> Card | None:
     )
 
 
+_TEXT_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]}]+")
+
+
+def ascii_url(url: str) -> str:
+    """Percent-encode non-ASCII characters in URL path/query/fragment (and IDNA-encode host)
+    so QQ highlights the entire link as clickable instead of breaking at CJK characters."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    try:
+        host.encode("ascii")
+        netloc = parts.netloc
+    except UnicodeEncodeError:
+        ascii_host = host.encode("idna").decode("ascii")
+        netloc = parts.netloc.replace(host, ascii_host, 1)
+    path = urllib.parse.quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = urllib.parse.quote(parts.query, safe="=&/:@!$'()*+,;-._~%?")
+    fragment = urllib.parse.quote(parts.fragment, safe="/:@!$&'()*+,;=-._~%?")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, path, query, fragment))
+
+
+def encode_urls_in_text(text: str) -> str:
+    """Percent-encode non-ASCII characters inside any http(s) URLs in text sent to QQ."""
+    if not text or ("http://" not in text and "https://" not in text):
+        return text
+    return _TEXT_URL_RE.sub(lambda m: ascii_url(m.group(0)), text)
+
+
 def format_card(card: Card) -> str:
     """Format an OG card as a compact QQ embed block distinct from [M]/[D]/[T] bridge headers."""
     host = (urllib.parse.urlsplit(card.url).hostname or "").lower()
@@ -428,7 +455,7 @@ def format_card(card: Card) -> str:
             line = line.strip()
             if line:
                 lines.append(f"▎ {line}")
-    lines.append(card.url)
+    lines.append(ascii_url(card.url))
     return "\n".join(lines).strip()
 
 

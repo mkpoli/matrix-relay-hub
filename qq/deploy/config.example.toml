@@ -37,3 +37,14 @@ enabled = true
 # Optional domain filters (match exact host or subdomains).
 # allow_domains = ["example.org"]
 # deny_domains = ["internal.example.org"]
+
+[translate]
+# Send a QQ-only follow-up translation for non-Chinese Matrix messages.
+enabled = false
+# url = "http://127.0.0.1:29340/translate"
+# token = "CHANGE"
+# label = "譯"
+# target_language = "zh-Hant"
+# Matrix user IDs whose messages are never translated (e.g. the translator bot itself).
+# skip_senders = ["@translator:example.org"]
+# timeout = 20.0

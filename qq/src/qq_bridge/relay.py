@@ -432,6 +432,8 @@ class Relay:
         self._translate: asyncio.Queue[dict] = asyncio.Queue(maxsize=256)
         # Shared passive-reply sequence budget per inbound QQ msg_id (max 5).
         self._reply_seq: dict[str, int] = {}
+        # Recent inbound QQ msg_ids per group (valid 5 min) for passive replies that bypass the 1000/day proactive cap.
+        self._passive_pool: dict[str, list[tuple[str, float]]] = {}
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -1527,6 +1529,7 @@ class Relay:
         if not await self._wait_limits(job["group"]):
             self._retry_later(job)
             return False
+        passive_id, passive_seq = self._take_passive_slot(job["group"], job.get("msg_id"))
         while True:
             for attempt in range(3):
                 if translation_of and self._translation_stale(translation_of, edit_ts):
@@ -1540,7 +1543,8 @@ class Relay:
                         job["group"],
                         og.encode_urls_in_text(job["text"]),
                         reference=reference,
-                        msg_id=job.get("msg_id"),
+                        msg_id=passive_id,
+                        msg_seq=passive_seq,
                     )
                 except QQError as exc:
                     if exc.rate_limited and attempt < 2:
@@ -1557,6 +1561,15 @@ class Relay:
                             exc,
                         )
                         reference = None
+                        break
+                    if passive_id and not _transient(exc) and exc.code != 40034146:
+                        log.info(
+                            "QQ refused passive msg_id on %s (%s); retrying proactively",
+                            event_id or translation_of,
+                            exc,
+                        )
+                        self._retire_passive_msg_id(job["group"], passive_id)
+                        passive_id, passive_seq = None, 1
                         break
                     log.warning("cannot send to %s: %s", job["group"], exc)
                     if _transient(exc):
@@ -1995,15 +2008,22 @@ class Relay:
             return
 
         response: dict | None = None
+        passive_id, passive_seq = self._take_passive_slot(job["group"])
         while True:
             reencode = False
+            retry_proactive = False
             for attempt in range(3):
                 if self._superseded_media(job):
                     log.debug("dropping media %s, redacted before send attempt", event_id)
                     return
                 try:
                     response = await self.qq.send_group_media(
-                        job["group"], file_info, content=None, reference=None
+                        job["group"],
+                        file_info,
+                        content=None,
+                        reference=None,
+                        msg_id=passive_id,
+                        msg_seq=passive_seq,
                     )
                     break
                 except QQError as exc:
@@ -2014,6 +2034,16 @@ class Relay:
                         )
                         forced = True
                         reencode = True
+                        break
+                    if passive_id and not _transient(exc) and exc.code != 40034146:
+                        log.info(
+                            "QQ refused passive msg_id for media %s (%s); retrying proactively",
+                            event_id,
+                            exc,
+                        )
+                        self._retire_passive_msg_id(job["group"], passive_id)
+                        passive_id, passive_seq = None, 1
+                        retry_proactive = True
                         break
                     if _transient(exc) and attempt < 2:
                         await asyncio.sleep(
@@ -2029,6 +2059,8 @@ class Relay:
                     return
             if response is not None:
                 break
+            if retry_proactive:
+                continue
             if not reencode:
                 return
             reprepared = await self._prepare_forced_media(job)
@@ -2204,6 +2236,8 @@ class Relay:
         member_ref = ref_idx or qq_id
         if member_ref:
             self.store.set_member_last_ref(group, str(member_id), member_ref)
+        if qq_id:
+            self._record_passive_msg_id(group, str(qq_id))
         sent: list[str] = []
         attachments = [
             item for item in data.get("attachments") or [] if isinstance(item, dict)
@@ -2527,6 +2561,49 @@ class Relay:
             self._reply_seq.pop(oldest, None)
         self._reply_seq[reply_id] = seq
         return seq
+
+    def _record_passive_msg_id(self, group: str, msg_id: str) -> None:
+        """Remember an inbound QQ msg_id for up to 270s so outbound relays can send passive replies."""
+        if not group or not msg_id:
+            return
+        now = time.monotonic()
+        cutoff = now - 270.0
+        pool = [
+            (mid, ts)
+            for mid, ts in self._passive_pool.get(group, ())
+            if ts > cutoff and mid != msg_id and self._reply_seq.get(mid, 0) < 5
+        ]
+        pool.append((msg_id, now))
+        self._passive_pool[group] = pool[-32:]
+
+    def _retire_passive_msg_id(self, group: str, msg_id: str) -> None:
+        """Remove a rejected/expired msg_id from a group's passive pool."""
+        pool = self._passive_pool.get(group)
+        if pool:
+            self._passive_pool[group] = [(mid, ts) for mid, ts in pool if mid != msg_id]
+        self._reply_seq[msg_id] = 5
+
+    def _take_passive_slot(
+        self, group: str, explicit_id: str | None = None
+    ) -> tuple[str | None, int]:
+        """Allocate a passive (msg_id, msg_seq) slot from explicit_id or recent inbound QQ messages."""
+        if explicit_id:
+            seq = self._next_reply_seq(explicit_id)
+            if seq is not None:
+                return explicit_id, seq
+        now = time.monotonic()
+        cutoff = now - 270.0
+        pool = [
+            (mid, ts)
+            for mid, ts in self._passive_pool.get(group, ())
+            if ts > cutoff and self._reply_seq.get(mid, 0) < 5
+        ]
+        self._passive_pool[group] = pool
+        for mid, _ts in pool:
+            seq = self._next_reply_seq(mid)
+            if seq is not None:
+                return mid, seq
+        return None, 1
 
     async def _send_tweet_post(
         self, post: twitter.Post, group: str, reply_id: str | None = None

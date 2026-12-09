@@ -413,20 +413,43 @@ def parse(html_text: str, page_url: str) -> Card | None:
 
 
 def format_card(card: Card) -> str:
-    """Format an OG card as a compact QQ group message."""
+    """Format an OG card as a compact QQ embed block distinct from [M]/[D]/[T] bridge headers."""
     host = (urllib.parse.urlsplit(card.url).hostname or "").lower()
     if host.startswith("www."):
         host = host[4:]
     label = card.site_name or host or "Link"
     if card.title and card.title.lower() != label.lower():
-        head = f"[{label}] {card.title}"
+        head = f"🔗 {card.title} · {label}"
     else:
-        head = f"[{label}]"
+        head = f"🔗 {label}"
     lines = [head]
     if card.description and card.description != card.title:
-        lines.extend(("", card.description))
-    lines.extend(("", card.url))
+        for line in card.description.splitlines():
+            line = line.strip()
+            if line:
+                lines.append(f"▎ {line}")
+    lines.append(card.url)
     return "\n".join(lines).strip()
+
+
+_IDS_PATH_UNSAFE = frozenset("/?#%")
+
+
+def _rewrite_fetch_url(url: str) -> str:
+    """Rewrite hash-fragment URLs for known SPA routes that expose path-based OG endpoints.
+
+    HTTP servers never receive URL fragments, so `https://ids.mkpo.li/#%E2%BF%B5...` would
+    otherwise fetch the generic homepage card instead of the per-IDS preview.
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host == "ids.mkpo.li" and parts.path in ("", "/") and not parts.query and parts.fragment:
+        decoded = urllib.parse.unquote(parts.fragment)
+        if any(ch in _IDS_PATH_UNSAFE for ch in decoded):
+            encoded = urllib.parse.quote(decoded, safe="")
+            return f"https://ids.mkpo.li/?ids={encoded}"
+        return f"https://ids.mkpo.li/{parts.fragment}"
+    return url
 
 
 async def fetch(
@@ -443,7 +466,7 @@ async def fetch(
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
     }
     use_pinned = session is None or isinstance(session, aiohttp.ClientSession)
-    current = url
+    current = _rewrite_fetch_url(url)
     try:
         async with _request_session(session) as client:
             for _ in range(MAX_REDIRECTS + 1):

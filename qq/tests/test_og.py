@@ -151,7 +151,7 @@ def test_format_card_formats_site_title_description_and_url():
         image=None,
     )
     assert og.format_card(card) == (
-        "[Example] Hello World\n\nA short summary.\n\nhttps://www.example.org/post"
+        "🔗 Hello World · Example\n▎ A short summary.\nhttps://www.example.org/post"
     )
 
 
@@ -163,7 +163,17 @@ def test_format_card_uses_host_when_site_name_missing_and_avoids_repeats():
         site_name="",
         image=None,
     )
-    assert og.format_card(card) == "[example.org]\n\nhttps://www.example.org/post"
+    assert og.format_card(card) == "🔗 example.org\nhttps://www.example.org/post"
+
+
+def test_rewrite_fetch_url_promotes_ids_workshop_hash_fragment():
+    assert og._rewrite_fetch_url("https://ids.mkpo.li/#%E2%BF%B5%E6%88%8A%F0%A0%83%8C") == (
+        "https://ids.mkpo.li/%E2%BF%B5%E6%88%8A%F0%A0%83%8C"
+    )
+    assert og._rewrite_fetch_url("https://ids.mkpo.li/#%E2%BF%B0a%2Fb") == (
+        "https://ids.mkpo.li/?ids=%E2%BF%B0a%2Fb"
+    )
+    assert og._rewrite_fetch_url("https://example.org/#section") == "https://example.org/#section"
 
 
 def test_fetch_follows_public_redirect_and_parses_html(monkeypatch):

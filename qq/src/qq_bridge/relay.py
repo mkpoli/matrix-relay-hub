@@ -2818,9 +2818,13 @@ class Relay:
         text = og.format_card(card)
         delivered = False
         for part in chunk(text):
-            seq = self._next_reply_seq(reply_id)
-            if seq is None:
-                break
+            if reply_id is not None:
+                passive_id: str | None = reply_id
+                seq = self._next_reply_seq(reply_id)
+                if seq is None:
+                    break
+            else:
+                passive_id, seq = self._take_passive_slot(group)
             if not await self._wait_limits(group):
                 return delivered
             for attempt in range(3):
@@ -2828,10 +2832,20 @@ class Relay:
                     await self.qq.send_group_text(
                         group,
                         part,
-                        msg_id=reply_id,
+                        msg_id=passive_id,
                         msg_seq=seq,
                     )
                 except QQError as exc:
+                    if (
+                        reply_id is None
+                        and passive_id is not None
+                        and not _transient(exc)
+                        and exc.code != 40034146
+                        and attempt < 2
+                    ):
+                        self._retire_passive_msg_id(group, passive_id)
+                        passive_id, seq = self._take_passive_slot(group)
+                        continue
                     if exc.rate_limited and attempt < 2:
                         await asyncio.sleep(3 * (attempt + 1))
                         continue
@@ -2863,20 +2877,34 @@ class Relay:
         except Unfit as exc:
             log.info("cannot prepare OG image %s: %s", _redact_url_for_log(card.image), exc)
             return True
-        seq = self._next_reply_seq(reply_id)
-        if seq is None:
-            return True
+        if reply_id is not None:
+            img_msg_id: str | None = reply_id
+            seq = self._next_reply_seq(reply_id)
+            if seq is None:
+                return True
+        else:
+            img_msg_id, seq = self._take_passive_slot(group)
         if not await self._wait_limits(group):
             return True
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 info = await self.qq.upload_group_media(
                     group, prepared.data, prepared.filename, prepared.file_type
                 )
                 await self.qq.send_group_media(
-                    group, info, msg_id=reply_id, msg_seq=seq
+                    group, info, msg_id=img_msg_id, msg_seq=seq
                 )
             except QQError as exc:
+                if (
+                    reply_id is None
+                    and img_msg_id is not None
+                    and not _transient(exc)
+                    and exc.code not in (40034146, QQ_FORMAT_REFUSED)
+                    and attempt < 2
+                ):
+                    self._retire_passive_msg_id(group, img_msg_id)
+                    img_msg_id, seq = self._take_passive_slot(group)
+                    continue
                 if exc.code == QQ_FORMAT_REFUSED and attempt == 0:
                     log.info(
                         "QQ refused the format of OG image %s; re-encoding",

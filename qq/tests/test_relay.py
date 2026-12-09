@@ -5730,3 +5730,46 @@ def test_passive_reply_pool_allocates_five_slots_per_inbound_msg_id_and_rotates(
     ]
     store.close()
 
+
+def test_matrix_origin_og_preview_uses_passive_reply_pool_and_retires_bad_id(tmp_path, monkeypatch):
+    from qq_bridge import og
+    from qq_bridge.qq import QQError
+
+    class RejectFirstBadIdQQ(FakeQQ):
+        def __init__(self):
+            super().__init__()
+            self.rejected = False
+
+        async def send_group_text(self, group, text, *, msg_id=None, msg_seq=1, reference=None):
+            if not self.rejected and msg_id == "Q_OLD":
+                self.rejected = True
+                raise QQError(40034005, "bad msg_id", status=400)
+            return await super().send_group_text(
+                group, text, msg_id=msg_id, msg_seq=msg_seq, reference=reference
+            )
+
+    qq = RejectFirstBadIdQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay._record_passive_msg_id("G", "Q_OLD")
+    relay._record_passive_msg_id("G", "Q_FRESH")
+
+    async def fake_download(_session, _url):
+        return b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png"
+
+    monkeypatch.setattr(og, "download_image", fake_download)
+    card = og.Card(
+        url="https://glyphatlas.org/zh-Hant",
+        title="字形大圖譜",
+        description="歷史寫本與刻本字形",
+        site_name="Glyph Atlas",
+        image="https://glyphatlas.org/og.png",
+    )
+
+    ok = asyncio.run(relay._send_og_card(card, "G", reply_id=None))
+    assert ok is True
+    # Q_OLD was retired on 40034005; text and image both fell through to Q_FRESH passive slots.
+    assert qq.text_replies == [("Q_FRESH", 1)]
+    assert qq.media_replies == [("Q_FRESH", 2)]
+    store.close()
+

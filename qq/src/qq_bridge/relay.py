@@ -540,7 +540,8 @@ class Relay:
             if isinstance(msg_id, str) and msg_id:
                 self._record_passive_msg_id(group, msg_id)
         if event_type == "GROUP_AT_MESSAGE_CREATE":
-            at_text = strip_leading_mentions(str(data.get("content") or "")).strip()
+            at_text = self._normalize_persona_at_text(str(data.get("content") or ""))
+            log.info("persona %s QQ GROUP_AT_MESSAGE_CREATE group=%s len=%d", persona_name, group, len(at_text))
             now = time.monotonic()
             self._recent_persona_at = [
                 entry for entry in self._recent_persona_at if now - entry[2] <= 10.0
@@ -568,12 +569,54 @@ class Relay:
             return True
         return False
 
+    @staticmethod
+    def _normalize_persona_at_text(content: str) -> str:
+        """Normalize text for cross-bot GROUP_AT_MESSAGE_CREATE matching, stripping <@openid> tags
+        whose openids differ between the primary and persona QQ bots."""
+        text = strip_leading_mentions(content)
+        text = re.sub(r"<@[^>]+>", " ", text)
+        return " ".join(text.split())
+
+    def _persona_mentions_from_payload(self, mentions: list[dict] | None) -> list[str]:
+        """Extract persona Matrix user IDs directly from a primary-bot GROUP_MESSAGE_CREATE mentions list."""
+        if not mentions or not self._persona_clients:
+            return []
+        by_name: dict[str, list[str]] = {}
+        for pname, client in self._persona_clients.items():
+            persona = self._personas_by_name.get(pname)
+            if not persona:
+                continue
+            uname = str(getattr(client, "bot_username", "") or "").strip()
+            if uname:
+                by_name[uname] = list(persona.matrix_users)
+        matched: list[str] = []
+        single_persona_users: list[str] = []
+        if len(self._persona_clients) == 1:
+            only = self._personas_by_name.get(next(iter(self._persona_clients)))
+            if only:
+                single_persona_users = list(only.matrix_users)
+        for mention in mentions:
+            if not isinstance(mention, dict):
+                continue
+            name = str(mention.get("username") or mention.get("nickname") or "").strip()
+            users = by_name.get(name, [])
+            if not users and single_persona_users:
+                for key in ("id", "member_openid", "user_openid"):
+                    val = str(mention.get(key) or "")
+                    if val and val in self._persona_member_openids:
+                        users = single_persona_users
+                        break
+            for user in users:
+                if user not in matched:
+                    matched.append(user)
+        return matched
+
     def _consume_persona_at(self, content: str) -> list[str]:
         """Match a primary-bot GROUP_MESSAGE_CREATE against recent persona GROUP_AT_MESSAGE_CREATE events."""
         if not self._recent_persona_at:
             return []
         now = time.monotonic()
-        norm = strip_leading_mentions(content).strip()
+        norm = self._normalize_persona_at_text(content)
         kept: list[tuple[str, str, float]] = []
         matched_users: list[str] = []
         for pname, at_text, ts in self._recent_persona_at:
@@ -2471,7 +2514,20 @@ class Relay:
             face_images,
             sticker_image=sticker_image,
         )
-        persona_mentions = self._consume_persona_at(content)
+        persona_mentions = self._persona_mentions_from_payload(data.get("mentions"))
+        for user in self._consume_persona_at(content):
+            if user not in persona_mentions:
+                persona_mentions.append(user)
+        if (
+            not persona_mentions
+            and self._persona_clients
+            and (content.startswith((" ", "\u2005")) or not content.strip())
+        ):
+            # When someone @-mentions a persona bot in QQ, QQ strips @bot leaving a leading space
+            # and delivers GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE over separate WebSockets.
+            # Yield briefly so a slightly later GROUP_AT_MESSAGE_CREATE can still correlate.
+            await asyncio.sleep(0.35)
+            persona_mentions = self._consume_persona_at(content)
         fallback_body, fallback_html = ("", "")
         sticker_fallback = ""
         if sticker_image:

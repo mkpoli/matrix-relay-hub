@@ -982,11 +982,7 @@ class Relay:
                     else f"{source}{tag}{name}: {body}"
                 )
             reply_to = self._reply_event_id(content)
-            reference = (
-                self._reference_for_event(reply_to, target_group)
-                if (reply_to and persona_name)
-                else self._reply_reference(event)
-            )
+            reference = self._reply_reference(event, target_group)
             mention_ref = False
             if reply_to is None and reference is None:
                 reference = self._mention_reference(target_group, content, body)
@@ -1254,11 +1250,13 @@ class Relay:
         target = in_reply_to.get("event_id")
         return target if isinstance(target, str) and target else None
 
-    def _reply_reference(self, event: dict) -> str | None:
+    def _reply_reference(
+        self, event: dict, group: str | None = None
+    ) -> str | None:
         target = self._reply_event_id(event.get("content") or {})
         if not target or self.store.superseded(target) == "redacted":
             return None
-        return self._reference_for_event(target)
+        return self._reference_for_event(target, group)
 
     def _mention_reference(
         self, group: str, content: dict, body: str
@@ -1689,9 +1687,7 @@ class Relay:
         elif reference is None and job.get("reply_to"):
             reply_to = job["reply_to"]
             if self.store.superseded(reply_to) != "redacted":
-                reference = self._reference_for_event(
-                    reply_to, job["group"] if job.get("persona") else None
-                )
+                reference = self._reference_for_event(reply_to, job["group"])
         send_group = job["group"]
         if not await self._wait_limits(send_group):
             self._retry_later(job)
@@ -1925,7 +1921,7 @@ class Relay:
         elif reference is None and not job.get("reaction"):
             reply_to = job.get("reply_to") or self._reply_event_id(job["content"])
             reference = (
-                self._reference_for_event(reply_to)
+                self._reference_for_event(reply_to, job["group"])
                 if reply_to and self.store.superseded(reply_to) != "redacted"
                 else None
             )

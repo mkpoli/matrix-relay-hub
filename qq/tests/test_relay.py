@@ -5928,6 +5928,68 @@ def test_persona_group_at_mention_is_preserved_in_matrix_m_mentions(tmp_path):
     payload = matrix.sent[0][2]
     assert payload["body"] == "嗷嗷叫"
     assert payload["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+
+    # 2. Multi-mention message with different per-bot <@openid> tags still matches.
+    async def go_multi():
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {"group_openid": "G_FISH", "id": "QAT2", "content": " 推荐工作流，比如<@PERSONA_U2> 刚才标注的"},
+        )
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "QM2",
+                "author": {"member_openid": "m2", "username": "老赵"},
+                "content": " 推荐工作流，比如<@PRIMARY_U2> 刚才标注的",
+                "mentions": [{"member_openid": "PRIMARY_U2", "username": "千千结"}],
+            }
+        )
+
+    asyncio.run(go_multi())
+    assert matrix.sent[-1][2]["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+
+    # 3. Primary GROUP_MESSAGE_CREATE arriving slightly BEFORE persona GROUP_AT_MESSAGE_CREATE still correlates.
+    async def go_race():
+        async def delayed_at():
+            await asyncio.sleep(0.05)
+            await relay.on_persona_qq_event(
+                "fish",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_FISH", "id": "QAT3", "content": " 晚到一下"},
+            )
+
+        await asyncio.gather(
+            relay._on_group_message(
+                {
+                    "group_openid": cfg.qq.group,
+                    "id": "QM3",
+                    "author": {"member_openid": "m2", "username": "老赵"},
+                    "content": " 晚到一下",
+                }
+            ),
+            delayed_at(),
+        )
+
+    asyncio.run(go_race())
+    assert matrix.sent[-1][2]["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+
+    # 4. Primary mentions list carrying persona bot_username resolves directly with zero wait.
+    fish_qq.bot_username = "大肥魚"
+
+    async def go_direct_mention():
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "QM4",
+                "author": {"member_openid": "m2", "username": "老赵"},
+                "content": "<@FISH_OID> 直接带mentions",
+                "mentions": [{"member_openid": "FISH_OID", "username": "大肥魚", "bot": True}],
+            }
+        )
+
+    asyncio.run(go_direct_mention())
+    assert matrix.sent[-1][2]["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
     store.close()
 
 

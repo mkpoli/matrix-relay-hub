@@ -7,6 +7,7 @@ import html
 import json
 import mimetypes
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
@@ -497,6 +498,169 @@ def extract_forwarded_attachments(
     return result
 
 
+@dataclass(frozen=True)
+class MentionTarget:
+    """A Matrix room member that a plain-text `@name` in QQ can resolve to."""
+
+    name: str
+    mxid: str
+    display_name: str = ""
+    priority: int = 0
+    last_active: float = 0.0
+
+
+_MENTION_PREFIX_PUNCT = "(（[【{「『<《,，、:：;；!！?？。…·—–~"
+_URL_SPAN_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_BRIDGE_SUFFIX_RE = re.compile(
+    r"\s+\((?:Discord|Telegram|IRC|WeCom|QQ|Matrix|Bridge|bot)\)$",
+    re.IGNORECASE,
+)
+
+
+def strip_bridge_suffix(name: str) -> str:
+    """Drop a trailing bridge-network suffix such as ` (Discord)` from a Matrix display name."""
+    return _BRIDGE_SUFFIX_RE.sub("", name).strip()
+
+
+def has_plain_at_mention(content: str) -> bool:
+    """Return True if `content` contains `@` or `＠` outside QQ `<@...>` / `<faceType=...>` tokens."""
+    if not content or ("@" not in content and "＠" not in content):
+        return False
+    stripped = TOKEN_RE.sub("", content)
+    return "@" in stripped or "＠" in stripped
+
+
+def _is_mention_prefix_boundary(prev: str) -> bool:
+    return (
+        prev.isspace()
+        or prev in _MENTION_PREFIX_PUNCT
+        or (not prev.isascii() and prev.isalnum())
+    )
+
+
+def _prepare_mention_targets(
+    targets: Sequence[MentionTarget] | None,
+) -> list[tuple[MentionTarget, str]]:
+    if not targets:
+        return []
+    prepared: list[tuple[MentionTarget, str]] = []
+    for target in targets:
+        name = target.name.strip()
+        if not name or not target.mxid:
+            continue
+        if len(name) == 1 and name.isascii():
+            continue
+        normalized = (
+            target
+            if name == target.name
+            else MentionTarget(
+                name=name,
+                mxid=target.mxid,
+                display_name=target.display_name,
+                priority=target.priority,
+                last_active=target.last_active,
+            )
+        )
+        prepared.append((normalized, name.casefold()))
+    prepared.sort(
+        key=lambda item: (
+            -len(item[1]),
+            item[0].priority,
+            -item[0].last_active,
+            item[0].mxid,
+        )
+    )
+    return prepared
+
+
+def _render_plain_segment(
+    segment: str,
+    prepared_targets: list[tuple[MentionTarget, str]],
+    resolved_mentions: list[str],
+) -> tuple[str, str]:
+    if not segment or not prepared_targets or ("@" not in segment and "＠" not in segment):
+        return segment, _escape(segment)
+    url_spans = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(segment)]
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    cursor = 0
+    pos = 0
+    length = len(segment)
+    while pos < length:
+        ch = segment[pos]
+        if ch not in ("@", "＠"):
+            pos += 1
+            continue
+        if any(start <= pos < end for start, end in url_spans):
+            pos += 1
+            continue
+        if pos > 0 and not _is_mention_prefix_boundary(segment[pos - 1]):
+            pos += 1
+            continue
+        after = pos + 1
+        matched: tuple[MentionTarget, int] | None = None
+        for target, folded_name in prepared_targets:
+            end = after + len(target.name)
+            if end > length:
+                continue
+            if segment[after:end].casefold() != folded_name:
+                continue
+            if end < length:
+                next_ch = segment[end]
+                if (
+                    target.name[-1].isascii()
+                    and (target.name[-1].isalnum() or target.name[-1] == "_")
+                    and next_ch.isascii()
+                    and (next_ch.isalnum() or next_ch == "_")
+                ):
+                    continue
+                # Do not match `@alice` inside `@alice:elsewhere.org` or `@alice.org`.
+                if (
+                    next_ch in (":", ".")
+                    and end + 1 < length
+                    and segment[end + 1].isascii()
+                    and (
+                        segment[end + 1].isalnum()
+                        if next_ch == ":"
+                        else segment[end + 1].isalpha()
+                    )
+                ):
+                    continue
+            matched = (target, end)
+            break
+        if matched is None:
+            pos += 1
+            continue
+        target, end = matched
+        if pos > cursor:
+            plain_parts.append(segment[cursor:pos])
+            html_parts.append(_escape(segment[cursor:pos]))
+        matched_text = segment[after:end]
+        plain_parts.append(f"@{matched_text}")
+        html_parts.append(
+            f'<a href="https://matrix.to/#/{html.escape(target.mxid, quote=True)}">'
+            f"@{_escape(matched_text)}</a>"
+        )
+        if target.mxid not in resolved_mentions:
+            resolved_mentions.append(target.mxid)
+        cursor = end
+        pos = end
+    if cursor < length:
+        plain_parts.append(segment[cursor:])
+        html_parts.append(_escape(segment[cursor:]))
+    return "".join(plain_parts), "".join(html_parts)
+
+
+def render_plain_mentions(
+    text: str, mention_targets: Sequence[MentionTarget] | None
+) -> tuple[str, str, list[str]]:
+    """Render plain-text `@name`/`＠name` mentions in an already-rendered text chunk."""
+    resolved: list[str] = []
+    prepared = _prepare_mention_targets(mention_targets)
+    plain, html_body = _render_plain_segment(text, prepared, resolved)
+    return plain, html_body, resolved
+
+
 def _render_qq_inline(
     text: str,
     names: dict[str, str],
@@ -504,13 +668,20 @@ def _render_qq_inline(
     domain: str,
     face_images: dict[int, str] | None = None,
     sticker_image: bool = False,
+    prepared_targets: list[tuple[MentionTarget, str]] | None = None,
+    resolved_mentions: list[str] | None = None,
 ) -> tuple[str, str]:
     body: list[str] = []
     markup: list[str] = []
+    targets = prepared_targets or []
+    mentions_out = resolved_mentions if resolved_mentions is not None else []
     position = 0
     for match in TOKEN_RE.finditer(text):
-        body.append(text[position : match.start()])
-        markup.append(_escape(text[position : match.start()]))
+        seg_plain, seg_html = _render_plain_segment(
+            text[position : match.start()], targets, mentions_out
+        )
+        body.append(seg_plain)
+        markup.append(seg_html)
         if match.group("mention") is not None:
             openid = match.group("mention")
             if openid.lower() in bots:
@@ -524,7 +695,7 @@ def _render_qq_inline(
                 body.append(f"@{name}")
                 ghost = f"@qq_{openid.lower()}:{domain}"
                 markup.append(
-                    f'<a href="https://matrix.to/#/{html.escape(ghost)}">@{_escape(name)}</a>'
+                    f'<a href="https://matrix.to/#/{html.escape(ghost, quote=True)}">@{_escape(name)}</a>'
                 )
         else:
             face_type = match.group("ftype") or ""
@@ -553,8 +724,9 @@ def _render_qq_inline(
                 else:
                     markup.append(_escape(plain))
         position = match.end()
-    body.append(text[position:])
-    markup.append(_escape(text[position:]))
+    tail_plain, tail_html = _render_plain_segment(text[position:], targets, mentions_out)
+    body.append(tail_plain)
+    markup.append(tail_html)
     return "".join(body).strip(), "".join(markup).strip()
 
 
@@ -578,18 +750,19 @@ def _strip_leading_bot_mentions(text: str, bots: set[str]) -> str:
     return text[pos:].lstrip()
 
 
-def render_qq_text(
+def render_qq_text_with_mentions(
     content: str,
     mentions: list[dict] | None,
     domain: str,
     face_images: dict[int, str] | None = None,
     sticker_image: bool = False,
-) -> tuple[str, str]:
-    """Return the plain body and the HTML body for a QQ message.
+    mention_targets: Sequence[MentionTarget] | None = None,
+) -> tuple[str, str, list[str]]:
+    """Return `(plain_body, html_body, resolved_mxids)` for a QQ message.
 
-    `sticker_image` says the message carries an image attachment, which is
-    how a faceType 6 sticker arrives; its markup is then dropped from the
-    text because the attachment is the sticker.
+    In addition to QQ's native `<@openid>` mentions, plain-text `@name` / `＠name`
+    references outside forwarded chat records are matched against `mention_targets`
+    and rendered as Matrix user pills so downstream bridges (e.g. Discord) ping them.
     """
     text = content or ""
     names, bots = _mention_names(mentions)
@@ -677,9 +850,40 @@ def render_qq_text(
             f"<p>{_escape(header)}</p>"
             f"<blockquote>{''.join(html_blocks)}</blockquote>"
         )
-        return plain_body, html_body
+        return plain_body, html_body, []
 
-    return _render_qq_inline(text, names, bots, domain, face_images, sticker_image)
+    resolved: list[str] = []
+    prepared = _prepare_mention_targets(mention_targets)
+    plain_body, html_body = _render_qq_inline(
+        text,
+        names,
+        bots,
+        domain,
+        face_images,
+        sticker_image,
+        prepared_targets=prepared,
+        resolved_mentions=resolved,
+    )
+    return plain_body, html_body, resolved
+
+
+def render_qq_text(
+    content: str,
+    mentions: list[dict] | None,
+    domain: str,
+    face_images: dict[int, str] | None = None,
+    sticker_image: bool = False,
+) -> tuple[str, str]:
+    """Return the plain body and the HTML body for a QQ message.
+
+    `sticker_image` says the message carries an image attachment, which is
+    how a faceType 6 sticker arrives; its markup is then dropped from the
+    text because the attachment is the sticker.
+    """
+    plain_body, html_body, _ = render_qq_text_with_mentions(
+        content, mentions, domain, face_images, sticker_image=sticker_image
+    )
+    return plain_body, html_body
 
 
 REPLY_FALLBACK = re.compile(r"> (?:\* )?<[@!#][^\s>]+>")

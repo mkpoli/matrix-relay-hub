@@ -94,3 +94,32 @@ def test_download_cap_stops_reading_past_the_limit():
         asyncio.run(_read_capped(FakeResponse([b"ab", b"cd", b"e"]), 4))
     with pytest.raises(MediaTooLarge):
         asyncio.run(_read_capped(FakeResponse([], content_length=5), 4))
+
+
+def test_matrix_client_joined_members():
+    from qq_bridge.matrix import MatrixClient, MatrixError
+
+    calls = []
+
+    class FakeMatrixClient(MatrixClient):
+        def __init__(self, result):
+            self._result = result
+
+        async def request(self, method, path, **kwargs):
+            calls.append((method, path))
+            if isinstance(self._result, Exception):
+                raise self._result
+            return self._result
+
+    client = FakeMatrixClient(
+        {"joined": {"@discord_444:example.org": {"display_name": "小隹"}}}
+    )
+    assert asyncio.run(client.joined_members("!room:example.org")) == {
+        "@discord_444:example.org": {"display_name": "小隹"}
+    }
+    assert calls == [
+        ("GET", "/_matrix/client/v3/rooms/%21room%3Aexample.org/joined_members")
+    ]
+
+    forbidden = FakeMatrixClient(MatrixError(403, "forbidden"))
+    assert asyncio.run(forbidden.joined_members("!room:example.org")) == {}

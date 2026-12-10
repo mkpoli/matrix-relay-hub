@@ -30,16 +30,19 @@ from .fit import (
 )
 from .formatting import (
     CustomEmoji,
+    MentionTarget,
     chunk,
     extract_custom_emojis,
     extract_face_ids,
     extract_forwarded_attachments,
     format_reaction_key,
+    has_plain_at_mention,
     is_trusted_qq_avatar_url,
     is_trusted_qq_media_url,
     normalize_media_url_key,
-    render_qq_text,
+    render_qq_text_with_mentions,
     sticker_labels,
+    strip_bridge_suffix,
     strip_discord_embed_html,
     strip_leading_mentions,
     strip_reply_fallback,
@@ -444,6 +447,8 @@ class Relay:
         self._last_sent_event: str | None = None
         self._joined: set[tuple[str, str]] = set()
         self._names: dict[tuple[str, str], tuple[str, float]] = {}
+        self._room_members: dict[str, tuple[dict[str, str], float]] = {}
+        self._member_activity: dict[tuple[str, str], float] = {}
         self._queue: asyncio.Queue[dict] = asyncio.Queue()
         # Link expansion runs beside the send loop so a slow FixTweet or OG
         # fetch does not hold up the conversation.
@@ -834,6 +839,12 @@ class Relay:
         if event_type == "m.room.redaction":
             await self._redact(event)
             return
+        if event_type == "m.room.member":
+            self._room_members.pop(room_id, None)
+            state_key = event.get("state_key")
+            if isinstance(state_key, str) and state_key:
+                self._names.pop((room_id, state_key), None)
+            return
         if event_type not in ("m.room.message", "m.sticker", "m.reaction"):
             return
         if event_type == "m.reaction" and not self.cfg.relay_reactions:
@@ -846,6 +857,7 @@ class Relay:
                 # A configured room may not be resolved yet; try again later.
                 self._retry_later()
             return
+        self._member_activity[(room_id, sender)] = time.time()
         if event_type == "m.reaction":
             await self._handle_reaction(event, room_id, sender, label)
             return
@@ -1344,6 +1356,7 @@ class Relay:
             if pos > 0 and not (
                 folded_body[pos - 1].isspace()
                 or folded_body[pos - 1] in "(（[【,，、:：;；"
+                or (not folded_body[pos - 1].isascii() and folded_body[pos - 1].isalnum())
             ):
                 continue
             after = pos + 1
@@ -1419,6 +1432,72 @@ class Relay:
             name = user_id[1:].split(":", 1)[0]
         self._names[key] = (name, time.time())
         return name
+
+    async def _room_mention_targets(self, room_id: str) -> list[MentionTarget]:
+        """Return non-QQ Matrix room members that plain-text `@name` in QQ can resolve to."""
+        now = time.time()
+        cached = self._room_members.get(room_id)
+        if cached and now - cached[1] < 300.0:
+            members = cached[0]
+        else:
+            joined_fn = getattr(self.matrix, "joined_members", None)
+            if joined_fn is None:
+                members = cached[0] if cached else {}
+            else:
+                try:
+                    raw = await joined_fn(room_id)
+                    members = {
+                        mxid: str(
+                            (info or {}).get("display_name")
+                            or (info or {}).get("displayname")
+                            or ""
+                        ).strip()
+                        for mxid, info in (raw or {}).items()
+                        if isinstance(mxid, str) and mxid
+                    }
+                    self._room_members[room_id] = (members, now)
+                except (MatrixError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    log.debug("cannot fetch joined members for %s: %s", room_id, exc)
+                    members = cached[0] if cached else {}
+        targets: list[MentionTarget] = []
+        for mxid, display_name in members.items():
+            if mxid == self.bot_mxid or mxid.startswith("@qq_") or is_network_bot(mxid):
+                continue
+            last_active = self._member_activity.get((room_id, mxid), 0.0)
+            if display_name:
+                targets.append(
+                    MentionTarget(
+                        name=display_name,
+                        mxid=mxid,
+                        display_name=display_name,
+                        priority=0,
+                        last_active=last_active,
+                    )
+                )
+                base = strip_bridge_suffix(display_name)
+                if base and base.casefold() != display_name.casefold():
+                    targets.append(
+                        MentionTarget(
+                            name=base,
+                            mxid=mxid,
+                            display_name=base,
+                            priority=1,
+                            last_active=last_active,
+                        )
+                    )
+            if source_tag(mxid) == "M":
+                localpart = mxid.removeprefix("@").split(":", 1)[0]
+                if localpart and localpart.casefold() != display_name.casefold():
+                    targets.append(
+                        MentionTarget(
+                            name=localpart,
+                            mxid=mxid,
+                            display_name=display_name or localpart,
+                            priority=2,
+                            last_active=last_active,
+                        )
+                    )
+        return targets
 
     async def _redact(self, event: dict) -> None:
         target = event.get("redacts") or (event.get("content") or {}).get("redacts")
@@ -2507,12 +2586,18 @@ class Relay:
                     attachments.append(item)
 
         face_images = await self._resolve_faces(content)
-        body, html_body = render_qq_text(
+        mention_targets = (
+            await self._room_mention_targets(room_id)
+            if has_plain_at_mention(content)
+            else []
+        )
+        body, html_body, resolved_mentions = render_qq_text_with_mentions(
             content,
             data.get("mentions"),
             self.domain,
             face_images,
             sticker_image=sticker_image,
+            mention_targets=mention_targets,
         )
         persona_mentions = self._persona_mentions_from_payload(data.get("mentions"))
         for user in self._consume_persona_at(content):
@@ -2528,11 +2613,19 @@ class Relay:
             # Yield briefly so a slightly later GROUP_AT_MESSAGE_CREATE can still correlate.
             await asyncio.sleep(0.35)
             persona_mentions = self._consume_persona_at(content)
+        all_mentions = list(persona_mentions)
+        for mxid in resolved_mentions:
+            if mxid not in all_mentions:
+                all_mentions.append(mxid)
         fallback_body, fallback_html = ("", "")
         sticker_fallback = ""
         if sticker_image:
-            fallback_body, fallback_html = render_qq_text(
-                content, data.get("mentions"), self.domain, face_images
+            fallback_body, fallback_html, _ = render_qq_text_with_mentions(
+                content,
+                data.get("mentions"),
+                self.domain,
+                face_images,
+                mention_targets=mention_targets,
             )
             sticker_fallback = sticker_labels(content)
         text_sent = False
@@ -2546,8 +2639,8 @@ class Relay:
                     payload["formatted_body"] = html_body
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
-                if persona_mentions and index == 0:
-                    payload["m.mentions"] = {"user_ids": persona_mentions}
+                if all_mentions and index == 0:
+                    payload["m.mentions"] = {"user_ids": all_mentions}
                 try:
                     event_id = await self.matrix.send_message(room_id, ghost, payload)
                     sent.append(event_id)
@@ -2633,6 +2726,8 @@ class Relay:
                     payload["formatted_body"] = fallback_html
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+                if not text_sent and all_mentions and index == 0:
+                    payload["m.mentions"] = {"user_ids": all_mentions}
                 try:
                     event_id = await self.matrix.send_message(room_id, ghost, payload)
                     sent.append(event_id)

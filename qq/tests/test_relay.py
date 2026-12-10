@@ -89,6 +89,8 @@ class FakeMatrix:
         self.session = FakeSession()
         self.authors = dict(self.authors)
         self.names = {}
+        self.members_joined = {}
+        self.joined_members_calls = 0
 
     authors = {"$orig": "@alice:example.org", "$pic": "@alice:example.org", "$long": "@alice:example.org"}
 
@@ -98,6 +100,10 @@ class FakeMatrix:
 
     async def member(self, room_id, user_id):
         return {"displayname": self.names.get(user_id, "Alice")}
+
+    async def joined_members(self, room_id):
+        self.joined_members_calls += 1
+        return dict(self.members_joined)
 
     async def register_user(self, localpart, displayname):
         return f"@{localpart}:example.org"
@@ -6105,4 +6111,167 @@ def test_persona_skips_cross_bot_reference_and_falls_back_on_40034105(tmp_path):
     assert fish_qq.sent == []
     assert primary_qq.sent == [(cfg.qq.group, "主動推播測試", None)]
     assert primary_qq.text_replies == [("Q_PRIMARY_PASSIVE", 1)]
+    store.close()
+
+
+def test_qq_plain_at_mentions_resolve_discord_only_members_to_matrix_pills_and_mentions(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay.matrix.members_joined = {
+        "@discord_444:example.org": {"display_name": "小隹"},
+        "@discord_555:example.org": {"display_name": "Echo (Discord)"},
+        "@mkpoli:example.org": {"display_name": "まくぽり"},
+        "@qq_u1:example.org": {"display_name": "玄晖allen"},
+        "@qq_u4:example.org": {"display_name": "小隹"},
+        "@discordbot:example.org": {"display_name": "Discord"},
+    }
+
+    async def go():
+        # 1. Message with no plain `@` outside <@openid> skips joined_members lookup.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-NO-PLAIN",
+                "group_openid": "G",
+                "author": {"member_openid": "SENDER", "username": "路人"},
+                "content": "<@U1> 你好",
+                "mentions": [{"id": "U1", "username": "玄晖allen"}],
+            },
+        )
+        assert relay.matrix.joined_members_calls == 0
+        assert "m.mentions" not in relay.matrix.sent[-1][2]
+
+        # 2. 3 native QQ mentions + 1 Discord-only plain `@小隹`: Discord user gets Matrix pill + m.mentions.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-MIXED",
+                "group_openid": "G",
+                "author": {"member_openid": "SENDER", "username": "路人"},
+                "content": "<@U1> <@U2> <@U3> @小隹 晚上开会",
+                "mentions": [
+                    {"id": "U1", "username": "玄晖allen"},
+                    {"id": "U2", "username": "Syzygy"},
+                    {"id": "U3", "username": "千千结"},
+                ],
+            },
+        )
+        assert relay.matrix.joined_members_calls == 1
+        payload = relay.matrix.sent[-1][2]
+        assert payload["body"] == "@玄晖allen @Syzygy @千千结 @小隹 晚上开会"
+        assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in payload["formatted_body"]
+        assert '<a href="https://matrix.to/#/@qq_u1:example.org">@玄晖allen</a>' in payload["formatted_body"]
+        assert payload["m.mentions"] == {"user_ids": ["@discord_444:example.org"]}
+
+        # 3. Stripped bridge suffix (`Echo (Discord)` -> `@Echo`), native Matrix localpart (`@mkpoli`),
+        # and bridge bots (`@Discord`) are ignored; cache is reused without refetching.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-SUFFIX",
+                "group_openid": "G",
+                "author": {"member_openid": "SENDER", "username": "路人"},
+                "content": "叫一下@Echo 和 @mkpoli，不要ping @Discord",
+            },
+        )
+        assert relay.matrix.joined_members_calls == 1
+        payload2 = relay.matrix.sent[-1][2]
+        assert payload2["m.mentions"] == {
+            "user_ids": ["@discord_555:example.org", "@mkpoli:example.org"]
+        }
+        assert '<a href="https://matrix.to/#/@discord_555:example.org">@Echo</a>' in payload2["formatted_body"]
+        assert '<a href="https://matrix.to/#/@mkpoli:example.org">@mkpoli</a>' in payload2["formatted_body"]
+        assert "@discordbot:example.org" not in payload2["formatted_body"]
+
+        # 4. m.room.member invalidates the cache so newly joined Discord members resolve immediately.
+        relay.matrix.members_joined["@discord_666:example.org"] = {"display_name": "新人"}
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.member",
+                "room_id": ROOM,
+                "sender": "@discord_666:example.org",
+                "state_key": "@discord_666:example.org",
+                "content": {"membership": "join", "displayname": "新人"},
+            }
+        )
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-NEW-MEMBER",
+                "group_openid": "G",
+                "author": {"member_openid": "SENDER", "username": "路人"},
+                "content": "@新人 欢迎",
+            },
+        )
+        assert relay.matrix.joined_members_calls == 2
+        assert relay.matrix.sent[-1][2]["m.mentions"] == {
+            "user_ids": ["@discord_666:example.org"]
+        }
+
+        # 5. Matrix/Discord -> QQ `_mention_reference` also matches CJK-adjacent `@name`.
+        store.set_member("G", "U_ZHU", "渚", "member")
+        store.set_member_last_ref("G", "U_ZHU", "REF_ZHU")
+        assert relay._mention_reference("G", {}, "叫一下@渚 看这个") == "REF_ZHU"
+
+    asyncio.run(go())
+    store.close()
+
+
+def test_qq_persona_and_discord_mentions_merge_without_duplicates(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    matrix.members_joined = {
+        "@bigfatfish:example.org": {"display_name": "大肥魚"},
+        "@discord_444:example.org": {"display_name": "小隹"},
+    }
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {
+                "id": "PF-1",
+                "group_openid": "G_FISH",
+                "content": " @小隹 @大肥魚 一起来看",
+            },
+        )
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-BOTH",
+                "group_openid": "G",
+                "author": {"member_openid": "SENDER", "username": "路人"},
+                "content": " @小隹 @大肥魚 一起来看",
+            },
+        )
+
+    asyncio.run(go())
+    payload = matrix.sent[-1][2]
+    assert payload["m.mentions"] == {
+        "user_ids": ["@bigfatfish:example.org", "@discord_444:example.org"]
+    }
+    assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in payload["formatted_body"]
     store.close()

@@ -234,6 +234,20 @@ class MatrixClient:
                 return None
             raise
 
+    async def joined_members(self, room_id: str) -> dict[str, dict]:
+        """Return `{user_id: {display_name, avatar_url}}` for joined members of `room_id`."""
+        try:
+            data = await self.request(
+                "GET",
+                f"/_matrix/client/v3/rooms/{_q(room_id)}/joined_members",
+            )
+        except MatrixError as exc:
+            if exc.status in (403, 404):
+                return {}
+            raise
+        joined = data.get("joined")
+        return joined if isinstance(joined, dict) else {}
+
     async def is_encrypted(self, room_id: str) -> bool:
         try:
             await self.request(

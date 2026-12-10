@@ -647,3 +647,104 @@ def test_strip_discord_embed_html_removes_only_discord_embeds():
     )
     normal_quote = "<blockquote><p>user quote</p></blockquote><p>reply</p>"
     assert strip_discord_embed_html(normal_quote) == normal_quote
+
+
+def test_render_qq_text_with_mentions_resolves_discord_and_matrix_plain_mentions():
+    from qq_bridge.formatting import (
+        MentionTarget,
+        has_plain_at_mention,
+        render_qq_text_with_mentions,
+        strip_bridge_suffix,
+    )
+
+    assert strip_bridge_suffix("小隹 (Discord)") == "小隹"
+    assert strip_bridge_suffix("小隹") == "小隹"
+    assert has_plain_at_mention("<@M1> hello") is False
+    assert has_plain_at_mention("<@M1> <@M2> @小隹 hello") is True
+    assert has_plain_at_mention("＠小隹") is True
+
+    mentions = [
+        {"id": "U1", "username": "玄晖allen"},
+        {"id": "U2", "username": "Syzygy"},
+        {"id": "U3", "username": "千千结"},
+    ]
+    targets = [
+        MentionTarget(name="小隹", mxid="@discord_444:example.org"),
+        MentionTarget(name="Alice", mxid="@discord_100:example.org", last_active=10.0),
+        MentionTarget(name="Alice Smith", mxid="@discord_101:example.org", last_active=5.0),
+        MentionTarget(name="a", mxid="@discord_short:example.org"),
+    ]
+    body, html_body, resolved = render_qq_text_with_mentions(
+        "<@U1> <@U2> <@U3> @小隹 晚上开会",
+        mentions,
+        "example.org",
+        mention_targets=targets,
+    )
+    assert body == "@玄晖allen @Syzygy @千千结 @小隹 晚上开会"
+    assert '<a href="https://matrix.to/#/@qq_u1:example.org">@玄晖allen</a>' in html_body
+    assert '<a href="https://matrix.to/#/@qq_u2:example.org">@Syzygy</a>' in html_body
+    assert '<a href="https://matrix.to/#/@qq_u3:example.org">@千千结</a>' in html_body
+    assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in html_body
+    assert resolved == ["@discord_444:example.org"]
+
+    # Adjacent CJK, fullwidth ＠, no-space after native <@openid>, longest-prefix, and case-insensitive.
+    body2, html2, resolved2 = render_qq_text_with_mentions(
+        "<@U1>@小隹 叫一下＠小隹 和 @alice smith 还有 @alice",
+        mentions,
+        "example.org",
+        mention_targets=targets,
+    )
+    assert body2 == "@玄晖allen@小隹 叫一下@小隹 和 @alice smith 还有 @alice"
+    assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in html2
+    assert '<a href="https://matrix.to/#/@discord_101:example.org">@alice smith</a>' in html2
+    assert '<a href="https://matrix.to/#/@discord_100:example.org">@alice</a>' in html2
+    assert resolved2 == [
+        "@discord_444:example.org",
+        "@discord_101:example.org",
+        "@discord_100:example.org",
+    ]
+
+    # Emails, URLs, ASCII word continuations, single-char ASCII names, and forwarded logs must NOT match.
+    body3, html3, resolved3 = render_qq_text_with_mentions(
+        "mail test@Alice.org https://x.com/@Alice https://yt.com/@小隹 @Alice2 @a",
+        [],
+        "example.org",
+        mention_targets=targets,
+    )
+    assert resolved3 == []
+    assert "matrix.to" not in html3
+    assert body3 == "mail test@Alice.org https://x.com/@Alice https://yt.com/@小隹 @Alice2 @a"
+
+    fwd = (
+        "[群聊的聊天记录]\n"
+        "=== 消息 1 ===\n"
+        "[发送者] 某人\n"
+        "[消息内容] @小隹 旧消息\n"
+    )
+    _, fwd_html, fwd_resolved = render_qq_text_with_mentions(
+        fwd, [], "example.org", mention_targets=targets
+    )
+    assert fwd_resolved == []
+    assert "@discord_444:example.org" not in fwd_html
+
+
+def test_render_qq_text_with_mentions_tiebreaks_by_priority_and_recency():
+    from qq_bridge.formatting import MentionTarget, render_qq_text_with_mentions
+
+    targets = [
+        MentionTarget(name="小隹", mxid="@discord_suffix:example.org", priority=1, last_active=100.0),
+        MentionTarget(name="小隹", mxid="@discord_exact:example.org", priority=0, last_active=1.0),
+    ]
+    _, _, resolved = render_qq_text_with_mentions(
+        "@小隹 hi", [], "example.org", mention_targets=targets
+    )
+    assert resolved == ["@discord_exact:example.org"]
+
+    same_prio = [
+        MentionTarget(name="小隹", mxid="@discord_old:example.org", priority=0, last_active=10.0),
+        MentionTarget(name="小隹", mxid="@discord_new:example.org", priority=0, last_active=50.0),
+    ]
+    _, _, resolved2 = render_qq_text_with_mentions(
+        "@小隹 hi", [], "example.org", mention_targets=same_prio
+    )
+    assert resolved2 == ["@discord_new:example.org"]

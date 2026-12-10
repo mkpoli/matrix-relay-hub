@@ -123,3 +123,92 @@ def test_matrix_client_joined_members():
 
     forbidden = FakeMatrixClient(MatrixError(403, "forbidden"))
     assert asyncio.run(forbidden.joined_members("!room:example.org")) == {}
+
+
+def test_read_capped_spooled_rolls_to_disk_and_enforces_cap():
+    import pytest
+    from qq_bridge.matrix import MediaTooLarge, _read_capped_spooled
+
+    spool, total, head = asyncio.run(
+        _read_capped_spooled(
+            FakeResponse([b"%PDF-1.7\n", b"0123456789", b"abcdef"]),
+            64,
+            spool_threshold=4,
+        )
+    )
+    try:
+        assert spool._rolled is True
+        assert total == 25
+        assert head == b"%PDF-1.7\n0123456"
+        assert spool.read() == b"%PDF-1.7\n0123456789abcdef"
+    finally:
+        spool.close()
+
+    with pytest.raises(MediaTooLarge):
+        asyncio.run(
+            _read_capped_spooled(
+                FakeResponse([b"ab", b"cd", b"e"]),
+                4,
+                spool_threshold=2,
+            )
+        )
+    with pytest.raises(MediaTooLarge):
+        asyncio.run(
+            _read_capped_spooled(
+                FakeResponse([], content_length=5),
+                4,
+                spool_threshold=2,
+            )
+        )
+
+
+def test_matrix_client_upload_streams_file_object_with_content_length():
+    import tempfile
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from qq_bridge.config import MatrixConfig
+    from qq_bridge.matrix import MatrixClient
+
+    payload = b"%PDF-1.7\n" + b"x" * 100_000
+    seen: dict = {}
+
+    async def handle_upload(request: web.Request) -> web.Response:
+        seen["content_length"] = request.headers.get("Content-Length")
+        seen["content_type"] = request.headers.get("Content-Type")
+        seen["filename"] = request.query.get("filename")
+        seen["user_id"] = request.query.get("user_id")
+        seen["body"] = await request.read()
+        return web.json_response({"content_uri": "mxc://example.org/streamed"})
+
+    async def go() -> str:
+        app = web.Application()
+        app.router.add_post("/_matrix/media/v3/upload", handle_upload)
+        async with TestServer(app) as server, aiohttp.ClientSession() as session:
+            cfg = MatrixConfig(
+                homeserver=str(server.make_url("")).rstrip("/"),
+                domain="example.org",
+                as_token="as-tok",
+                hs_token="hs-tok",
+                bot_mxid="@qqbot:example.org",
+            )
+            client = MatrixClient(cfg, session)
+            with tempfile.SpooledTemporaryFile(max_size=4) as spool:
+                spool.write(payload)
+                spool.seek(0)
+                assert spool._rolled is True
+                return await client.upload(
+                    spool,
+                    "application/pdf",
+                    "book.pdf",
+                    "@qq_1:example.org",
+                    content_length=len(payload),
+                )
+
+    mxc = asyncio.run(go())
+    assert mxc == "mxc://example.org/streamed"
+    assert seen["content_length"] == str(len(payload))
+    assert seen["content_type"] == "application/pdf"
+    assert seen["filename"] == "book.pdf"
+    assert seen["user_id"] == "@qq_1:example.org"
+    assert seen["body"] == payload

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 import hmac
 import json
 import logging
+import tempfile
+from typing import BinaryIO
 import uuid
 from urllib.parse import quote
 
@@ -30,17 +33,75 @@ class MediaTooLarge(MatrixError):
         super().__init__(413, f"media over {max_bytes} bytes")
 
 
+_MEDIA_CHUNK_SIZE = 1 << 16
+MEDIA_SPOOL_THRESHOLD = 4 * 1024 * 1024
+
+
 async def _read_capped(response: aiohttp.ClientResponse, max_bytes: int | None) -> bytes:
     if max_bytes is None:
         return await response.read()
     if (response.content_length or 0) > max_bytes:
         raise MediaTooLarge(max_bytes)
     data = bytearray()
-    async for piece in response.content.iter_chunked(1 << 16):
+    async for piece in response.content.iter_chunked(_MEDIA_CHUNK_SIZE):
         data += piece
         if len(data) > max_bytes:
             raise MediaTooLarge(max_bytes)
     return bytes(data)
+
+
+async def _read_capped_spooled(
+    response: aiohttp.ClientResponse,
+    max_bytes: int | None,
+    *,
+    spool_threshold: int = MEDIA_SPOOL_THRESHOLD,
+) -> tuple[tempfile.SpooledTemporaryFile[bytes], int, bytes]:
+    if max_bytes is not None and (getattr(response, "content_length", None) or 0) > max_bytes:
+        raise MediaTooLarge(max_bytes)
+    spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(
+        max_size=spool_threshold
+    )
+    total = 0
+    head = bytearray()
+    try:
+        if hasattr(response, "content"):
+            async for piece in response.content.iter_chunked(_MEDIA_CHUNK_SIZE):
+                if not piece:
+                    continue
+                total += len(piece)
+                if max_bytes is not None and total > max_bytes:
+                    raise MediaTooLarge(max_bytes)
+                if len(head) < 16:
+                    head += piece[: 16 - len(head)]
+                if total > spool_threshold:
+                    await asyncio.to_thread(spool.write, piece)
+                else:
+                    spool.write(piece)
+        else:
+            piece = await response.read()
+            total = len(piece)
+            if max_bytes is not None and total > max_bytes:
+                raise MediaTooLarge(max_bytes)
+            head += piece[:16]
+            if total > spool_threshold:
+                await asyncio.to_thread(spool.write, piece)
+            else:
+                spool.write(piece)
+        spool.seek(0)
+        return spool, total, bytes(head)
+    except Exception:
+        spool.close()
+        raise
+
+
+async def _iter_file_chunks(
+    file_obj: BinaryIO, chunk_size: int = _MEDIA_CHUNK_SIZE
+) -> AsyncIterator[bytes]:
+    while True:
+        chunk = await asyncio.to_thread(file_obj.read, chunk_size)
+        if not chunk:
+            break
+        yield chunk
 
 
 def _q(value: str) -> str:
@@ -176,16 +237,29 @@ class MatrixClient:
         return data.get("event_id", "")
 
     async def upload(
-        self, data: bytes, content_type: str, filename: str, user_id: str
+        self,
+        data: bytes | BinaryIO,
+        content_type: str,
+        filename: str,
+        user_id: str,
+        *,
+        content_length: int | None = None,
     ) -> str:
         url = f"{self.base}/_matrix/media/v3/upload"
         headers = {
             "Authorization": f"Bearer {self.cfg.as_token}",
             "Content-Type": content_type or "application/octet-stream",
         }
+        body: bytes | AsyncIterator[bytes]
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            body = bytes(data)
+        else:
+            if content_length is not None:
+                headers["Content-Length"] = str(content_length)
+            body = _iter_file_chunks(data)
         params = {"filename": filename, "user_id": user_id}
         async with self.session.post(
-            url, data=data, headers=headers, params=params
+            url, data=body, headers=headers, params=params
         ) as response:
             text = await response.text()
             if response.status >= 400:

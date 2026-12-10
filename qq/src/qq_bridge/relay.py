@@ -48,7 +48,14 @@ from .formatting import (
     strip_leading_mentions,
     strip_reply_fallback,
 )
-from .matrix import MatrixClient, MatrixError, MediaTooLarge, _read_capped
+from .matrix import (
+    MEDIA_SPOOL_THRESHOLD,
+    MatrixClient,
+    MatrixError,
+    MediaTooLarge,
+    _read_capped,
+    _read_capped_spooled,
+)
 from .qq import QQClient, QQError
 from .ratelimit import RateLimiter
 from .sources import is_network_bot, source_tag
@@ -57,6 +64,7 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 MAX_MEDIA_DOWNLOAD = 120 * 1024 * 1024
+MAX_ANIMATED_CONVERT_BYTES = 16 * 1024 * 1024
 _MAX_DECLARED_SIZE_BYTES = 10**18
 
 
@@ -2695,21 +2703,26 @@ class Relay:
                         image_delivered += 1
                     if not sent:
                         sent.append(event_id)
-            except MediaTooLarge as exc:
-                name = str(attachment.get("filename") or "file")
-                size = _attachment_size_bytes(attachment)
-                url = _attachment_download_url(attachment)
-                log.warning(
-                    "cannot relay oversized attachment %s (size=%s, url=%s): %s",
-                    name,
-                    size if size is not None else "unknown",
-                    _redact_url_for_log(url),
-                    exc,
-                )
-                if is_forwarded_att:
-                    failed_forwarded.append(name)
+            except MatrixError as exc:
+                if isinstance(exc, MediaTooLarge) or exc.status == 413:
+                    name = str(attachment.get("filename") or "file")
+                    size = _attachment_size_bytes(attachment)
+                    url = _attachment_download_url(attachment)
+                    log.warning(
+                        "cannot relay oversized attachment %s (size=%s, url=%s): %s",
+                        name,
+                        size if size is not None else "unknown",
+                        _redact_url_for_log(url),
+                        exc,
+                    )
+                    if is_forwarded_att:
+                        failed_forwarded.append(name)
+                    else:
+                        oversized_attachments.append(_format_oversized_attachment(attachment))
                 else:
-                    oversized_attachments.append(_format_oversized_attachment(attachment))
+                    log.warning("cannot relay attachment: %s", exc)
+                    if is_forwarded_att:
+                        failed_forwarded.append(str(attachment.get("filename") or "file"))
             except Exception as exc:
                 log.warning("cannot relay attachment: %s", exc)
                 if is_forwarded_att:
@@ -3549,89 +3562,118 @@ class Relay:
             raise MediaTooLarge(MAX_MEDIA_DOWNLOAD)
 
         trusted_only = bool(attachment.get("trusted_qq_media"))
-        data = b""
+        spool = None
+        size = 0
+        head = b""
         resp_content_type = ""
         content_type = ""
         used_voice_wav = False
         last_exc: Exception | None = None
-        for cand_url, cand_ct, cand_is_wav in candidates:
-            current_url = cand_url
-            try:
-                for _hop in range(3):
-                    if trusted_only and not is_trusted_qq_media_url(current_url):
-                        raise RuntimeError("refusing untrusted forwarded attachment URL")
-                    get_kwargs: dict = {}
-                    if trusted_only:
-                        get_kwargs["allow_redirects"] = False
-                    if timeout is not None:
-                        get_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
-                    async with self.matrix.session.get(current_url, **get_kwargs) as response:
-                        if trusted_only and response.status in (301, 302, 303, 307, 308):
-                            location = response.headers.get("location") or ""
-                            resolved = urljoin(current_url, location) if location else ""
-                            if not resolved or not is_trusted_qq_media_url(resolved):
-                                raise RuntimeError("refusing redirect to untrusted attachment URL")
-                            current_url = resolved
-                            continue
-                        if response.status >= 400:
-                            raise RuntimeError(f"attachment download failed: HTTP {response.status}")
-                        resp_content_type = (
-                            (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-                        )
-                        if hasattr(response, "content"):
-                            data = await _read_capped(response, MAX_MEDIA_DOWNLOAD)
-                        else:
-                            data = await response.read()
-                        break
-                else:
-                    raise RuntimeError("too many redirects while downloading attachment")
-                if not data:
-                    raise RuntimeError("attachment download returned empty body")
-                if len(data) > MAX_MEDIA_DOWNLOAD:
-                    raise MediaTooLarge(MAX_MEDIA_DOWNLOAD)
-                content_type = cand_ct
-                used_voice_wav = cand_is_wav
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                if len(candidates) > 1 and cand_is_wav:
-                    log.info("voice_wav_url download failed (%s); falling back to raw audio URL", exc)
-                    continue
-                raise
-        if last_exc is not None:
-            raise last_exc
-        if (
-            trusted_only
-            and content_type.startswith(("image/", "video/", "audio/"))
-            and resp_content_type
-            and resp_content_type.startswith(("text/", "application/json", "application/xml"))
-        ):
-            raise RuntimeError(f"unexpected response content-type {resp_content_type} for {content_type}")
-        if resp_content_type and (
-            resp_content_type.startswith(("image/", "video/", "audio/"))
-            or content_type == "application/octet-stream"
-        ):
-            content_type = resp_content_type
-        filename = str(attachment.get("filename") or ("voice.wav" if used_voice_wav else "file"))
-        converted_dims: tuple[int, int] | None = None
-        if used_voice_wav:
-            lower = filename.lower()
-            if lower.endswith((".silk", ".slk", ".amr")):
-                filename = filename.rsplit(".", 1)[0] + ".wav"
-            elif not lower.endswith(".wav"):
-                filename = f"{filename}.wav"
-        else:
-            content_type, filename = _sniff_attachment_image(data, content_type, filename)
-            if content_type in ("image/png", "image/webp", "image/apng"):
-                converted = await asyncio.to_thread(convert_animated_to_gif, data)
-                if converted is not None:
-                    data, converted_w, converted_h = converted
-                    content_type = "image/gif"
-                    filename = _ensure_image_extension(filename, content_type)
-                    if converted_w > 0 and converted_h > 0:
-                        converted_dims = (converted_w, converted_h)
-        mxc = await self.matrix.upload(data, content_type, filename, ghost)
+        try:
+            for cand_url, cand_ct, cand_is_wav in candidates:
+                current_url = cand_url
+                cand_spool = None
+                try:
+                    for _hop in range(3):
+                        if trusted_only and not is_trusted_qq_media_url(current_url):
+                            raise RuntimeError("refusing untrusted forwarded attachment URL")
+                        get_kwargs: dict = {}
+                        if trusted_only:
+                            get_kwargs["allow_redirects"] = False
+                        if timeout is not None:
+                            get_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
+                        async with self.matrix.session.get(current_url, **get_kwargs) as response:
+                            if trusted_only and response.status in (301, 302, 303, 307, 308):
+                                location = response.headers.get("location") or ""
+                                resolved = urljoin(current_url, location) if location else ""
+                                if not resolved or not is_trusted_qq_media_url(resolved):
+                                    raise RuntimeError("refusing redirect to untrusted attachment URL")
+                                current_url = resolved
+                                continue
+                            if response.status >= 400:
+                                raise RuntimeError(f"attachment download failed: HTTP {response.status}")
+                            resp_content_type = (
+                                (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                            )
+                            cand_spool, size, head = await _read_capped_spooled(
+                                response,
+                                MAX_MEDIA_DOWNLOAD,
+                                spool_threshold=MEDIA_SPOOL_THRESHOLD,
+                            )
+                            break
+                    else:
+                        raise RuntimeError("too many redirects while downloading attachment")
+                    if size == 0:
+                        raise RuntimeError("attachment download returned empty body")
+                    if size > MAX_MEDIA_DOWNLOAD:
+                        raise MediaTooLarge(MAX_MEDIA_DOWNLOAD)
+                    spool = cand_spool
+                    cand_spool = None
+                    content_type = cand_ct
+                    used_voice_wav = cand_is_wav
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    if cand_spool is not None:
+                        cand_spool.close()
+                    last_exc = exc
+                    if len(candidates) > 1 and cand_is_wav:
+                        log.info("voice_wav_url download failed (%s); falling back to raw audio URL", exc)
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+            if spool is None:
+                raise RuntimeError("attachment download returned empty body")
+            if (
+                trusted_only
+                and content_type.startswith(("image/", "video/", "audio/"))
+                and resp_content_type
+                and resp_content_type.startswith(("text/", "application/json", "application/xml"))
+            ):
+                raise RuntimeError(f"unexpected response content-type {resp_content_type} for {content_type}")
+            if resp_content_type and (
+                resp_content_type.startswith(("image/", "video/", "audio/"))
+                or content_type == "application/octet-stream"
+            ):
+                content_type = resp_content_type
+            filename = str(attachment.get("filename") or ("voice.wav" if used_voice_wav else "file"))
+            converted_dims: tuple[int, int] | None = None
+            upload_bytes: bytes | None = None
+            if used_voice_wav:
+                lower = filename.lower()
+                if lower.endswith((".silk", ".slk", ".amr")):
+                    filename = filename.rsplit(".", 1)[0] + ".wav"
+                elif not lower.endswith(".wav"):
+                    filename = f"{filename}.wav"
+            else:
+                content_type, filename = _sniff_attachment_image(head, content_type, filename)
+                if (
+                    content_type in ("image/png", "image/webp", "image/apng")
+                    and size <= MAX_ANIMATED_CONVERT_BYTES
+                ):
+                    raw_bytes = await asyncio.to_thread(spool.read)
+                    converted = await asyncio.to_thread(convert_animated_to_gif, raw_bytes)
+                    if converted is not None:
+                        upload_bytes, converted_w, converted_h = converted
+                        size = len(upload_bytes)
+                        content_type = "image/gif"
+                        filename = _ensure_image_extension(filename, content_type)
+                        if converted_w > 0 and converted_h > 0:
+                            converted_dims = (converted_w, converted_h)
+                    else:
+                        upload_bytes = raw_bytes
+            if upload_bytes is None and size <= MEDIA_SPOOL_THRESHOLD:
+                upload_bytes = spool.read()
+            if upload_bytes is not None:
+                mxc = await self.matrix.upload(upload_bytes, content_type, filename, ghost)
+            else:
+                mxc = await self.matrix.upload(
+                    spool, content_type, filename, ghost, content_length=size
+                )
+        finally:
+            if spool is not None:
+                spool.close()
         if content_type.startswith("image/"):
             msgtype = "m.image"
         elif content_type.startswith("video/"):
@@ -3640,7 +3682,7 @@ class Relay:
             msgtype = "m.audio"
         else:
             msgtype = "m.file"
-        info: dict = {"mimetype": content_type, "size": len(data)}
+        info: dict = {"mimetype": content_type, "size": size}
         if converted_dims is not None:
             info["w"], info["h"] = converted_dims
         else:

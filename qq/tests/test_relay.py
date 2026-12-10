@@ -130,7 +130,7 @@ class FakeMatrix:
     async def set_avatar(self, user_id, avatar_url):
         pass
 
-    async def upload(self, data, content_type, filename, user_id):
+    async def upload(self, data, content_type, filename, user_id, *, content_length=None):
         return "mxc://example.org/upload"
 
 
@@ -6323,4 +6323,160 @@ def test_qq_persona_and_discord_mentions_merge_without_duplicates(tmp_path):
         "user_ids": ["@bigfatfish:example.org", "@discord_444:example.org"]
     }
     assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in payload["formatted_body"]
+    store.close()
+
+
+def test_qq_large_attachment_spools_and_streams_to_matrix_and_closes_spool(
+    tmp_path, monkeypatch
+):
+    import qq_bridge.relay as relay_mod
+
+    monkeypatch.setattr(relay_mod, "MEDIA_SPOOL_THRESHOLD", 4)
+    chunks = [b"%PDF-1.7\n", b"0123456"]
+    expected = b"".join(chunks)
+
+    class FakeContent:
+        async def iter_chunked(self, size: int):
+            for chunk in chunks:
+                yield chunk
+
+    class FakeResp:
+        status = 200
+        headers = {"content-type": "application/pdf"}
+        content = FakeContent()
+        content_length = len(expected)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def get(self, url, **kwargs):
+            return FakeResp()
+
+    seen: dict = {}
+
+    class RecordingMatrix(FakeMatrix):
+        async def upload(
+            self, data, content_type, filename, user_id, *, content_length=None
+        ):
+            seen["is_bytes"] = isinstance(data, bytes)
+            seen["obj"] = data
+            seen["content_length"] = content_length
+            seen["body"] = data.read()
+            seen["content_type"] = content_type
+            seen["filename"] = filename
+            return "mxc://example.org/bigpdf"
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay.matrix = RecordingMatrix()
+    relay.matrix.session = FakeSession()
+    relay._incoming = ROOM
+
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "STREAM-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {
+                        "content_type": "application/pdf",
+                        "filename": "book.pdf",
+                        "size": len(expected),
+                        "url": "https://gzc-download.ftn.qq.com/book.pdf",
+                    }
+                ],
+            },
+        )
+    )
+    assert seen["is_bytes"] is False
+    assert seen["content_length"] == len(expected)
+    assert seen["body"] == expected
+    assert seen["obj"].closed is True
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2] == {
+        "msgtype": "m.file",
+        "body": "book.pdf",
+        "url": "mxc://example.org/bigpdf",
+        "info": {"mimetype": "application/pdf", "size": len(expected)},
+    }
+    store.close()
+
+
+def test_qq_attachment_homeserver_413_posts_oversized_notice_and_closes_spool(
+    tmp_path, monkeypatch
+):
+    from qq_bridge.matrix import MatrixError
+    import qq_bridge.relay as relay_mod
+
+    monkeypatch.setattr(relay_mod, "MEDIA_SPOOL_THRESHOLD", 4)
+    payload = b"%PDF-1.7\n0123456"
+
+    class FakeContent:
+        async def iter_chunked(self, size: int):
+            yield payload
+
+    class FakeResp:
+        status = 200
+        headers = {"content-type": "application/pdf"}
+        content = FakeContent()
+        content_length = len(payload)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def get(self, url, **kwargs):
+            return FakeResp()
+
+    seen: dict = {}
+
+    class Reject413Matrix(FakeMatrix):
+        async def upload(
+            self, data, content_type, filename, user_id, *, content_length=None
+        ):
+            seen["obj"] = data
+            raise MatrixError(413, '{"errcode":"M_TOO_LARGE"}')
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay.matrix = Reject413Matrix()
+    relay.matrix.session = FakeSession()
+    relay._incoming = ROOM
+
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "HS413-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {
+                        "content_type": "application/pdf",
+                        "filename": "huge.pdf",
+                        "size": 100_000_000,
+                        "url": "https://gzc-download.ftn.qq.com/huge.pdf",
+                    }
+                ],
+            },
+        )
+    )
+    assert seen["obj"].closed is True
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2] == {
+        "msgtype": "m.text",
+        "body": "[附件过大，未转发: huge.pdf (95.4 MiB)] https://gzc-download.ftn.qq.com/huge.pdf",
+    }
+    assert store.event_for_qq("HS413-1") is not None
     store.close()

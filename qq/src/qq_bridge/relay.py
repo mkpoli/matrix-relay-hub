@@ -982,7 +982,7 @@ class Relay:
                     else f"{source}{tag}{name}: {body}"
                 )
             reply_to = self._reply_event_id(content)
-            reference = self._reply_reference(event)
+            reference = self._reply_reference(event, target_group)
             mention_ref = False
             if reply_to is None and reference is None:
                 reference = self._mention_reference(target_group, content, body)
@@ -1222,11 +1222,19 @@ class Relay:
                 return True
         return False
 
-    def _reference_for_event(self, event_id: str) -> str | None:
-        row = self.store.conn.execute(
-            "SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND direction != 'translation' ORDER BY rowid LIMIT 1",
-            (event_id,),
-        ).fetchone()
+    def _reference_for_event(
+        self, event_id: str, group: str | None = None
+    ) -> str | None:
+        if group is not None:
+            row = self.store.conn.execute(
+                "SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND group_openid = ? AND direction != 'translation' ORDER BY rowid LIMIT 1",
+                (event_id, group),
+            ).fetchone()
+        else:
+            row = self.store.conn.execute(
+                "SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND direction != 'translation' ORDER BY rowid LIMIT 1",
+                (event_id,),
+            ).fetchone()
         if not row:
             return None
         return row["ref_idx"] or row["qq_id"]
@@ -1242,11 +1250,13 @@ class Relay:
         target = in_reply_to.get("event_id")
         return target if isinstance(target, str) and target else None
 
-    def _reply_reference(self, event: dict) -> str | None:
+    def _reply_reference(
+        self, event: dict, group: str | None = None
+    ) -> str | None:
         target = self._reply_event_id(event.get("content") or {})
         if not target or self.store.superseded(target) == "redacted":
             return None
-        return self._reference_for_event(target)
+        return self._reference_for_event(target, group)
 
     def _mention_reference(
         self, group: str, content: dict, body: str
@@ -1677,12 +1687,14 @@ class Relay:
         elif reference is None and job.get("reply_to"):
             reply_to = job["reply_to"]
             if self.store.superseded(reply_to) != "redacted":
-                reference = self._reference_for_event(reply_to)
-        if not await self._wait_limits(job["group"]):
+                reference = self._reference_for_event(reply_to, job["group"])
+        send_group = job["group"]
+        if not await self._wait_limits(send_group):
             self._retry_later(job)
             return False
         qq = self._qq_for_job(job)
-        passive_id, passive_seq = self._take_passive_slot(job["group"], job.get("msg_id"))
+        persona_fallback_used = False
+        passive_id, passive_seq = self._take_passive_slot(send_group, job.get("msg_id"))
         while True:
             for attempt in range(3):
                 if translation_of and self._translation_stale(translation_of, edit_ts):
@@ -1693,7 +1705,7 @@ class Relay:
                     return False
                 try:
                     response = await qq.send_group_text(
-                        job["group"],
+                        send_group,
                         og.encode_urls_in_text(job["text"]),
                         reference=reference,
                         msg_id=passive_id,
@@ -1703,6 +1715,21 @@ class Relay:
                     if exc.rate_limited and attempt < 2:
                         await asyncio.sleep(3 * (attempt + 1))
                         continue
+                    if (
+                        job.get("persona")
+                        and not persona_fallback_used
+                        and exc.code == 40034105
+                    ):
+                        log.info(
+                            "persona %s cannot send proactively (40034105); falling back to primary bot",
+                            job.get("persona"),
+                        )
+                        persona_fallback_used = True
+                        qq = self.qq
+                        send_group = self.cfg.qq.group
+                        reference = None
+                        passive_id, passive_seq = self._take_passive_slot(send_group)
+                        break
                     if (
                         reference
                         and job.get("fallback_unquoted")
@@ -1721,28 +1748,28 @@ class Relay:
                             event_id or translation_of,
                             exc,
                         )
-                        self._retire_passive_msg_id(job["group"], passive_id)
+                        self._retire_passive_msg_id(send_group, passive_id)
                         passive_id, passive_seq = None, 1
                         break
-                    log.warning("cannot send to %s: %s", job["group"], exc)
+                    log.warning("cannot send to %s: %s", send_group, exc)
                     if _transient(exc):
                         self._retry_later(job)
                     return False
                 if translation_of:
                     self._remember_sent(
-                        job["group"],
+                        send_group,
                         job["room"],
                         translation_of,
                         response,
                         direction="translation",
                     )
                 else:
-                    self._remember_sent(job["group"], job["room"], job["event_id"], response)
+                    self._remember_sent(send_group, job["room"], job["event_id"], response)
                 if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id
                 else:
                     self._last_sent_event = ""
-                log.info("sent to QQ group %s: %s", job["group"], response.get("id"))
+                log.info("sent to QQ group %s: %s", send_group, response.get("id"))
                 return True
 
     async def _prepare_loop(self, lane: asyncio.Queue[dict]) -> None:
@@ -1894,7 +1921,7 @@ class Relay:
         elif reference is None and not job.get("reaction"):
             reply_to = job.get("reply_to") or self._reply_event_id(job["content"])
             reference = (
-                self._reference_for_event(reply_to)
+                self._reference_for_event(reply_to, job["group"])
                 if reply_to and self.store.superseded(reply_to) != "redacted"
                 else None
             )

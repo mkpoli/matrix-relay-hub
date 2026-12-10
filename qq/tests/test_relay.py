@@ -5982,3 +5982,65 @@ def test_primary_bot_suppresses_persona_bot_echo_and_persists_member_openid(tmp_
     assert matrix.sent == []
     assert "FISH_BOT_OID" in (store.meta("persona_member_openids") or "")
     store.close()
+
+
+def test_persona_skips_cross_bot_reference_and_falls_back_on_40034105(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+    from qq_bridge.qq import QQError
+
+    class ProactiveBlockedQQ(FakeQQ):
+        async def send_group_text(self, group, text, *, msg_id=None, msg_seq=1, reference=None):
+            if msg_id is None:
+                raise QQError(40034105, "proactive disabled", status=400)
+            return await super().send_group_text(
+                group, text, msg_id=msg_id, msg_seq=msg_seq, reference=reference
+            )
+
+    primary_qq = FakeQQ()
+    fish_qq = ProactiveBlockedQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    # Primary bot saw a QQ message $q1; persona bot should NOT attach its cross-bot reference.
+    store.add_message("Q_ORIG", cfg.qq.group, ROOM, "$q1", None, "qq")
+    relay._record_passive_msg_id(cfg.qq.group, "Q_PRIMARY_PASSIVE")
+
+    async def go():
+        ev = text_event(sender="@bigfatfish:example.org", body="主動推播測試") | {
+            "event_id": "$f_proactive",
+            "content": {
+                "msgtype": "m.text",
+                "body": "主動推播測試",
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$q1"}},
+            },
+        }
+        await relay.handle_matrix_event(ev)
+        job = relay._queue.get_nowait()
+        assert job["reference"] is None
+        ok = await relay._send_text(job)
+        assert ok is True
+
+    asyncio.run(go())
+    # fish_qq raised 40034105 (no passive slot on G_FISH), so primary_qq delivered it cleanly.
+    assert fish_qq.sent == []
+    assert primary_qq.sent == [(cfg.qq.group, "主動推播測試", None)]
+    assert primary_qq.text_replies == [("Q_PRIMARY_PASSIVE", 1)]
+    store.close()

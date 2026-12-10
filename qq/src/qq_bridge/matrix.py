@@ -63,6 +63,7 @@ async def _read_capped_spooled(
     )
     total = 0
     head = bytearray()
+    write_task: asyncio.Task[int] | None = None
     try:
         if hasattr(response, "content"):
             async for piece in response.content.iter_chunked(_MEDIA_CHUNK_SIZE):
@@ -74,7 +75,9 @@ async def _read_capped_spooled(
                 if len(head) < 16:
                     head += piece[: 16 - len(head)]
                 if total > spool_threshold:
-                    await asyncio.to_thread(spool.write, piece)
+                    write_task = asyncio.create_task(asyncio.to_thread(spool.write, piece))
+                    await write_task
+                    write_task = None
                 else:
                     spool.write(piece)
         else:
@@ -84,12 +87,19 @@ async def _read_capped_spooled(
                 raise MediaTooLarge(max_bytes)
             head += piece[:16]
             if total > spool_threshold:
-                await asyncio.to_thread(spool.write, piece)
+                write_task = asyncio.create_task(asyncio.to_thread(spool.write, piece))
+                await write_task
+                write_task = None
             else:
                 spool.write(piece)
         spool.seek(0)
         return spool, total, bytes(head)
-    except Exception:
+    except BaseException:
+        if write_task is not None and not write_task.done():
+            try:
+                await asyncio.shield(write_task)
+            except BaseException:
+                pass
         spool.close()
         raise
 

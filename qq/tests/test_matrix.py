@@ -212,3 +212,35 @@ def test_matrix_client_upload_streams_file_object_with_content_length():
     assert seen["filename"] == "book.pdf"
     assert seen["user_id"] == "@qq_1:example.org"
     assert seen["body"] == payload
+
+
+def test_read_capped_spooled_closes_spool_on_cancellation(monkeypatch):
+    import io
+    import tempfile
+    from qq_bridge.matrix import _read_capped_spooled
+
+    async def go() -> bool:
+        waiting = asyncio.Event()
+
+        class HangingContent:
+            async def iter_chunked(self, size: int):
+                yield b"ab"
+                waiting.set()
+                await asyncio.Event().wait()
+
+        class HangingResp:
+            content_length = None
+            content = HangingContent()
+
+        spool = io.BytesIO()
+        monkeypatch.setattr(tempfile, "SpooledTemporaryFile", lambda **kwargs: spool)
+        task = asyncio.create_task(_read_capped_spooled(HangingResp(), 100, spool_threshold=4))
+        await waiting.wait()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return spool.closed
+
+    assert asyncio.run(go()) is True

@@ -3614,13 +3614,14 @@ class Relay:
                     last_exc = None
                     break
                 except Exception as exc:
-                    if cand_spool is not None:
-                        cand_spool.close()
                     last_exc = exc
                     if len(candidates) > 1 and cand_is_wav:
                         log.info("voice_wav_url download failed (%s); falling back to raw audio URL", exc)
                         continue
                     raise
+                finally:
+                    if cand_spool is not None:
+                        cand_spool.close()
             if last_exc is not None:
                 raise last_exc
             if spool is None:

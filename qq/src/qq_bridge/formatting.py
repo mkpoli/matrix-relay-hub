@@ -510,6 +510,7 @@ class MentionTarget:
 
 
 _MENTION_PREFIX_PUNCT = "(（[【{「『<《,，、:：;；!！?？。…·—–~"
+_URL_SPAN_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BRIDGE_SUFFIX_RE = re.compile(
     r"\s+\((?:Discord|Telegram|IRC|WeCom|QQ|Matrix|Bridge|bot)\)$",
     re.IGNORECASE,
@@ -579,6 +580,7 @@ def _render_plain_segment(
 ) -> tuple[str, str]:
     if not segment or not prepared_targets or ("@" not in segment and "＠" not in segment):
         return segment, _escape(segment)
+    url_spans = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(segment)]
     plain_parts: list[str] = []
     html_parts: list[str] = []
     cursor = 0
@@ -587,6 +589,9 @@ def _render_plain_segment(
     while pos < length:
         ch = segment[pos]
         if ch not in ("@", "＠"):
+            pos += 1
+            continue
+        if any(start <= pos < end for start, end in url_spans):
             pos += 1
             continue
         if pos > 0 and not _is_mention_prefix_boundary(segment[pos - 1]):
@@ -600,14 +605,27 @@ def _render_plain_segment(
                 continue
             if segment[after:end].casefold() != folded_name:
                 continue
-            if (
-                end < length
-                and target.name[-1].isascii()
-                and (target.name[-1].isalnum() or target.name[-1] == "_")
-                and segment[end].isascii()
-                and (segment[end].isalnum() or segment[end] == "_")
-            ):
-                continue
+            if end < length:
+                next_ch = segment[end]
+                if (
+                    target.name[-1].isascii()
+                    and (target.name[-1].isalnum() or target.name[-1] == "_")
+                    and next_ch.isascii()
+                    and (next_ch.isalnum() or next_ch == "_")
+                ):
+                    continue
+                # Do not match `@alice` inside `@alice:elsewhere.org` or `@alice.org`.
+                if (
+                    next_ch in (":", ".")
+                    and end + 1 < length
+                    and segment[end + 1].isascii()
+                    and (
+                        segment[end + 1].isalnum()
+                        if next_ch == ":"
+                        else segment[end + 1].isalpha()
+                    )
+                ):
+                    continue
             matched = (target, end)
             break
         if matched is None:
@@ -631,6 +649,16 @@ def _render_plain_segment(
         plain_parts.append(segment[cursor:])
         html_parts.append(_escape(segment[cursor:]))
     return "".join(plain_parts), "".join(html_parts)
+
+
+def render_plain_mentions(
+    text: str, mention_targets: Sequence[MentionTarget] | None
+) -> tuple[str, str, list[str]]:
+    """Render plain-text `@name`/`＠name` mentions in an already-rendered text chunk."""
+    resolved: list[str] = []
+    prepared = _prepare_mention_targets(mention_targets)
+    plain, html_body = _render_plain_segment(text, prepared, resolved)
+    return plain, html_body, resolved
 
 
 def _render_qq_inline(

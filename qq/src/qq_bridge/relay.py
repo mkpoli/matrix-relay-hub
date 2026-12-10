@@ -40,6 +40,7 @@ from .formatting import (
     is_trusted_qq_avatar_url,
     is_trusted_qq_media_url,
     normalize_media_url_key,
+    render_plain_mentions,
     render_qq_text_with_mentions,
     sticker_labels,
     strip_bridge_suffix,
@@ -448,6 +449,7 @@ class Relay:
         self._joined: set[tuple[str, str]] = set()
         self._names: dict[tuple[str, str], tuple[str, float]] = {}
         self._room_members: dict[str, tuple[dict[str, str], float]] = {}
+        self._room_members_gen: dict[str, int] = {}
         self._member_activity: dict[tuple[str, str], float] = {}
         self._queue: asyncio.Queue[dict] = asyncio.Queue()
         # Link expansion runs beside the send loop so a slow FixTweet or OG
@@ -840,6 +842,7 @@ class Relay:
             await self._redact(event)
             return
         if event_type == "m.room.member":
+            self._room_members_gen[room_id] = self._room_members_gen.get(room_id, 0) + 1
             self._room_members.pop(room_id, None)
             state_key = event.get("state_key")
             if isinstance(state_key, str) and state_key:
@@ -1444,6 +1447,7 @@ class Relay:
             if joined_fn is None:
                 members = cached[0] if cached else {}
             else:
+                gen = self._room_members_gen.get(room_id, 0)
                 try:
                     raw = await joined_fn(room_id)
                     members = {
@@ -1455,7 +1459,8 @@ class Relay:
                         for mxid, info in (raw or {}).items()
                         if isinstance(mxid, str) and mxid
                     }
-                    self._room_members[room_id] = (members, now)
+                    if self._room_members_gen.get(room_id, 0) == gen:
+                        self._room_members[room_id] = (members, now)
                 except (MatrixError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                     log.debug("cannot fetch joined members for %s: %s", room_id, exc)
                     members = cached[0] if cached else {}
@@ -2633,14 +2638,31 @@ class Relay:
             parts = chunk(body, MATRIX_TEXT_LIMIT)
             for index, part in enumerate(parts):
                 payload: dict = {"msgtype": "m.text", "body": part}
-                # Markup cannot be mapped onto the parts, so it is kept when the text needs one message.
+                chunk_mentions: list[str] = []
+                # Markup cannot be mapped onto arbitrary chunks, so full HTML is kept for
+                # single-part messages; multi-part chunks still render plain-text mention pills
+                # so downstream bridges (e.g. Discord) ping mentions in later chunks too.
                 if html_body and len(parts) == 1:
                     payload["format"] = "org.matrix.custom.html"
                     payload["formatted_body"] = html_body
+                    chunk_mentions = all_mentions
+                else:
+                    if index == 0:
+                        chunk_mentions = list(persona_mentions)
+                    if mention_targets:
+                        _, part_html, part_resolved = render_plain_mentions(
+                            part, mention_targets
+                        )
+                        if part_resolved:
+                            payload["format"] = "org.matrix.custom.html"
+                            payload["formatted_body"] = part_html
+                            for mxid in part_resolved:
+                                if mxid not in chunk_mentions:
+                                    chunk_mentions.append(mxid)
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
-                if all_mentions and index == 0:
-                    payload["m.mentions"] = {"user_ids": all_mentions}
+                if chunk_mentions:
+                    payload["m.mentions"] = {"user_ids": chunk_mentions}
                 try:
                     event_id = await self.matrix.send_message(room_id, ghost, payload)
                     sent.append(event_id)

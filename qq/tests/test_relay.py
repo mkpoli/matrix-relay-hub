@@ -6214,6 +6214,55 @@ def test_qq_plain_at_mentions_resolve_discord_only_members_to_matrix_pills_and_m
         store.set_member_last_ref("G", "U_ZHU", "REF_ZHU")
         assert relay._mention_reference("G", {}, "叫一下@渚 看这个") == "REF_ZHU"
 
+        # 6. Multi-chunk QQ messages preserve HTML pill and m.mentions on the chunk containing `@小隹`.
+        before = len(relay.matrix.sent)
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-LONG",
+                "group_openid": "G",
+                "author": {"member_openid": "SENDER", "username": "路人"},
+                "content": "x" * 2000 + " @小隹",
+            },
+        )
+        long_events = [p for _, _, p in relay.matrix.sent[before:]]
+        assert len(long_events) == 2
+        assert "m.mentions" not in long_events[0]
+        assert long_events[1]["m.mentions"] == {"user_ids": ["@discord_444:example.org"]}
+        assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in long_events[1]["formatted_body"]
+
+        # 7. An in-flight joined_members() fetch does not repopulate cache if m.room.member arrives mid-flight.
+        relay._room_members.clear()
+        started, release = asyncio.Event(), asyncio.Event()
+        slow_calls = 0
+
+        async def slow_joined(room):
+            nonlocal slow_calls
+            slow_calls += 1
+            snapshot = dict(relay.matrix.members_joined)
+            started.set()
+            await release.wait()
+            return snapshot
+
+        relay.matrix.joined_members = slow_joined
+        fetch_task = asyncio.create_task(relay._room_mention_targets(ROOM))
+        await started.wait()
+        relay.matrix.members_joined.pop("@discord_444:example.org", None)
+        await relay.handle_matrix_event(
+            {
+                "type": "m.room.member",
+                "room_id": ROOM,
+                "sender": "@discord_444:example.org",
+                "state_key": "@discord_444:example.org",
+                "content": {"membership": "leave"},
+            }
+        )
+        release.set()
+        await fetch_task
+        fresh_targets = await relay._room_mention_targets(ROOM)
+        assert slow_calls == 2
+        assert all(t.mxid != "@discord_444:example.org" for t in fresh_targets)
+
     asyncio.run(go())
     store.close()
 

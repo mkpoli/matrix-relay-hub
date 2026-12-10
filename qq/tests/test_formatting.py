@@ -704,16 +704,28 @@ def test_render_qq_text_with_mentions_resolves_discord_and_matrix_plain_mentions
         "@discord_100:example.org",
     ]
 
-    # Emails, URLs, ASCII word continuations, single-char ASCII names, and forwarded logs must NOT match.
+    # Emails, URLs, explicit MXIDs, ASCII word continuations, single-char ASCII names, and forwarded logs must NOT match.
     body3, html3, resolved3 = render_qq_text_with_mentions(
-        "mail test@Alice.org https://x.com/@Alice https://yt.com/@小隹 @Alice2 @a",
+        "mail test@Alice.org 名字@Alice.org https://example.org/?@Alice https://x.com/@Alice https://yt.com/@小隹 @Alice:elsewhere.org @Alice2 @a",
         [],
         "example.org",
         mention_targets=targets,
     )
     assert resolved3 == []
     assert "matrix.to" not in html3
-    assert body3 == "mail test@Alice.org https://x.com/@Alice https://yt.com/@小隹 @Alice2 @a"
+    assert (
+        body3
+        == "mail test@Alice.org 名字@Alice.org https://example.org/?@Alice https://x.com/@Alice https://yt.com/@小隹 @Alice:elsewhere.org @Alice2 @a"
+    )
+
+    # Punctuation followed by whitespace or CJK still matches (`@Alice: hi`, `@Alice.`).
+    _, _, resolved_punct = render_qq_text_with_mentions(
+        "@Alice: hello @Alice. done",
+        [],
+        "example.org",
+        mention_targets=targets,
+    )
+    assert resolved_punct == ["@discord_100:example.org"]
 
     fwd = (
         "[群聊的聊天记录]\n"

@@ -6969,3 +6969,82 @@ def test_face_asset_converts_apng_to_gif_and_keeps_static_png(tmp_path):
     assert relay.matrix.uploaded[1][1] == "image/png"
     assert relay.matrix.uploaded[1][2] == "qq-face-14.png"
     store.close()
+
+
+def test_persona_records_member_refs_and_pings_mentioned_user_when_reply_target_untracked(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    class EventLookupMatrix(FakeMatrix):
+        def __init__(self):
+            super().__init__()
+            self.full_events = {}
+
+        async def event(self, room_id, event_id, user_id=None):
+            if event_id in self.full_events:
+                return self.full_events[event_id]
+            return await super().event(room_id, event_id, user_id=user_id)
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = EventLookupMatrix()
+    matrix.names["@qq_q1:example.org"] = "千千结"
+    matrix.full_events["$old_untracked"] = {
+        "event_id": "$old_untracked",
+        "sender": "@qq_q1:example.org",
+        "content": {"msgtype": "m.text", "body": "话说现在上传网页没办法选择多个批量上传吗"},
+    }
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        # Persona bot sees a recent message from 千千结 on G_FISH and records her member ref.
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "PF-Q-LATEST",
+                "group_openid": "G_FISH",
+                "author": {"member_openid": "FISH_OID_Q1", "username": "千千结"},
+                "content": "最近一条消息",
+                "message_scene": {"ext": ["msg_idx=REF_PF_Q1"]},
+            },
+        )
+        assert store.group_member_refs("G_FISH")
+        # Replying to an old pre-bot event while mentioning @千千结老师 keeps the quote line
+        # AND falls back to _mention_reference so QQ notifies 千千结 via REF_PF_Q1.
+        ev = text_event(sender="@bigfatfish:example.org", body="@千千结老师，现在已经上线批量上传啦～") | {
+            "event_id": "$fish_reply_old",
+            "content": {
+                "msgtype": "m.text",
+                "body": "@千千结老师，现在已经上线批量上传啦～",
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$old_untracked"}},
+            },
+        }
+        await relay.handle_matrix_event(ev)
+        job = relay._queue.get_nowait()
+        assert job["reference"] == "REF_PF_Q1"
+        assert job["text"].startswith("> 千千结: 话说现在上传网页没办法选择多个批量上传吗\n@千千结老师，")
+        assert await relay._send_text(job) is True
+
+    asyncio.run(go())
+    assert fish_qq.sent == [
+        ("G_FISH", "> 千千结: 话说现在上传网页没办法选择多个批量上传吗\n@千千结老师，现在已经上线批量上传啦～", "REF_PF_Q1")
+    ]
+    store.close()

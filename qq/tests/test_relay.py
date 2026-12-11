@@ -6324,3 +6324,246 @@ def test_qq_persona_and_discord_mentions_merge_without_duplicates(tmp_path):
     }
     assert '<a href="https://matrix.to/#/@discord_444:example.org">@小隹</a>' in payload["formatted_body"]
     store.close()
+
+
+def test_persona_correlates_inbound_qq_msg_id_for_native_reply_in_both_orders(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        # Order A: persona GROUP_AT_MESSAGE_CREATE arrives before primary GROUP_MESSAGE_CREATE.
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {
+                "id": "PF-MSG-1",
+                "group_openid": "G_FISH",
+                "content": " 帮我查一下",
+                "message_scene": {"ext": ["msg_idx=REF_PF_1"]},
+            },
+        )
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "PRIM-MSG-1",
+                "group_openid": cfg.qq.group,
+                "author": {"member_openid": "U1", "username": "玄晖allen"},
+                "content": " 帮我查一下",
+            },
+        )
+        ev1_id = f"$m{len(matrix.sent)}"
+
+        # Order B: primary GROUP_MESSAGE_CREATE arrives before persona GROUP_AT_MESSAGE_CREATE.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "PRIM-MSG-2",
+                "group_openid": cfg.qq.group,
+                "author": {"member_openid": "U1", "username": "玄晖allen"},
+                "content": " 第二条消息",
+            },
+        )
+        ev2_id = f"$m{len(matrix.sent)}"
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {
+                "id": "PF-MSG-2",
+                "group_openid": "G_FISH",
+                "content": " 第二条消息",
+            },
+        )
+
+        for idx, (target_ev, expected_ref) in enumerate(
+            [(ev1_id, "REF_PF_1"), (ev2_id, "PF-MSG-2")], start=1
+        ):
+            ev = text_event(sender="@bigfatfish:example.org", body=f"回复{idx}") | {
+                "event_id": f"$fish_reply_{idx}",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": f"回复{idx}",
+                    "m.relates_to": {"m.in_reply_to": {"event_id": target_ev}},
+                },
+            }
+            await relay.handle_matrix_event(ev)
+            job = relay._queue.get_nowait()
+            assert job["reference"] == expected_ref
+            assert job["text"] == f"回复{idx}"
+            assert await relay._send_text(job) is True
+
+    asyncio.run(go())
+    assert fish_qq.sent == [
+        ("G_FISH", "回复1", "REF_PF_1"),
+        ("G_FISH", "回复2", "PF-MSG-2"),
+    ]
+    store.close()
+
+
+def test_persona_reply_prepends_quote_fallback_when_no_persona_qq_msg_id(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    class EventLookupMatrix(FakeMatrix):
+        def __init__(self):
+            super().__init__()
+            self.full_events = {}
+
+        async def event(self, room_id, event_id, user_id=None):
+            if event_id in self.full_events:
+                return self.full_events[event_id]
+            return await super().event(room_id, event_id, user_id=user_id)
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = EventLookupMatrix()
+    matrix.names["@qq_u1:example.org"] = "玄晖allen"
+    matrix.full_events["$q_non_at"] = {
+        "event_id": "$q_non_at",
+        "sender": "@qq_u1:example.org",
+        "content": {
+            "msgtype": "m.text",
+            "body": "> <@old:example.org> ignored\n\n路线图上这条版本仍为空",
+        },
+    }
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    # Only primary bot saw $q_non_at; persona bot has a passive slot from another message.
+    store.add_message("PRIM-ONLY", cfg.qq.group, ROOM, "$q_non_at", None, "qq")
+    relay._record_passive_msg_id("G_FISH", "PF-PASSIVE")
+
+    async def go():
+        ev = text_event(sender="@bigfatfish:example.org", body="老师，我核对了一下") | {
+            "event_id": "$fish_quote_reply",
+            "content": {
+                "msgtype": "m.text",
+                "body": "老师，我核对了一下",
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$q_non_at"}},
+            },
+        }
+        await relay.handle_matrix_event(ev)
+        job = relay._queue.get_nowait()
+        assert job["reference"] is None
+        assert job["text"] == "> 玄晖allen: 路线图上这条版本仍为空\n老师，我核对了一下"
+        assert await relay._send_text(job) is True
+
+    asyncio.run(go())
+    assert fish_qq.sent == [
+        ("G_FISH", "> 玄晖allen: 路线图上这条版本仍为空\n老师，我核对了一下", None)
+    ]
+    store.close()
+
+
+def test_persona_reaction_scopes_reference_to_persona_group(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    store.add_message("PRIM-ONLY", cfg.qq.group, ROOM, "$q_only_primary", None, "qq")
+    store.add_message("PRIM-BOTH", cfg.qq.group, ROOM, "$q_both", None, "qq")
+    store.add_message("FISH-BOTH", "G_FISH", ROOM, "$q_both", None, "qq")
+    relay._record_passive_msg_id("G_FISH", "FISH-BOTH")
+
+    async def go():
+        # Reaction to primary-only event should be ignored rather than using cross-bot msg_id.
+        await relay.handle_matrix_event(
+            {
+                "type": "m.reaction",
+                "room_id": ROOM,
+                "event_id": "$react_skip",
+                "sender": "@bigfatfish:example.org",
+                "origin_server_ts": 1000,
+                "content": {
+                    "m.relates_to": {
+                        "rel_type": "m.annotation",
+                        "event_id": "$q_only_primary",
+                        "key": "🐳",
+                    }
+                },
+            }
+        )
+        assert relay._queue.empty()
+
+        # Reaction to event known on G_FISH uses FISH-BOTH.
+        await relay.handle_matrix_event(
+            {
+                "type": "m.reaction",
+                "room_id": ROOM,
+                "event_id": "$react_ok",
+                "sender": "@bigfatfish:example.org",
+                "origin_server_ts": 1001,
+                "content": {
+                    "m.relates_to": {
+                        "rel_type": "m.annotation",
+                        "event_id": "$q_both",
+                        "key": "🐳",
+                    }
+                },
+            }
+        )
+        job = relay._queue.get_nowait()
+        assert job["reference"] == "FISH-BOTH"
+        assert await relay._send_text(job) is True
+
+    asyncio.run(go())
+    assert fish_qq.sent == [("G_FISH", "reacted with 🐳", "FISH-BOTH")]
+    store.close()

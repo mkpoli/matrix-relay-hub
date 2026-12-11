@@ -760,3 +760,68 @@ def test_render_qq_text_with_mentions_tiebreaks_by_priority_and_recency():
         "@小隹 hi", [], "example.org", mention_targets=same_prio
     )
     assert resolved2 == ["@discord_new:example.org"]
+
+
+def test_extract_qq_faces_face_only_and_dedup():
+    from qq_bridge.formatting import QQFace, extract_qq_faces
+
+    # Single face: 拜谢 (faceId=297)
+    baixie = '<faceType=1,faceId="297",ext="eyJ0ZXh0Ijoi5ouc6LCiIn0=">'
+    faces, face_only = extract_qq_faces(baixie)
+    assert faces == [QQFace(297, "[拜谢]")]
+    assert face_only is True
+
+    # Repeated same face deduplicates while staying face_only
+    faces2, face_only2 = extract_qq_faces(f"  {baixie} {baixie}  ")
+    assert faces2 == [QQFace(297, "[拜谢]")]
+    assert face_only2 is True
+
+    # Multiple distinct faces
+    smile = '<faceType=1,faceId="14",ext="eyJ0ZXh0Ijoi5b6u56yRIn0=">'
+    faces3, face_only3 = extract_qq_faces(f"{baixie}{smile}")
+    assert faces3 == [QQFace(297, "[拜谢]"), QQFace(14, "[微笑]")]
+    assert face_only3 is True
+
+    # Leading bot mention is stripped and still counts as face_only
+    faces4, face_only4 = extract_qq_faces(
+        f"<@BOT1> {baixie}",
+        mentions=[{"id": "BOT1", "username": "bot", "bot": True}],
+    )
+    assert faces4 == [QQFace(297, "[拜谢]")]
+    assert face_only4 is True
+
+
+def test_extract_qq_faces_mixed_text_mentions_and_forwarded():
+    from qq_bridge.formatting import QQFace, extract_qq_faces
+
+    baixie = '<faceType=1,faceId="297",ext="eyJ0ZXh0Ijoi5ouc6LCiIn0=">'
+
+    # Mixed text + face
+    faces, face_only = extract_qq_faces(f"谢谢 {baixie}")
+    assert faces == [QQFace(297, "[拜谢]")]
+    assert face_only is False
+
+    # Non-bot mention + face
+    faces2, face_only2 = extract_qq_faces(
+        f"<@USER1> {baixie}",
+        mentions=[{"id": "USER1", "username": "Alice"}],
+    )
+    assert faces2 == [QQFace(297, "[拜谢]")]
+    assert face_only2 is False
+
+    # faceType=6 sticker is not a system face
+    sticker = '<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0=">'
+    assert extract_qq_faces(sticker) == ([], False)
+
+    # faceType=4 with empty faceId cannot resolve a mirror image
+    empty_id = '<faceType=4,faceId="",ext="eyJ0ZXh0IjoiW+a7oeWktOmXruWPt10ifQ==">'
+    assert extract_qq_faces(f"{baixie}{empty_id}") == ([QQFace(297, "[拜谢]")], False)
+
+    # Forwarded chat record returns empty so quoted faces stay inline
+    forwarded = (
+        "[转发聊天记录]\n"
+        "=== 消息 1 ===\n"
+        f"[消息内容] {baixie}\n"
+        "[发送者] Alice\n"
+    )
+    assert extract_qq_faces(forwarded) == ([], False)

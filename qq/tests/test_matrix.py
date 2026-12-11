@@ -297,3 +297,33 @@ def test_read_capped_spooled_waits_for_worker_write_before_closing_on_cancel(mon
     spool = asyncio.run(go())
     assert spool.closed is True
     assert events == ["write_start", "write_end", "close"]
+
+
+def test_matrix_client_send_sticker():
+    from qq_bridge.matrix import MatrixClient
+
+    calls = []
+
+    class FakeMatrixClient(MatrixClient):
+        def __init__(self):
+            pass
+
+        async def request(self, method, path, **kwargs):
+            calls.append((method, path, kwargs))
+            return {"event_id": "$sticker1"}
+
+    client = FakeMatrixClient()
+    payload = {
+        "body": "[拜谢]",
+        "url": "mxc://example.org/face297",
+        "info": {"mimetype": "image/gif", "w": 128, "h": 128, "size": 1234},
+    }
+    event_id = asyncio.run(
+        client.send_sticker("!room:example.org", "@qq_u:example.org", payload)
+    )
+    assert event_id == "$sticker1"
+    assert len(calls) == 1
+    method, path, kwargs = calls[0]
+    assert method == "PUT"
+    assert path.startswith("/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.sticker/")
+    assert kwargs == {"user_id": "@qq_u:example.org", "json_body": payload}

@@ -72,6 +72,64 @@ def _face_plain(face_type: str, face_id: str, ext: str) -> str:
     return FACE_CODE_EMOJI.get(code, "[表情]") if code else "[表情]"
 
 
+@dataclass(frozen=True)
+class QQFace:
+    face_id: int
+    label: str
+
+
+def extract_qq_faces(
+    content: str,
+    mentions: list[dict] | None = None,
+    *,
+    sticker_image: bool = False,
+) -> tuple[list[QQFace], bool]:
+    """Extract unique system QQ faces and whether the message contains only those faces.
+
+    Forwarded chat records return `([], False)` so quoted faces stay inline without
+    emitting extra stickers. Bot mentions stripped during rendering are ignored.
+    """
+    text = content or ""
+    if "<faceType=" not in text:
+        return [], False
+    _, bots = _mention_names(mentions)
+    if _parse_forwarded_record(_strip_leading_bot_mentions(text, bots)) is not None:
+        return [], False
+    faces: list[QQFace] = []
+    seen: set[int] = set()
+    has_non_face = False
+    position = 0
+    for match in TOKEN_RE.finditer(text):
+        if text[position : match.start()].strip():
+            has_non_face = True
+        if match.group("mention") is not None:
+            openid = match.group("mention")
+            if openid.lower() in bots:
+                position = SPACE_RE.match(text, match.end()).end()
+                continue
+            has_non_face = True
+        else:
+            face_type = match.group("ftype") or ""
+            face_id = match.group("face_id") or ""
+            ext = match.group("ext") or ""
+            if face_type == STICKER_FACE_TYPE:
+                if not sticker_image:
+                    has_non_face = True
+            else:
+                try:
+                    fid = int(face_id)
+                except (TypeError, ValueError):
+                    has_non_face = True
+                else:
+                    if fid not in seen:
+                        seen.add(fid)
+                        faces.append(QQFace(fid, _face_plain(face_type, face_id, ext)))
+        position = match.end()
+    if text[position:].strip():
+        has_non_face = True
+    return faces, bool(faces) and not has_non_face
+
+
 def extract_face_ids(content: str) -> list[int]:
     """Ids of the small faces that have a picture in the face mirror.
 

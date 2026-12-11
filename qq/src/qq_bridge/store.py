@@ -6,7 +6,17 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class FaceAsset:
+    mxc: str
+    mimetype: str = "image/png"
+    width: int = 0
+    height: int = 0
+    size: int = 0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -55,6 +65,10 @@ CREATE TABLE IF NOT EXISTS pending (
 CREATE TABLE IF NOT EXISTS faces (
     face_id INTEGER PRIMARY KEY,
     mxc TEXT NOT NULL,
+    mimetype TEXT NOT NULL DEFAULT 'image/png',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
     updated INTEGER NOT NULL
 );
 
@@ -135,6 +149,26 @@ class Store:
         if "last_ref_ts" not in member_cols:
             self.conn.execute(
                 "ALTER TABLE members ADD COLUMN last_ref_ts INTEGER NOT NULL DEFAULT 0"
+            )
+        face_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(faces)").fetchall()
+        }
+        if "mimetype" not in face_cols:
+            self.conn.execute(
+                "ALTER TABLE faces ADD COLUMN mimetype TEXT NOT NULL DEFAULT 'image/png'"
+            )
+        if "width" not in face_cols:
+            self.conn.execute(
+                "ALTER TABLE faces ADD COLUMN width INTEGER NOT NULL DEFAULT 0"
+            )
+        if "height" not in face_cols:
+            self.conn.execute(
+                "ALTER TABLE faces ADD COLUMN height INTEGER NOT NULL DEFAULT 0"
+            )
+        if "size" not in face_cols:
+            self.conn.execute(
+                "ALTER TABLE faces ADD COLUMN size INTEGER NOT NULL DEFAULT 0"
             )
         # Bindings moved into the configuration; a state file from the single-room
         # layout keeps its reply map under a table this version never reads.
@@ -423,18 +457,47 @@ class Store:
     # -- faces ------------------------------------------------------------
 
     def face_mxc(self, face_id: int) -> str | None:
-        row = self.conn.execute(
-            "SELECT mxc FROM faces WHERE face_id = ?", (face_id,)
-        ).fetchone()
-        return row["mxc"] if row else None
+        asset = self.face_asset(face_id)
+        return asset.mxc if asset else None
 
-    def set_face(self, face_id: int, mxc: str) -> None:
+    def face_asset(self, face_id: int) -> FaceAsset | None:
+        row = self.conn.execute(
+            "SELECT mxc, mimetype, width, height, size FROM faces WHERE face_id = ?",
+            (face_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return FaceAsset(
+            mxc=row["mxc"],
+            mimetype=row["mimetype"] or "image/png",
+            width=int(row["width"] or 0),
+            height=int(row["height"] or 0),
+            size=int(row["size"] or 0),
+        )
+
+    def set_face(
+        self,
+        face_id: int,
+        mxc: str,
+        *,
+        mimetype: str = "image/png",
+        width: int = 0,
+        height: int = 0,
+        size: int = 0,
+    ) -> None:
         self.conn.execute(
             """
-            INSERT INTO faces(face_id, mxc, updated) VALUES(?, ?, ?)
-            ON CONFLICT(face_id) DO UPDATE SET mxc = excluded.mxc, updated = excluded.updated
+            INSERT INTO faces(face_id, mxc, mimetype, width, height, size, updated)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(face_id) DO UPDATE SET
+                mxc = excluded.mxc,
+                mimetype = excluded.mimetype,
+                width = excluded.width,
+                height = excluded.height,
+                size = excluded.size,
+                updated = excluded.updated
             """,
-            (face_id, mxc, int(time.time())),
+            (face_id, mxc, mimetype, width, height, size, int(time.time())),
         )
 
     def clear_faces(self) -> None:

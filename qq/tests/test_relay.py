@@ -86,6 +86,8 @@ class FakeMatrix:
 
     def __init__(self):
         self.sent = []
+        self.stickers = []
+        self.uploaded = []
         self.session = FakeSession()
         self.authors = dict(self.authors)
         self.names = {}
@@ -115,6 +117,10 @@ class FakeMatrix:
         self.sent.append((room_id, user_id, content))
         return f"$m{len(self.sent)}"
 
+    async def send_sticker(self, room_id, user_id, content):
+        self.stickers.append((room_id, user_id, content))
+        return f"$s{len(self.stickers)}"
+
     async def join(self, room_id, user_id):
         pass
 
@@ -131,6 +137,7 @@ class FakeMatrix:
         pass
 
     async def upload(self, data, content_type, filename, user_id, *, content_length=None):
+        self.uploaded.append((data, content_type, filename, user_id))
         return "mxc://example.org/upload"
 
 
@@ -6722,4 +6729,206 @@ def test_persona_reaction_scopes_reference_to_persona_group(tmp_path):
 
     asyncio.run(go())
     assert fish_qq.sent == [("G_FISH", "reacted with 🐳", "FISH-BOTH")]
+    store.close()
+
+
+def test_qq_face_only_sends_sticker_without_text(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    store.set_face(
+        297,
+        "mxc://example.org/face297",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=12345,
+    )
+    store.add_message("Q_PARENT", "G", ROOM, "$orig", "REF_PARENT", "matrix")
+
+    event = {
+        "id": "Q_FACE_ONLY",
+        "group_openid": "G",
+        "content": '<faceType=1,faceId="297",ext="eyJ0ZXh0Ijoi5ouc6LCiIn0=">',
+        "author": {"member_openid": "U_HU", "username": "你家胡妹"},
+        "message_scene": {"ext": ["ref_msg_idx=REF_PARENT", "msg_idx=IDX_FACE"]},
+    }
+    asyncio.run(relay._on_group_message(event))
+
+    assert relay.matrix.sent == []
+    assert len(relay.matrix.stickers) == 1
+    room_id, ghost, payload = relay.matrix.stickers[0]
+    assert room_id == ROOM
+    assert ghost == "@qq_u_hu:example.org"
+    assert payload == {
+        "body": "[拜谢]",
+        "url": "mxc://example.org/face297",
+        "info": {"mimetype": "image/gif", "w": 128, "h": 128, "size": 12345},
+        "m.relates_to": {"m.in_reply_to": {"event_id": "$orig"}},
+    }
+    assert store.event_for_qq("Q_FACE_ONLY") == "$s1"
+    store.close()
+
+
+def test_qq_mixed_text_and_face_sends_text_and_followup_sticker(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    store.set_face(
+        297,
+        "mxc://example.org/face297",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=12345,
+    )
+    store.add_message("Q_PARENT", "G", ROOM, "$orig", "REF_PARENT", "matrix")
+
+    event = {
+        "id": "Q_MIXED_FACE",
+        "group_openid": "G",
+        "content": '谢谢 <faceType=1,faceId="297",ext="eyJ0ZXh0Ijoi5ouc6LCiIn0=">',
+        "author": {"member_openid": "U_HU", "username": "你家胡妹"},
+        "message_scene": {"ext": ["ref_msg_idx=REF_PARENT"]},
+    }
+    asyncio.run(relay._on_group_message(event))
+
+    assert len(relay.matrix.sent) == 1
+    _, _, text_payload = relay.matrix.sent[0]
+    assert text_payload["body"] == "谢谢 [拜谢]"
+    assert 'src="mxc://example.org/face297"' in text_payload["formatted_body"]
+    assert text_payload["m.relates_to"] == {"m.in_reply_to": {"event_id": "$orig"}}
+
+    assert len(relay.matrix.stickers) == 1
+    _, _, sticker_payload = relay.matrix.stickers[0]
+    assert sticker_payload == {
+        "body": "[拜谢]",
+        "url": "mxc://example.org/face297",
+        "info": {"mimetype": "image/gif", "w": 128, "h": 128, "size": 12345},
+    }
+    store.close()
+
+
+def test_qq_face_only_falls_back_to_text_when_unresolved_or_sticker_fails(tmp_path):
+    from qq_bridge.matrix import MatrixError
+
+    # Case 1: mirror fails (FakeSession returns 5-byte b"image" < 100 bytes)
+    (tmp_path / "unresolved").mkdir()
+    relay, store = make_relay(tmp_path / "unresolved", FakeQQ())
+    relay._incoming = ROOM
+    event = {
+        "id": "Q_UNRESOLVED",
+        "group_openid": "G",
+        "content": '<faceType=1,faceId="297",ext="eyJ0ZXh0Ijoi5ouc6LCiIn0=">',
+        "author": {"member_openid": "U_HU", "username": "你家胡妹"},
+    }
+    asyncio.run(relay._on_group_message(event))
+    assert relay.matrix.stickers == []
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2]["body"] == "[拜谢]"
+    store.close()
+
+    # Case 2: send_sticker raises MatrixError -> falls back to m.text
+    (tmp_path / "sticker_err").mkdir()
+    relay2, store2 = make_relay(tmp_path / "sticker_err", FakeQQ())
+    relay2._incoming = ROOM
+    store2.set_face(297, "mxc://example.org/face297", mimetype="image/gif", width=128, height=128, size=1000)
+
+    async def fail_sticker(room_id, user_id, content):
+        raise MatrixError(500, "boom")
+
+    relay2.matrix.send_sticker = fail_sticker
+    asyncio.run(relay2._on_group_message(event))
+    assert len(relay2.matrix.sent) == 1
+    assert relay2.matrix.sent[0][2]["body"] == "[拜谢]"
+    store2.close()
+
+
+def test_qq_face_only_over_cap_keeps_text_and_caps_stickers(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    parts = []
+    for fid in range(1, 6):
+        store.set_face(fid, f"mxc://example.org/f{fid}", mimetype="image/gif", width=64, height=64, size=500)
+        parts.append(f'<faceType=1,faceId="{fid}",ext="">')
+    event = {
+        "id": "Q_MANY_FACES",
+        "group_openid": "G",
+        "content": "".join(parts),
+        "author": {"member_openid": "U_HU", "username": "你家胡妹"},
+    }
+    asyncio.run(relay._on_group_message(event))
+    assert len(relay.matrix.sent) == 1
+    assert len(relay.matrix.stickers) == 4
+    store.close()
+
+
+def test_face_asset_converts_apng_to_gif_and_keeps_static_png(tmp_path):
+    import io
+    from PIL import Image
+
+    # Build a 2-frame 16x16 APNG (>100 bytes)
+    f1 = Image.new("RGBA", (16, 16), (255, 0, 0, 255))
+    f2 = Image.new("RGBA", (16, 16), (0, 255, 0, 255))
+    apng_buf = io.BytesIO()
+    f1.save(apng_buf, format="PNG", save_all=True, append_images=[f2], duration=80, loop=0)
+    apng_bytes = apng_buf.getvalue()
+    assert len(apng_bytes) >= 100
+
+    # Build a static 24x24 PNG (>100 bytes)
+    static_img = Image.new("RGBA", (24, 24), (10, 20, 30, 255))
+    for x in range(24):
+        for y in range(24):
+            static_img.putpixel((x, y), ((x * 11) % 256, (y * 13) % 256, (x + y) % 256, 255))
+    png_buf = io.BytesIO()
+    static_img.save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    assert len(png_bytes) >= 100
+
+    class FaceMirrorResp:
+        def __init__(self, payload: bytes):
+            self.status = 200
+            self.headers = {"content-type": "image/png"}
+            self._payload = payload
+
+        async def read(self):
+            return self._payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class FaceMirrorSession:
+        def __init__(self, payloads: dict[str, bytes]):
+            self._payloads = payloads
+
+        def get(self, url, **kwargs):
+            for key, payload in self._payloads.items():
+                if key in url:
+                    return FaceMirrorResp(payload)
+            return FakeResponse(404)
+
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay.matrix.session = FaceMirrorSession({"/297.png": apng_bytes, "/14.png": png_bytes})
+
+    async def go():
+        a_gif = await relay._face_asset(297)
+        a_png = await relay._face_asset(14)
+        return a_gif, a_png
+
+    a_gif, a_png = asyncio.run(go())
+    assert a_gif is not None
+    assert a_gif.mimetype == "image/gif"
+    assert (a_gif.width, a_gif.height) == (16, 16)
+    assert a_gif.size > 0
+    assert relay.matrix.uploaded[0][1] == "image/gif"
+    assert relay.matrix.uploaded[0][2] == "qq-face-297.gif"
+    assert relay.matrix.uploaded[0][0].startswith((b"GIF87a", b"GIF89a"))
+
+    assert a_png is not None
+    assert a_png.mimetype == "image/png"
+    assert (a_png.width, a_png.height) == (24, 24)
+    assert a_png.size == len(png_bytes)
+    assert relay.matrix.uploaded[1][1] == "image/png"
+    assert relay.matrix.uploaded[1][2] == "qq-face-14.png"
     store.close()

@@ -76,7 +76,7 @@ async def _read_capped_spooled(
                     head += piece[: 16 - len(head)]
                 if total > spool_threshold:
                     write_task = asyncio.create_task(asyncio.to_thread(spool.write, piece))
-                    await write_task
+                    await asyncio.shield(write_task)
                     write_task = None
                 else:
                     spool.write(piece)
@@ -88,7 +88,7 @@ async def _read_capped_spooled(
             head += piece[:16]
             if total > spool_threshold:
                 write_task = asyncio.create_task(asyncio.to_thread(spool.write, piece))
-                await write_task
+                await asyncio.shield(write_task)
                 write_task = None
             else:
                 spool.write(piece)

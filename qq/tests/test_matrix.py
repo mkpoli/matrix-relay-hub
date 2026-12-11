@@ -244,3 +244,56 @@ def test_read_capped_spooled_closes_spool_on_cancellation(monkeypatch):
         return spool.closed
 
     assert asyncio.run(go()) is True
+
+
+def test_read_capped_spooled_waits_for_worker_write_before_closing_on_cancel(monkeypatch):
+    import tempfile
+    import threading
+    from qq_bridge.matrix import _read_capped_spooled
+
+    entered = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+
+    class SlowSpool:
+        closed = False
+
+        def write(self, data: bytes) -> int:
+            events.append("write_start")
+            entered.set()
+            release.wait(timeout=2)
+            events.append("write_end")
+            return len(data)
+
+        def seek(self, pos: int) -> int:
+            return 0
+
+        def close(self) -> None:
+            events.append("close")
+            self.closed = True
+
+    class OneBigChunkResp:
+        content_length = None
+
+        async def read(self) -> bytes:
+            return b"0123456789"
+
+    async def go() -> SlowSpool:
+        spool = SlowSpool()
+        monkeypatch.setattr(tempfile, "SpooledTemporaryFile", lambda **kwargs: spool)
+        task = asyncio.create_task(_read_capped_spooled(OneBigChunkResp(), 100, spool_threshold=4))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert spool.closed is False
+        release.set()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return spool
+
+    spool = asyncio.run(go())
+    assert spool.closed is True
+    assert events == ["write_start", "write_end", "close"]

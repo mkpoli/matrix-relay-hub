@@ -186,6 +186,18 @@ def test_ascii_url_and_encode_urls_in_text_for_qq_highlighting():
     out = og.encode_urls_in_text(msg)
     assert out == f"[M] [中文] 大肥魚: {enc} 看看"
 
+    # CJK fullwidth punctuation immediately after a URL must not be swallowed into the URL
+    prose = (
+        "链接换成 https://www.digital.archives.go.jp/file/1071072，"
+        "版本下的小字只留必要说明；二是整个 roadmap"
+    )
+    assert og.encode_urls_in_text(prose) == prose
+    assert og.find(prose) == ["https://www.digital.archives.go.jp/file/1071072"]
+
+    # Non-ASCII URL followed immediately by CJK punctuation encodes only the URL
+    mixed = f"參考 {raw}，這裡有圖）"
+    assert og.encode_urls_in_text(mixed) == f"參考 {enc}，這裡有圖）"
+
 
 def test_fetch_follows_public_redirect_and_parses_html(monkeypatch):
     _allow_public_dns(monkeypatch)

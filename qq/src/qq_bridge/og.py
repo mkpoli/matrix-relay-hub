@@ -36,7 +36,8 @@ MAX_TITLE = 200
 MAX_DESCRIPTION = 350
 MAX_SITE_NAME = 80
 
-URL_RE = re.compile(r"https?://[^\s<>\"'`]+")
+_CJK_URL_STOP = "，。、；：！？（）【】《》「」『』〈〉〔〕“”‘’…—～"
+URL_RE = re.compile(r"https?://[^\s<>\"'`" + _CJK_URL_STOP + r"]+")
 URL_TRAIL = ".,;:!?*`。、，"
 CLOSING_PAIRS = {")": "(", "]": "[", "}": "{"}
 HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
@@ -412,7 +413,7 @@ def parse(html_text: str, page_url: str) -> Card | None:
     )
 
 
-_TEXT_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]}]+")
+_TEXT_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]}" + _CJK_URL_STOP + r"]+")
 
 
 def ascii_url(url: str) -> str:

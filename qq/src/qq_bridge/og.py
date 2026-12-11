@@ -485,6 +485,18 @@ _LOCALE_ROOT_RE = re.compile(
 )
 
 
+_GITHUB_ISSUE_OR_PR_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:issues|pull)/\d+(?:/.*)?$")
+
+
+def is_github_issue_or_pr_url(url: str) -> bool:
+    """Return True when url points to a GitHub issue or pull request page."""
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host not in ("github.com", "www.github.com"):
+        return False
+    return bool(_GITHUB_ISSUE_OR_PR_PATH_RE.match(parts.path or ""))
+
+
 def is_homepage_url(url: str) -> bool:
     """Return True when url points to a site root or bare locale homepage (no subpage/query/fragment)."""
     parts = urllib.parse.urlsplit(url)

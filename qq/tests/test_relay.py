@@ -7170,3 +7170,73 @@ def test_persona_mention_falls_back_to_primary_bot_ping_when_persona_lacks_ref(t
     assert fish_qq.sent == [("G_FISH", "@baysoftware老师，您好～新版本上线啦🐳", None)]
     assert primary_qq.sent == [(cfg.qq.group, "↑ 大肥魚 提到了您", "REF_PRIMARY_BAY")]
     store.close()
+
+
+def test_persona_skips_github_issue_and_pr_og_but_keeps_user_and_non_issue_og(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        og=replace(base_relay.cfg.og, enabled=True),
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    relay = Relay(cfg, store, FakeMatrix(), primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    queued_og: list[str] = []
+    relay._queue_og = lambda job: queued_og.append(job["url"])
+
+    async def go():
+        # Persona GitHub issue & PR links are skipped
+        await relay.handle_matrix_event(
+            text_event(
+                sender="@bigfatfish:example.org",
+                body="#2168: https://github.com/mkpoli/glyph-atlas/issues/2168",
+            )
+            | {"event_id": "$fish_gh_issue"}
+        )
+        await relay.handle_matrix_event(
+            text_event(
+                sender="@bigfatfish:example.org",
+                body="PR: https://github.com/mkpoli/matrix-relay-hub/pull/74",
+            )
+            | {"event_id": "$fish_gh_pr"}
+        )
+        # Persona non-issue/PR GitHub release link still expands
+        await relay.handle_matrix_event(
+            text_event(
+                sender="@bigfatfish:example.org",
+                body="Release: https://github.com/mkpoli/han2ids/releases/tag/v0.13.0-zitools",
+            )
+            | {"event_id": "$fish_gh_release"}
+        )
+        # Human user GitHub issue link still expands
+        await relay.handle_matrix_event(
+            text_event(
+                sender="@alice:example.org",
+                body="see https://github.com/mkpoli/glyph-atlas/issues/2168",
+            )
+            | {"event_id": "$user_gh_issue"}
+        )
+
+    asyncio.run(go())
+    assert queued_og == [
+        "https://github.com/mkpoli/han2ids/releases/tag/v0.13.0-zitools",
+        "https://github.com/mkpoli/glyph-atlas/issues/2168",
+    ]
+    store.close()

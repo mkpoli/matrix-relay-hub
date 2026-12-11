@@ -1062,6 +1062,10 @@ class Relay:
                 if self.cfg.og.enabled
                 else []
             )
+            if persona_name and og_links:
+                og_links = [
+                    u for u in og_links if not og.is_github_issue_or_pr_url(u)
+                ]
             if links:
                 body = twitter.rewrite(body)
             name = await self._display_name(room_id, sender)

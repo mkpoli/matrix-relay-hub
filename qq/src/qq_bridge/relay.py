@@ -564,6 +564,15 @@ class Relay:
                 self._record_passive_msg_id(group, msg_id)
                 norm_text = self._normalize_persona_at_text(str(data.get("content") or ""))
                 ref_idx = self._scene_index(data, "msg_idx")
+                author = data.get("author") if isinstance(data.get("author"), dict) else {}
+                p_member_id = str(author.get("member_openid") or author.get("id") or "").strip()
+                p_username = str(author.get("username") or "").strip()
+                if p_member_id:
+                    if p_username:
+                        self.store.set_member(group, p_member_id, p_username, None)
+                    member_ref = ref_idx or msg_id
+                    if member_ref:
+                        self.store.set_member_last_ref(group, p_member_id, member_ref)
                 now = time.monotonic()
                 self._recent_persona_msgs = [
                     entry for entry in self._recent_persona_msgs if now - entry[4] <= 10.0
@@ -1080,7 +1089,7 @@ class Relay:
                 if quote_line and not text.startswith("> "):
                     text = f"{quote_line}\n{text}"
             mention_ref = False
-            if reply_to is None and reference is None:
+            if reference is None:
                 reference = self._mention_reference(target_group, content, body)
                 mention_ref = reference is not None
             parts = chunk(text)

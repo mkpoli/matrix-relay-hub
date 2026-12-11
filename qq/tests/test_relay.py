@@ -6841,6 +6841,43 @@ def test_qq_face_only_falls_back_to_text_when_unresolved_or_sticker_fails(tmp_pa
     assert relay2.matrix.sent[0][2]["body"] == "[拜谢]"
     store2.close()
 
+    # Case 3: partial sticker failure preserves reply metadata on surviving sticker
+    # and falls back to text for the failed face.
+    (tmp_path / "partial_err").mkdir()
+    relay3, store3 = make_relay(tmp_path / "partial_err", FakeQQ())
+    relay3._incoming = ROOM
+    store3.set_face(297, "mxc://example.org/face297", mimetype="image/gif", width=128, height=128, size=1000)
+    store3.set_face(14, "mxc://example.org/face14", mimetype="image/gif", width=128, height=128, size=1000)
+    store3.add_message("Q_PARENT", "G", ROOM, "$orig", "REF_PARENT", "matrix")
+
+    calls = {"n": 0}
+
+    async def fail_first_sticker(room_id, user_id, content):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise MatrixError(500, "first failed")
+        relay3.matrix.stickers.append((room_id, user_id, content))
+        return "$s_ok"
+
+    relay3.matrix.send_sticker = fail_first_sticker
+    partial_event = {
+        "id": "Q_PARTIAL",
+        "group_openid": "G",
+        "content": (
+            '<faceType=1,faceId="297",ext="eyJ0ZXh0Ijoi5ouc6LCiIn0=">'
+            '<faceType=1,faceId="14",ext="eyJ0ZXh0Ijoi5b6u56yRIn0=">'
+        ),
+        "author": {"member_openid": "U_HU", "username": "你家胡妹"},
+        "message_scene": {"ext": ["ref_msg_idx=REF_PARENT"]},
+    }
+    asyncio.run(relay3._on_group_message(partial_event))
+    assert len(relay3.matrix.stickers) == 1
+    assert relay3.matrix.stickers[0][2]["body"] == "[微笑]"
+    assert relay3.matrix.stickers[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$orig"}}
+    assert len(relay3.matrix.sent) == 1
+    assert relay3.matrix.sent[0][2]["body"] == "[拜谢]"
+    store3.close()
+
 
 def test_qq_face_only_over_cap_keeps_text_and_caps_stickers(tmp_path):
     relay, store = make_relay(tmp_path, FakeQQ())

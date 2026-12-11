@@ -2764,7 +2764,8 @@ class Relay:
             await send_text_body()
 
         face_sticker_sent = 0
-        for index, (face, asset) in enumerate(resolved_faces[:MAX_CUSTOM_EMOJIS]):
+        failed_faces: list[str] = []
+        for face, asset in resolved_faces[:MAX_CUSTOM_EMOJIS]:
             info: dict = {"mimetype": asset.mimetype}
             if asset.width > 0 and asset.height > 0:
                 info["w"] = asset.width
@@ -2776,7 +2777,7 @@ class Relay:
                 "url": asset.mxc,
                 "info": info,
             }
-            if not text_sent and index == 0:
+            if not text_sent and face_sticker_sent == 0:
                 if reply_to:
                     sticker_payload["m.relates_to"] = {
                         "m.in_reply_to": {"event_id": reply_to}
@@ -2791,7 +2792,10 @@ class Relay:
                     face_sticker_sent += 1
                     if not sent:
                         sent.append(event_id)
+                else:
+                    failed_faces.append(face.label)
             except MatrixError as exc:
+                failed_faces.append(face.label)
                 log.warning(
                     "cannot send QQ face sticker %s to %s as %s: %s",
                     face.face_id,
@@ -2800,8 +2804,25 @@ class Relay:
                     exc,
                 )
 
-        if suppress_face_text and not face_sticker_sent and body:
-            await send_text_body()
+        if suppress_face_text:
+            if not face_sticker_sent and body:
+                await send_text_body()
+            elif failed_faces:
+                try:
+                    event_id = await self.matrix.send_message(
+                        room_id,
+                        ghost,
+                        {"msgtype": "m.text", "body": " ".join(failed_faces)},
+                    )
+                    if event_id and not sent:
+                        sent.append(event_id)
+                except MatrixError as exc:
+                    log.warning(
+                        "cannot send QQ face fallback to %s as %s: %s",
+                        room_id,
+                        ghost,
+                        exc,
+                    )
 
         image_delivered = 0
         failed_forwarded: list[str] = []

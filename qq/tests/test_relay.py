@@ -7048,3 +7048,69 @@ def test_persona_records_member_refs_and_pings_mentioned_user_when_reply_target_
         ("G_FISH", "> 千千结: 话说现在上传网页没办法选择多个批量上传吗\n@千千结老师，现在已经上线批量上传啦～", "REF_PF_Q1")
     ]
     store.close()
+
+
+def test_send_tweet_post_appends_translation_for_non_chinese_tweets(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from qq_bridge.config import TranslateConfig
+    from qq_bridge import twitter, translate as tl_mod
+
+    qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, qq)
+    cfg = replace(
+        base_relay.cfg,
+        translate=TranslateConfig(
+            enabled=True,
+            url="http://127.0.0.1:29340/translate",
+            token="tok",
+            label="大肥魚譯",
+            target_language="zh-Hant",
+        ),
+    )
+    relay = Relay(cfg, store, FakeMatrix(), qq)
+
+    seen = []
+
+    async def fake_request(session, *, url, token, text, target_language, sender, room, timeout):
+        seen.append((text, sender, room))
+        return "翻刻時突然想到，AI連古文現代語譯都能做了。"
+
+    monkeypatch.setattr(tl_mod, "request_translation", fake_request)
+
+    link = twitter.Link(handle="chinjuh", status="2131260599825002503", start=0, end=0)
+    jp_post = twitter.Post(
+        link=link,
+        name="chinjuh",
+        handle="chinjuh",
+        created=None,
+        text="翻刻しながらふと思ったんだけど、AIが古文の現代語訳までするってことは",
+        media=(),
+        quote=None,
+        poll=None,
+        sensitive=False,
+        replying_to="",
+    )
+    zh_post = twitter.Post(
+        link=link,
+        name="tester",
+        handle="tester",
+        created=None,
+        text="這是一條純中文推文，不需要翻譯。",
+        media=(),
+        quote=None,
+        poll=None,
+        sensitive=False,
+        replying_to="",
+    )
+
+    async def go():
+        assert await relay._send_tweet_post(jp_post, "G", reply_id="R1") is True
+        assert await relay._send_tweet_post(zh_post, "G", reply_id="R2") is True
+
+    asyncio.run(go())
+    assert len(seen) == 1 and seen[0][2] == "Twitter"
+    jp_sent = qq.sent[0][1]
+    assert "[大肥魚譯] 翻刻時突然想到，AI連古文現代語譯都能做了。" in jp_sent
+    assert jp_sent.endswith(link.fixup_url)
+    assert "[大肥魚譯]" not in qq.sent[1][1]
+    store.close()

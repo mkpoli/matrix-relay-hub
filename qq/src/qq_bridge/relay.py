@@ -3184,6 +3184,33 @@ class Relay:
         `message_reference`.
         """
         text = twitter.format_post(post)
+        if self.cfg.translate.enabled:
+            tweet_parts = [
+                p.strip()
+                for p in (post.text, post.quote.text if post.quote else "")
+                if p and p.strip()
+            ]
+            tweet_body = "\n\n".join(tweet_parts)
+            if tweet_body and translate.should_translate(tweet_body):
+                translated = await translate.request_translation(
+                    self.matrix.session,
+                    url=self.cfg.translate.url,
+                    token=self.cfg.translate.token,
+                    text=tweet_body,
+                    target_language=self.cfg.translate.target_language,
+                    sender=f"{post.name} (@{post.handle})",
+                    room="Twitter",
+                    timeout=self.cfg.translate.timeout,
+                )
+                if translated:
+                    tl_block = translate.format_translation(
+                        translated, self.cfg.translate.label
+                    )
+                    suffix = f"\n\n{post.link.fixup_url}"
+                    if text.endswith(suffix):
+                        text = f"{text[:-len(suffix)]}\n\n{tl_block}{suffix}"
+                    else:
+                        text = f"{text}\n\n{tl_block}"
         delivered = False
         for part in chunk(text):
             seq = self._next_reply_seq(reply_id)

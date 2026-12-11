@@ -2794,7 +2794,7 @@ class Relay:
                         sent.append(event_id)
                 else:
                     failed_faces.append(face.label)
-            except MatrixError as exc:
+            except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
                 failed_faces.append(face.label)
                 log.warning(
                     "cannot send QQ face sticker %s to %s as %s: %s",
@@ -2816,7 +2816,7 @@ class Relay:
                     )
                     if event_id and not sent:
                         sent.append(event_id)
-                except MatrixError as exc:
+                except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
                     log.warning(
                         "cannot send QQ face fallback to %s as %s: %s",
                         room_id,

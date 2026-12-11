@@ -141,3 +141,52 @@ def test_members_migrates_legacy_table_and_tracks_last_ref(tmp_path):
     refs = store.group_member_refs("G")
     assert len(refs) == 1 and refs[0][0] == "渚" and refs[0][1] == "REF-1"
     store.close()
+
+
+def test_faces_migrates_legacy_table_and_stores_asset_metadata(tmp_path):
+    import sqlite3
+    from qq_bridge.store import FaceAsset
+
+    db = tmp_path / "legacy_faces.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE faces (
+            face_id INTEGER PRIMARY KEY,
+            mxc TEXT NOT NULL,
+            updated INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO faces(face_id, mxc, updated) VALUES (?, ?, ?)",
+        (297, "mxc://example.org/old297", 100),
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db)
+    assert store.face_asset(297) == FaceAsset(
+        mxc="mxc://example.org/old297",
+        mimetype="image/png",
+        width=0,
+        height=0,
+        size=0,
+    )
+    store.set_face(
+        297,
+        "mxc://example.org/gif297",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=45678,
+    )
+    assert store.face_mxc(297) == "mxc://example.org/gif297"
+    assert store.face_asset(297) == FaceAsset(
+        mxc="mxc://example.org/gif297",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=45678,
+    )
+    store.close()

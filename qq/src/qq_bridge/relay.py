@@ -25,6 +25,7 @@ from .fit import (
     Prepared,
     Unfit,
     convert_animated_to_gif,
+    image_size,
     prepare,
     sweep_temp,
 )
@@ -35,6 +36,7 @@ from .formatting import (
     extract_custom_emojis,
     extract_face_ids,
     extract_forwarded_attachments,
+    extract_qq_faces,
     format_reaction_key,
     has_plain_at_mention,
     is_trusted_qq_avatar_url,
@@ -59,7 +61,7 @@ from .matrix import (
 from .qq import QQClient, QQError
 from .ratelimit import RateLimiter
 from .sources import is_network_bot, source_tag
-from .store import Store
+from .store import FaceAsset, Store
 
 log = logging.getLogger(__name__)
 
@@ -136,17 +138,18 @@ PENDING_MAX_AGE = 24 * 3600
 PENDING_ATTEMPTS = 8
 PENDING_RETRY = 15 * 60
 
-# The animated APNG when the mirror has one, then its static PNG. The bridge
-# uploads either as image/png; clients animate APNG on their own.
+# The animated APNG when the mirror has one, then its static PNG. Animated
+# APNG faces are converted to animated GIF so downstream bridges (e.g. Discord)
+# animate them in sticker/image attachments, while static faces stay PNG.
 FACE_MIRRORS = (
     "https://face.viki.moe/apng/{face_id}.png",
     "https://cdn.jsdelivr.net/gh/vikiboss/face@main/face/apng/{face_id}.png",
     "https://face.viki.moe/png/{face_id}.png",
     "https://cdn.jsdelivr.net/gh/vikiboss/face@main/face/png/{face_id}.png",
 )
-# Cache version for the face images above; a cached mxc from an older source
-# is dropped so a stale still cannot outlive the switch to APNG.
-FACE_SOURCE = "apng"
+# Cache version for the face images above; bumping invalidates older cached
+# faces (e.g. raw APNGs without GIF conversion or sticker metadata).
+FACE_SOURCE = "gif"
 
 
 # An edit of a text that never reached QQ (its send is still being retried) is relayed when the
@@ -2659,7 +2662,22 @@ class Relay:
                     existing_by_url[key] = item
                     attachments.append(item)
 
-        face_images = await self._resolve_faces(content)
+        face_assets = await self._resolve_faces(content)
+        face_images = {fid: asset.mxc for fid, asset in face_assets.items()}
+        qq_faces, face_only = extract_qq_faces(
+            content, data.get("mentions"), sticker_image=sticker_image
+        )
+        resolved_faces = [
+            (face, face_assets[face.face_id])
+            for face in qq_faces
+            if face.face_id in face_assets
+        ]
+        suppress_face_text = (
+            face_only
+            and bool(resolved_faces)
+            and len(qq_faces) <= MAX_CUSTOM_EMOJIS
+            and len(resolved_faces) == len(qq_faces)
+        )
         mention_targets = (
             await self._room_mention_targets(room_id)
             if has_plain_at_mention(content)
@@ -2703,7 +2721,9 @@ class Relay:
             )
             sticker_fallback = sticker_labels(content)
         text_sent = False
-        if body:
+
+        async def send_text_body() -> None:
+            nonlocal text_sent
             parts = chunk(body, MATRIX_TEXT_LIMIT)
             for index, part in enumerate(parts):
                 payload: dict = {"msgtype": "m.text", "body": part}
@@ -2740,13 +2760,81 @@ class Relay:
                     log.warning("cannot send to %s as %s: %s", room_id, ghost, exc)
                     break
 
+        if body and not suppress_face_text:
+            await send_text_body()
+
+        face_sticker_sent = 0
+        failed_faces: list[str] = []
+        for face, asset in resolved_faces[:MAX_CUSTOM_EMOJIS]:
+            info: dict = {"mimetype": asset.mimetype}
+            if asset.width > 0 and asset.height > 0:
+                info["w"] = asset.width
+                info["h"] = asset.height
+            if asset.size > 0:
+                info["size"] = asset.size
+            sticker_payload: dict = {
+                "body": face.label,
+                "url": asset.mxc,
+                "info": info,
+            }
+            if not text_sent and face_sticker_sent == 0:
+                if reply_to:
+                    sticker_payload["m.relates_to"] = {
+                        "m.in_reply_to": {"event_id": reply_to}
+                    }
+                if all_mentions:
+                    sticker_payload["m.mentions"] = {"user_ids": all_mentions}
+            try:
+                event_id = await self.matrix.send_sticker(
+                    room_id, ghost, sticker_payload
+                )
+                if event_id:
+                    face_sticker_sent += 1
+                    if not sent:
+                        sent.append(event_id)
+                else:
+                    failed_faces.append(face.label)
+            except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
+                failed_faces.append(face.label)
+                log.warning(
+                    "cannot send QQ face sticker %s to %s as %s: %s",
+                    face.face_id,
+                    room_id,
+                    ghost,
+                    exc,
+                )
+
+        if suppress_face_text:
+            if not face_sticker_sent and body:
+                await send_text_body()
+            elif failed_faces:
+                try:
+                    event_id = await self.matrix.send_message(
+                        room_id,
+                        ghost,
+                        {"msgtype": "m.text", "body": " ".join(failed_faces)},
+                    )
+                    if event_id and not sent:
+                        sent.append(event_id)
+                except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
+                    log.warning(
+                        "cannot send QQ face fallback to %s as %s: %s",
+                        room_id,
+                        ghost,
+                        exc,
+                    )
+
         image_delivered = 0
         failed_forwarded: list[str] = []
         oversized_attachments: list[str] = []
         forwarded_deadline = time.monotonic() + 60.0
         for attachment in attachments:
             is_forwarded_att = bool(attachment.get("trusted_qq_media"))
-            att_reply = None if (is_forwarded_att and text_sent) else reply_to
+            att_reply = (
+                None
+                if (is_forwarded_att and text_sent) or (face_sticker_sent and not text_sent)
+                else reply_to
+            )
             timeout_s: float | None = None
             if is_forwarded_att:
                 remaining = forwarded_deadline - time.monotonic()
@@ -3400,18 +3488,18 @@ class Relay:
             break
         return True
 
-    async def _resolve_faces(self, content: str) -> dict[int, str]:
+    async def _resolve_faces(self, content: str) -> dict[int, FaceAsset]:
         if "<faceType=" not in content:
             return {}
-        images: dict[int, str] = {}
+        assets: dict[int, FaceAsset] = {}
         for face_id in set(extract_face_ids(content)):
-            mxc = await self._face_mxc(face_id)
-            if mxc:
-                images[face_id] = mxc
-        return images
+            asset = await self._face_asset(face_id)
+            if asset:
+                assets[face_id] = asset
+        return assets
 
-    async def _face_mxc(self, face_id: int) -> str | None:
-        cached = self.store.face_mxc(face_id)
+    async def _face_asset(self, face_id: int) -> FaceAsset | None:
+        cached = self.store.face_asset(face_id)
         if cached:
             return cached
         for template in FACE_MIRRORS:
@@ -3431,15 +3519,39 @@ class Relay:
                 continue
             if len(data) < 100:
                 continue
+            converted = await asyncio.to_thread(convert_animated_to_gif, data)
+            if converted is not None:
+                upload_data, width, height = converted
+                mimetype = "image/gif"
+                filename = f"qq-face-{face_id}.gif"
+            else:
+                upload_data = data
+                width, height = await asyncio.to_thread(image_size, data)
+                mimetype = "image/png"
+                filename = f"qq-face-{face_id}.png"
             try:
                 mxc = await self.matrix.upload(
-                    data, "image/png", f"qq-face-{face_id}.png", self.bot_mxid
+                    upload_data, mimetype, filename, self.bot_mxid
                 )
             except MatrixError as exc:
                 log.debug("cannot upload QQ face %s: %s", face_id, exc)
                 return None
-            self.store.set_face(face_id, mxc)
-            return mxc
+            size = len(upload_data)
+            self.store.set_face(
+                face_id,
+                mxc,
+                mimetype=mimetype,
+                width=width,
+                height=height,
+                size=size,
+            )
+            return FaceAsset(
+                mxc=mxc,
+                mimetype=mimetype,
+                width=width,
+                height=height,
+                size=size,
+            )
         return None
 
     async def _fetch_member_avatar(

@@ -340,6 +340,21 @@ def fit_gif(data: bytes, limit: int = TARGET) -> bytes:
     raise Unfit(TOO_LARGE)
 
 
+def image_size(data: bytes) -> tuple[int, int]:
+    """Return `(width, height)` for an image payload, or `(0, 0)` if unreadable."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return image.size
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ):
+        return 0, 0
+
+
 def convert_animated_to_gif(
     data: bytes, limit: int = TARGET
 ) -> tuple[bytes, int, int] | None:

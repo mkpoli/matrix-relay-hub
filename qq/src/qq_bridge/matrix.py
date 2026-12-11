@@ -246,6 +246,18 @@ class MatrixClient:
         )
         return data.get("event_id", "")
 
+    async def send_sticker(
+        self, room_id: str, user_id: str, content: dict
+    ) -> str:
+        txn = uuid.uuid4().hex
+        data = await self.request(
+            "PUT",
+            f"/_matrix/client/v3/rooms/{_q(room_id)}/send/m.sticker/{txn}",
+            user_id=user_id,
+            json_body=content,
+        )
+        return data.get("event_id", "")
+
     async def upload(
         self,
         data: bytes | BinaryIO,

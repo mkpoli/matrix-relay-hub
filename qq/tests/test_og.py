@@ -199,6 +199,16 @@ def test_ascii_url_and_encode_urls_in_text_for_qq_highlighting():
     assert og.encode_urls_in_text(mixed) == f"參考 {enc}，這裡有圖）"
 
 
+def test_is_github_issue_or_pr_url():
+    assert og.is_github_issue_or_pr_url("https://github.com/mkpoli/glyph-atlas/issues/2168")
+    assert og.is_github_issue_or_pr_url("https://github.com/mkpoli/glyph-atlas/issues/2168#issuecomment-123")
+    assert og.is_github_issue_or_pr_url("https://github.com/mkpoli/matrix-relay-hub/pull/74")
+    assert og.is_github_issue_or_pr_url("https://www.github.com/mkpoli/matrix-relay-hub/pull/74/files")
+    assert not og.is_github_issue_or_pr_url("https://github.com/mkpoli/han2ids/releases/tag/v0.13.0-zitools")
+    assert not og.is_github_issue_or_pr_url("https://github.com/mkpoli/glyph-atlas")
+    assert not og.is_github_issue_or_pr_url("https://rare.glyphatlas.org/R+18D8")
+
+
 def test_fetch_follows_public_redirect_and_parses_html(monkeypatch):
     _allow_public_dns(monkeypatch)
     session = _FakeSession(

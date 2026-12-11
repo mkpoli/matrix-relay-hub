@@ -7114,3 +7114,59 @@ def test_send_tweet_post_appends_translation_for_non_chinese_tweets(tmp_path, mo
     assert jp_sent.endswith(link.fixup_url)
     assert "[大肥魚譯]" not in qq.sent[1][1]
     store.close()
+
+
+def test_persona_mention_falls_back_to_primary_bot_ping_when_persona_lacks_ref(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    matrix.names["@bigfatfish:example.org"] = "大肥魚"
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    # Only the primary bot has baysoftware's member REFIDX (never seen by G_FISH yet).
+    store.set_member(cfg.qq.group, "OID_BAY", "baysoftware", None)
+    store.set_member_last_ref(cfg.qq.group, "OID_BAY", "REF_PRIMARY_BAY")
+
+    async def go():
+        ev = text_event(
+            sender="@bigfatfish:example.org",
+            body="@baysoftware老师，您好～新版本上线啦🐳",
+        ) | {"event_id": "$fish_mention_bay"}
+        await relay.handle_matrix_event(ev)
+        fish_job = relay._queue.get_nowait()
+        ping_job = relay._queue.get_nowait()
+        assert relay._queue.empty()
+        assert fish_job["persona"] == "fish"
+        assert fish_job["reference"] is None
+        assert ping_job["persona"] is None
+        assert ping_job["group"] == cfg.qq.group
+        assert ping_job["reference"] == "REF_PRIMARY_BAY"
+        assert ping_job["fallback_unquoted"] is False
+        assert ping_job["text"] == "↑ 大肥魚 提到了您"
+        assert await relay._send_text(fish_job) is True
+        assert await relay._send_text(ping_job) is True
+
+    asyncio.run(go())
+    assert fish_qq.sent == [("G_FISH", "@baysoftware老师，您好～新版本上线啦🐳", None)]
+    assert primary_qq.sent == [(cfg.qq.group, "↑ 大肥魚 提到了您", "REF_PRIMARY_BAY")]
+    store.close()

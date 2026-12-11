@@ -1092,6 +1092,14 @@ class Relay:
             if reference is None:
                 reference = self._mention_reference(target_group, content, body)
                 mention_ref = reference is not None
+            primary_group = self.cfg.qq.group
+            primary_reply_ref = None
+            primary_ping_ref = None
+            if persona_name and target_group != primary_group and reference is None:
+                primary_reply_ref = self._reply_reference(event, primary_group)
+                primary_ping_ref = primary_reply_ref or self._mention_reference(
+                    primary_group, content, body
+                )
             parts = chunk(text)
             media_sent = int(progress["media_sent"]) if progress is not None else 0
             text_sent = max(0, sent - media_sent)
@@ -1111,6 +1119,20 @@ class Relay:
                         "fallback_unquoted": bool(
                             sticker or custom_emojis or mention_ref or persona_name
                         ),
+                    }
+                )
+            if primary_ping_ref and text_sent == 0:
+                self._put(
+                    {
+                        "kind": "text",
+                        "group": primary_group,
+                        "persona": None,
+                        "room": room_id,
+                        "event_id": None,
+                        "text": f"↑ {name} {'回覆了您' if primary_reply_ref else '提到了您'}",
+                        "reference": primary_ping_ref,
+                        "reply_to": None,
+                        "fallback_unquoted": False,
                     }
                 )
             total = len(custom_emojis)
@@ -1971,7 +1993,7 @@ class Relay:
                         response,
                         direction="translation",
                     )
-                else:
+                elif job.get("event_id"):
                     self._remember_sent(send_group, job["room"], job["event_id"], response)
                 if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id

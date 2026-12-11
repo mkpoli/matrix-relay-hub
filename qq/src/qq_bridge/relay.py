@@ -1100,7 +1100,9 @@ class Relay:
             primary_reply_ref = None
             primary_ping_ref = None
             if persona_name and target_group != primary_group and reference is None:
-                primary_reply_ref = self._reply_reference(event, primary_group)
+                primary_reply_ref = self._reply_reference(
+                    event, primary_group, qq_only=True
+                )
                 primary_ping_ref = primary_reply_ref or self._mention_reference(
                     primary_group, content, body
                 )
@@ -1388,16 +1390,17 @@ class Relay:
         return ""
 
     def _reference_for_event(
-        self, event_id: str, group: str | None = None
+        self, event_id: str, group: str | None = None, *, qq_only: bool = False
     ) -> str | None:
+        dir_clause = "direction = 'qq'" if qq_only else "direction != 'translation'"
         if group is not None:
             row = self.store.conn.execute(
-                "SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND group_openid = ? AND direction != 'translation' ORDER BY rowid LIMIT 1",
+                f"SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND group_openid = ? AND {dir_clause} ORDER BY rowid LIMIT 1",
                 (event_id, group),
             ).fetchone()
         else:
             row = self.store.conn.execute(
-                "SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND direction != 'translation' ORDER BY rowid LIMIT 1",
+                f"SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND {dir_clause} ORDER BY rowid LIMIT 1",
                 (event_id,),
             ).fetchone()
         if not row:
@@ -1416,12 +1419,12 @@ class Relay:
         return target if isinstance(target, str) and target else None
 
     def _reply_reference(
-        self, event: dict, group: str | None = None
+        self, event: dict, group: str | None = None, *, qq_only: bool = False
     ) -> str | None:
         target = self._reply_event_id(event.get("content") or {})
         if not target or self.store.superseded(target) == "redacted":
             return None
-        return self._reference_for_event(target, group)
+        return self._reference_for_event(target, group, qq_only=qq_only)
 
     def _mention_reference(
         self, group: str, content: dict, body: str
@@ -1937,10 +1940,11 @@ class Relay:
                         translation_of,
                     )
                     return False
+                encoded_text = og.encode_urls_in_text(job["text"])
                 try:
                     response = await qq.send_group_text(
                         send_group,
-                        og.encode_urls_in_text(job["text"]),
+                        encoded_text,
                         reference=reference,
                         msg_id=passive_id,
                         msg_seq=passive_seq,
@@ -1999,6 +2003,34 @@ class Relay:
                     )
                 elif job.get("event_id"):
                     self._remember_sent(send_group, job["room"], job["event_id"], response)
+                    if not job.get("persona") and self._personas_by_name:
+                        norm_sent = self._normalize_persona_at_text(encoded_text)
+                        if norm_sent:
+                            now_r = time.monotonic()
+                            self._recent_primary_relays = [
+                                e for e in self._recent_primary_relays if now_r - e[3] <= 10.0
+                            ]
+                            matched_persona = None
+                            for idx_m, (p_grp, p_mid, p_ref, p_norm, p_ts) in enumerate(
+                                self._recent_persona_msgs
+                            ):
+                                if now_r - p_ts <= 10.0 and p_norm == norm_sent:
+                                    matched_persona = (p_grp, p_mid, p_ref)
+                                    self._recent_persona_msgs.pop(idx_m)
+                                    break
+                            if matched_persona is not None:
+                                self.store.add_message(
+                                    matched_persona[1],
+                                    matched_persona[0],
+                                    job["room"],
+                                    job["event_id"],
+                                    matched_persona[2],
+                                    "matrix",
+                                )
+                            else:
+                                self._recent_primary_relays.append(
+                                    (norm_sent, job["room"], job["event_id"], now_r)
+                                )
                 if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id
                 else:

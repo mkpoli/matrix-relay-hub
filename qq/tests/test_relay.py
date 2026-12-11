@@ -7240,3 +7240,93 @@ def test_persona_skips_github_issue_and_pr_og_but_keeps_user_and_non_issue_og(tm
         "https://github.com/mkpoli/glyph-atlas/issues/2168",
     ]
     store.close()
+
+
+def test_persona_direct_replies_to_bridged_matrix_msg_and_never_pings_primary_bot(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    matrix.names["@telegram_1:example.org"] = "NGWU YOH"
+    matrix.names["@bigfatfish:example.org"] = "大肥魚"
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        # 1. Telegram user sends "合併" -> primary bot bridges it to QQ.
+        tg_ev = text_event(sender="@telegram_1:example.org", body="合併") | {
+            "event_id": "$tg_merge"
+        }
+        await relay.handle_matrix_event(tg_ev)
+        await relay._send_text(relay._queue.get_nowait())
+        sent_text = primary_qq.sent[0][1]
+
+        # 2. Persona bot receives QQ echo of primary bot's message with its own REFIDX.
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "PF-ECHO-1",
+                "group_openid": "G_FISH",
+                "author": {"member_openid": "BOT_OID", "username": "Glyph Atlas Matrix"},
+                "content": sent_text,
+                "message_scene": {"ext": ["msg_idx=REF_FISH_TG_MERGE"]},
+            },
+        )
+
+        # 3. Persona replies to $tg_merge -> quotes REF_FISH_TG_MERGE directly, NO primary-bot ping!
+        fish_ev = text_event(sender="@bigfatfish:example.org", body="合併好了老師～") | {
+            "event_id": "$fish_reply_tg",
+            "content": {
+                "msgtype": "m.text",
+                "body": "合併好了老師～",
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$tg_merge"}},
+            },
+        }
+        await relay.handle_matrix_event(fish_ev)
+        job = relay._queue.get_nowait()
+        assert relay._queue.empty()
+        assert job["persona"] == "fish"
+        assert job["reference"] == "REF_FISH_TG_MERGE"
+        assert await relay._send_text(job) is True
+
+        # 4. Even for an older bridged Matrix->QQ message with no persona REFIDX,
+        #    primary bot MUST NOT send "↑ 大肥魚 回覆了您" quoting itself.
+        store.add_message(
+            "QQ-OLD-MATRIX", cfg.qq.group, ROOM, "$old_tg", "REF_PRIMARY_OLD_TG", "matrix"
+        )
+        fish_old = text_event(sender="@bigfatfish:example.org", body="收到～") | {
+            "event_id": "$fish_reply_old_tg",
+            "content": {
+                "msgtype": "m.text",
+                "body": "收到～",
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$old_tg"}},
+            },
+        }
+        await relay.handle_matrix_event(fish_old)
+        old_job = relay._queue.get_nowait()
+        assert relay._queue.empty()  # no bogus primary-bot self-quote ping
+        assert old_job["persona"] == "fish"
+
+    asyncio.run(go())
+    assert fish_qq.sent == [("G_FISH", "合併好了老師～", "REF_FISH_TG_MERGE")]
+    assert len(primary_qq.sent) == 1
+    store.close()

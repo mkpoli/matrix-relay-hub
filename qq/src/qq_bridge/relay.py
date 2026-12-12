@@ -1521,17 +1521,14 @@ class Relay:
                     target_sender = targets[0]
         if not target_sender:
             return None
-        try:
-            raw_name = await self._display_name(room_id, target_sender)
-        except (MatrixError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            log.debug(
-                "cannot read display name for %s in %s: %s", target_sender, room_id, exc
-            )
-            return None
-        name = " ".join(raw_name.split())
-        return name or None
+        name = await self._member_name(room_id, target_sender)
+        return " ".join(name.split()) or None
 
     async def _display_name(self, room_id: str, user_id: str) -> str:
+        return await self._member_name(room_id, user_id) or user_id[1:].split(":", 1)[0]
+
+    async def _member_name(self, room_id: str, user_id: str) -> str:
+        """Cache confirmed names only. A localpart fallback is not a reply label."""
         key = (room_id, user_id)
         cached = self._names.get(key)
         if cached and time.time() - cached[1] < 3600:
@@ -1541,8 +1538,8 @@ class Relay:
             name = (member or {}).get("displayname")
         except (MatrixError, aiohttp.ClientError, asyncio.TimeoutError):
             name = None
-        if not name:
-            name = user_id[1:].split(":", 1)[0]
+        if not isinstance(name, str) or not name.strip():
+            return ""
         self._names[key] = (name, time.time())
         return name
 

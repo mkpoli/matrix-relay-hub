@@ -20,6 +20,8 @@ from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
     QQ_FILE_TYPES,
+    QQ_IMAGE,
+    QQ_VIDEO,
     TOO_LARGE,
     UNREADABLE,
     Prepared,
@@ -58,7 +60,7 @@ from .matrix import (
     _read_capped,
     _read_capped_spooled,
 )
-from .qq import QQClient, QQError
+from .qq import DIRECT_UPLOAD_LIMIT, QQClient, QQError
 from .ratelimit import RateLimiter
 from .sources import is_network_bot, source_tag
 from .store import FaceAsset, Store
@@ -941,6 +943,7 @@ class Relay:
         if event_id and self.store.relayed_qq(event_id):
             log.debug("ignoring an event already carried to QQ: %s", event_id)
             return
+        persona_name, target_group, strip_prefix = self._persona_route(sender)
         if event_id and msgtype not in ("m.text", "m.emote"):
             if progress is not None:
                 if progress["done"]:
@@ -951,7 +954,9 @@ class Relay:
                 self._enqueue_media(
                     {
                         "kind": "media",
-                        "group": self.cfg.qq.group,
+                        "group": target_group,
+                        "persona": persona_name,
+                        "strip_prefix": strip_prefix,
                         "room": room_id,
                         "event_id": event_id,
                         "sender": sender,
@@ -969,7 +974,6 @@ class Relay:
                 log.debug("ignoring an event already carried to QQ: %s", event_id)
                 return
 
-        persona_name, target_group, strip_prefix = self._persona_route(sender)
         if msgtype in ("m.text", "m.emote"):
             html_body, custom_emojis, emoji_only = _extract_message_emojis(content)
             if emoji_only:
@@ -2227,6 +2231,7 @@ class Relay:
                 job["group"], job["content"], media_caption
             )
 
+        room_tag = ""
         strip_prefix = bool(job.get("strip_prefix"))
         speaker = ""
         if not skip_label and custom_caption is None and not strip_prefix:
@@ -2279,11 +2284,42 @@ class Relay:
                     "room": job["room"],
                     "event_id": job["event_id"],
                     "text": notice_text,
+                    "persona": job.get("persona"),
                     "reference": None,
                     "fallback_unquoted": True,
                     "pending": job.get("pending"),
                 }
             )
+
+        async def upload(media: Prepared) -> str:
+            try:
+                return await qq.upload_group_media(job["group"], media.data, media.filename, media.file_type)
+            except QQError as exc:
+                if (exc.code != 850012 or len(media.data) <= DIRECT_UPLOAD_LIMIT
+                        or media.file_type not in (QQ_IMAGE, QQ_VIDEO) or self._superseded_media(job)):
+                    raise
+                # Bypass the failing chunk merge with one smaller direct upload.
+                kind = "m.image" if media.file_type == QQ_IMAGE else "m.video"
+                try:
+                    small = await prepare(media.data, kind, "", media.filename, limit=DIRECT_UPLOAD_LIMIT)
+                except (Unfit, OSError, TimeoutError):
+                    raise exc from None
+                if len(small.data) > DIRECT_UPLOAD_LIMIT or self._superseded_media(job):
+                    raise
+                return await qq.upload_group_media(job["group"], small.data, small.filename, small.file_type)
+
+        async def send_upload_failure(*, after_label: bool = False) -> None:
+            # Reuse the text fallback after upload-local retries without
+            # publishing the attachment's private URL.
+            log.warning("QQ upload 850012 for %s; using text fallback", event_id)
+            if self._superseded_media(job):
+                return
+            if after_label or skip_label:
+                await send_post_label_notice(UNREADABLE)
+                if job.get("pending") not in self._keep:
+                    mark_media_done()
+            else:
+                await self._deliver_media(job, UNREADABLE)
 
         if isinstance(result, str):
             if skip_label:
@@ -2293,20 +2329,21 @@ class Relay:
                         return
                 mark_media_done()
                 return
+            attribution = room_tag if strip_prefix else f"{speaker}: "
             if fallback_text:
                 failure_parts = [fallback_text]
             elif job.get("emoji_only"):
-                failure_parts = [chunk(f"{speaker}: {shortcode}")[0]]
+                failure_parts = [chunk(f"{attribution}{shortcode}")[0]]
             elif job.get("sticker"):
                 notice = _sticker_label(job["content"].get("body"), reason=result)
-                failure_parts = [chunk(f"{speaker}: {notice}")[0]]
+                failure_parts = [chunk(f"{attribution}{notice}")[0]]
             else:
                 kind = str(job["content"].get("msgtype", "m.file"))[2:]
                 notice = f"[{kind} {result}]"
                 failure_parts = (
-                    chunk(f"{speaker}: {media_caption}\n{notice}")
+                    chunk(f"{attribution}{media_caption}\n{notice}")
                     if media_caption
-                    else [chunk(f"{speaker}: {notice}")[0]]
+                    else [chunk(f"{attribution}{notice}")[0]]
                 )
             for idx, part in enumerate(failure_parts):
                 if idx < skip_labels:
@@ -2317,6 +2354,7 @@ class Relay:
                         "room": job["room"],
                         "event_id": job["event_id"],
                         "text": part,
+                        "persona": job.get("persona"),
                         "reference": reference if idx == 0 else None,
                         "fallback_unquoted": not job.get("reaction"),
                         "pending": job.get("pending"),
@@ -2346,11 +2384,12 @@ class Relay:
         file_info: str | None = None
         while True:
             try:
-                file_info = await qq.upload_group_media(
-                    job["group"], prepared.data, prepared.filename, prepared.file_type
-                )
+                file_info = await upload(prepared)
                 break
             except QQError as exc:
+                if exc.code == 850012:
+                    await send_upload_failure()
+                    return
                 if (
                     exc.code == QQ_FORMAT_REFUSED
                     and not forced
@@ -2537,10 +2576,11 @@ class Relay:
                 self._retry_later(job)
                 return
             try:
-                file_info = await qq.upload_group_media(
-                    job["group"], reprepared.data, reprepared.filename, reprepared.file_type
-                )
+                file_info = await upload(reprepared)
             except QQError as exc:
+                if exc.code == 850012:
+                    await send_upload_failure(after_label=True)
+                    return
                 if not self._handle_media_error({**job, "force": True}, exc, "upload"):
                     if job.get("emoji_only"):
                         await send_post_label_notice(None)

@@ -481,7 +481,7 @@ class Relay:
         # recent primary-bot relays (norm_text, room_id, matrix_event_id, ts) so persona bots can
         # record their own group-scoped qq_id against the Matrix event for native QQ replies.
         self._recent_persona_msgs: list[tuple[str, str, str | None, str, float]] = []
-        self._recent_primary_relays: list[tuple[str, str, str, float]] = []
+        self._recent_primary_relays: list[tuple[str, str, tuple[str, ...], float]] = []
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -580,15 +580,20 @@ class Relay:
                     entry for entry in self._recent_persona_msgs if now - entry[4] <= 10.0
                 ]
                 matched_primary = None
-                for idx_p, (p_norm, p_room, p_ev, p_ts) in enumerate(self._recent_primary_relays):
+                for idx_p, (p_norm, p_room, p_evs, p_ts) in enumerate(self._recent_primary_relays):
                     if now - p_ts <= 10.0 and p_norm == norm_text and norm_text:
-                        matched_primary = (p_room, p_ev)
+                        matched_primary = (p_room, p_evs)
                         self._recent_primary_relays.pop(idx_p)
                         break
                 if matched_primary is not None:
+                    p_room, p_evs = matched_primary
                     self.store.add_message(
-                        msg_id, group, matched_primary[0], matched_primary[1], ref_idx, "qq"
+                        msg_id, group, p_room, p_evs[0] if p_evs else None, ref_idx, "qq"
                     )
+                    if len(p_evs) > 1:
+                        self.store.add_message_events(
+                            msg_id, group, p_evs[1:], ref_idx, "qq"
+                        )
                 elif norm_text:
                     self._recent_persona_msgs.append((group, msg_id, ref_idx, norm_text, now))
         if event_type == "GROUP_AT_MESSAGE_CREATE":
@@ -1092,8 +1097,13 @@ class Relay:
                 )
             reply_to = self._reply_event_id(content)
             reference = self._reply_reference(event, target_group)
-            if persona_name and reply_to and reference is None:
-                quote_line = await self._persona_reply_quote(room_id, reply_to)
+            if (
+                reply_to
+                and reference is None
+                and self.store.superseded(reply_to) != "redacted"
+                and (persona_name or not self._inflight_events.get(reply_to))
+            ):
+                quote_line = await self._reply_quote(room_id, reply_to)
                 if quote_line and not text.startswith("> "):
                     text = f"{quote_line}\n{text}"
             mention_ref = False
@@ -1365,9 +1375,9 @@ class Relay:
                 return True
         return False
 
-    async def _persona_reply_quote(self, room_id: str, reply_to: str) -> str:
-        """Build a concise '> author: snippet' fallback quote when a persona bot replies to a
-        Matrix event that has no native QQ msg_id in the persona bot's group_openid."""
+    async def _reply_quote(self, room_id: str, reply_to: str) -> str:
+        """Build a concise '> author: snippet' fallback quote when a Matrix reply target has no
+        native QQ message reference in the destination group."""
         try:
             target = await self.matrix.event(room_id, reply_to)
         except Exception:
@@ -1396,20 +1406,7 @@ class Relay:
     def _reference_for_event(
         self, event_id: str, group: str | None = None, *, qq_only: bool = False
     ) -> str | None:
-        dir_clause = "direction = 'qq'" if qq_only else "direction != 'translation'"
-        if group is not None:
-            row = self.store.conn.execute(
-                f"SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND group_openid = ? AND {dir_clause} ORDER BY rowid LIMIT 1",
-                (event_id, group),
-            ).fetchone()
-        else:
-            row = self.store.conn.execute(
-                f"SELECT qq_id, ref_idx FROM messages WHERE event_id = ? AND {dir_clause} ORDER BY rowid LIMIT 1",
-                (event_id,),
-            ).fetchone()
-        if not row:
-            return None
-        return row["ref_idx"] or row["qq_id"]
+        return self.store.message_reference(event_id, group, qq_only=qq_only)
 
     @staticmethod
     def _reply_event_id(content: dict) -> str | None:
@@ -2030,7 +2027,7 @@ class Relay:
                                 )
                             else:
                                 self._recent_primary_relays.append(
-                                    (norm_sent, job["room"], job["event_id"], now_r)
+                                    (norm_sent, job["room"], (job["event_id"],), now_r)
                                 )
                 if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id
@@ -2894,8 +2891,7 @@ class Relay:
                 )
                 if event_id:
                     face_sticker_sent += 1
-                    if not sent:
-                        sent.append(event_id)
+                    sent.append(event_id)
                 else:
                     failed_faces.append(face.label)
             except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
@@ -2918,7 +2914,7 @@ class Relay:
                         ghost,
                         {"msgtype": "m.text", "body": " ".join(failed_faces)},
                     )
-                    if event_id and not sent:
+                    if event_id:
                         sent.append(event_id)
                 except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
                     log.warning(
@@ -2954,8 +2950,7 @@ class Relay:
                 if event_id:
                     if str(attachment.get("content_type") or "").startswith("image/"):
                         image_delivered += 1
-                    if not sent:
-                        sent.append(event_id)
+                    sent.append(event_id)
             except MatrixError as exc:
                 if isinstance(exc, MediaTooLarge) or exc.status == 413:
                     name = str(attachment.get("filename") or "file")
@@ -2988,7 +2983,7 @@ class Relay:
                 payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
             try:
                 event_id = await self.matrix.send_message(room_id, ghost, payload)
-                if not sent:
+                if event_id:
                     sent.append(event_id)
             except Exception as exc:
                 log.warning("cannot send oversized attachment notice: %s", exc)
@@ -2999,7 +2994,7 @@ class Relay:
                 event_id = await self.matrix.send_message(
                     room_id, ghost, {"msgtype": "m.text", "body": failed_note}
                 )
-                if not sent:
+                if event_id:
                     sent.append(event_id)
             except Exception as exc:
                 log.warning("cannot send forwarded attachment failure notice: %s", exc)
@@ -3032,6 +3027,8 @@ class Relay:
             self.store.add_message(
                 qq_id, group, room_id, sent[0] if sent else None, ref_idx, "qq"
             )
+            if len(sent) > 1:
+                self.store.add_message_events(qq_id, group, sent[1:], ref_idx, "qq")
             if sent and self._persona_clients:
                 norm_text = self._normalize_persona_at_text(content)
                 if norm_text:
@@ -3049,12 +3046,16 @@ class Relay:
                             self.store.add_message(
                                 p_msg_id, p_group, room_id, sent[0], p_ref_idx, "qq"
                             )
+                            if len(sent) > 1:
+                                self.store.add_message_events(
+                                    p_msg_id, p_group, sent[1:], p_ref_idx, "qq"
+                                )
                             correlated = True
                         else:
                             kept_p.append((p_group, p_msg_id, p_ref_idx, p_norm, p_ts))
                     self._recent_persona_msgs = kept_p
                     if not correlated:
-                        self._recent_primary_relays.append((norm_text, room_id, sent[0], now_r))
+                        self._recent_primary_relays.append((norm_text, room_id, tuple(sent), now_r))
             links = twitter.find(body) if self.cfg.twitter else []
             if links:
                 self._queue_twitter(

@@ -42,6 +42,18 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_event ON messages(event_id);
 CREATE INDEX IF NOT EXISTS messages_ref ON messages(group_openid, ref_idx);
 
+CREATE TABLE IF NOT EXISTS message_events (
+    event_id TEXT NOT NULL,
+    group_openid TEXT NOT NULL,
+    qq_id TEXT NOT NULL,
+    ref_idx TEXT,
+    direction TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (event_id, group_openid, qq_id)
+);
+CREATE INDEX IF NOT EXISTS message_events_lookup ON message_events(event_id, group_openid);
+CREATE INDEX IF NOT EXISTS message_events_qq ON message_events(qq_id);
+
 CREATE TABLE IF NOT EXISTS relayed (
     event_id TEXT PRIMARY KEY,
     qq_id TEXT,
@@ -292,6 +304,57 @@ class Store:
             (qq_id, group_openid, room_id, event_id, ref_idx, direction, int(time.time())),
         )
 
+    def add_message_events(
+        self,
+        qq_id: str,
+        group_openid: str,
+        event_ids: list[str] | tuple[str, ...],
+        ref_idx: str | None,
+        direction: str,
+    ) -> None:
+        """Record additional Matrix events emitted for the same QQ message (e.g. attachments)."""
+        now = int(time.time())
+        rows = [
+            (ev_id, group_openid, qq_id, ref_idx, direction, now)
+            for ev_id in event_ids
+            if ev_id
+        ]
+        if not rows:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO message_events(event_id, group_openid, qq_id, ref_idx, direction, ts)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_id, group_openid, qq_id) DO UPDATE SET
+                ref_idx = COALESCE(excluded.ref_idx, message_events.ref_idx)
+            """,
+            rows,
+        )
+
+    def message_reference(
+        self,
+        event_id: str,
+        group_openid: str | None = None,
+        *,
+        qq_only: bool = False,
+    ) -> str | None:
+        """Return the QQ `ref_idx` (or `qq_id`) for any Matrix event mapped to a QQ message."""
+        dir_clause = "direction = 'qq'" if qq_only else "direction != 'translation'"
+        for table in ("messages", "message_events"):
+            if group_openid is not None:
+                row = self.conn.execute(
+                    f"SELECT qq_id, ref_idx FROM {table} WHERE event_id = ? AND group_openid = ? AND {dir_clause} ORDER BY rowid LIMIT 1",
+                    (event_id, group_openid),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    f"SELECT qq_id, ref_idx FROM {table} WHERE event_id = ? AND {dir_clause} ORDER BY rowid LIMIT 1",
+                    (event_id,),
+                ).fetchone()
+            if row:
+                return row["ref_idx"] or row["qq_id"]
+        return None
+
     def ref_target(self, group_openid: str, ref_idx: str) -> tuple[str | None, str] | None:
         """Return `(room_id, event_id)` for the most recent stored message with `ref_idx`."""
         row = self.conn.execute(
@@ -339,7 +402,9 @@ class Store:
         return (row["direction"], row["event_id"]) if row else None
 
     def forget_messages(self, qq_ids: list[str]) -> None:
-        self.conn.executemany("DELETE FROM messages WHERE qq_id = ?", [(qq_id,) for qq_id in qq_ids])
+        params = [(qq_id,) for qq_id in qq_ids]
+        self.conn.executemany("DELETE FROM messages WHERE qq_id = ?", params)
+        self.conn.executemany("DELETE FROM message_events WHERE qq_id = ?", params)
 
     def media_progress(self, event_id: str) -> sqlite3.Row | None:
         return self.conn.execute(

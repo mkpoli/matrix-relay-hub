@@ -2870,20 +2870,31 @@ class Relay:
         for user in self._consume_persona_at(content):
             if user not in persona_mentions:
                 persona_mentions.append(user)
+        all_persona_users = {
+            mxid
+            for pname in self._persona_clients
+            for mxid in (
+                self._personas_by_name[pname].matrix_users
+                if pname in self._personas_by_name
+                else ()
+            )
+        }
         if (
-            not persona_mentions
-            and self._persona_clients
+            self._persona_clients
             and self._may_contain_persona_at(content)
+            and (not all_persona_users or not all_persona_users.issubset(persona_mentions))
         ):
             # When someone @-mentions a persona bot in QQ, QQ strips @bot (leaving
             # whitespace around the mention site) or emits a <@openid> tag, and delivers
             # GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE over separate WebSockets.
-            # Yield briefly in short slices so a slightly later GROUP_AT_MESSAGE_CREATE
-            # correlates quickly without holding the window open longer than needed.
+            # Accumulate across the 350 ms window so multiple mentioned personas can all
+            # arrive, stopping early only when every configured persona is already matched.
             for _ in range(7):
                 await asyncio.sleep(0.05)
-                persona_mentions = self._consume_persona_at(content)
-                if persona_mentions:
+                for user in self._consume_persona_at(content):
+                    if user not in persona_mentions:
+                        persona_mentions.append(user)
+                if all_persona_users and all_persona_users.issubset(persona_mentions):
                     break
         all_mentions = list(persona_mentions)
         for mxid in self._expand_persona_users(resolved_mentions):
@@ -2906,6 +2917,8 @@ class Relay:
         async def send_text_body() -> None:
             nonlocal text_sent, mentions_sent
             parts = chunk(body, MATRIX_TEXT_LIMIT)
+            part_payloads: list[tuple[dict, list[str]]] = []
+            delivered_mentions: set[str] = set()
             for index, part in enumerate(parts):
                 payload: dict = {"msgtype": "m.text", "body": part}
                 chunk_mentions: list[str] = []
@@ -2915,7 +2928,7 @@ class Relay:
                 if html_body and len(parts) == 1:
                     payload["format"] = "org.matrix.custom.html"
                     payload["formatted_body"] = html_body
-                    chunk_mentions = all_mentions
+                    chunk_mentions = list(all_mentions)
                 else:
                     if index == 0:
                         chunk_mentions = list(persona_mentions)
@@ -2931,6 +2944,20 @@ class Relay:
                                     chunk_mentions.append(mxid)
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+                delivered_mentions.update(chunk_mentions)
+                part_payloads.append((payload, chunk_mentions))
+            # If a plain-text mention straddled a chunk boundary, neither per-chunk render
+            # matched it; carry any missing full-message mentions on the first chunk.
+            if part_payloads:
+                missing_mentions = [
+                    mxid for mxid in all_mentions if mxid not in delivered_mentions
+                ]
+                if missing_mentions:
+                    first_mentions = part_payloads[0][1]
+                    for mxid in missing_mentions:
+                        if mxid not in first_mentions:
+                            first_mentions.append(mxid)
+            for payload, chunk_mentions in part_payloads:
                 if chunk_mentions:
                     payload["m.mentions"] = {"user_ids": chunk_mentions}
                 try:

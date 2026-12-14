@@ -7530,3 +7530,130 @@ def test_persona_direct_replies_to_bridged_matrix_msg_and_never_pings_primary_bo
     assert fish_qq.sent == [("G_FISH", "合併好了老師～", "REF_FISH_TG_MERGE")]
     assert len(primary_qq.sent) == 1
     store.close()
+
+
+def test_qq_multi_persona_at_correlation_collects_all_personas_in_window(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    crab_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+            PersonaConfig(
+                name="crab",
+                matrix_users=("@crabbot:example.org",),
+                app_id="crab-app",
+                app_secret="crab-secret",
+                group="G_CRAB",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(
+        cfg,
+        store,
+        matrix,
+        primary_qq,
+        persona_clients={"fish": fish_qq, "crab": crab_qq},
+    )
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        async def send_delayed_persona_events():
+            await asyncio.sleep(0.03)
+            await relay.on_persona_qq_event(
+                "fish",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_FISH", "content": "  兩位好"},
+            )
+            await asyncio.sleep(0.08)
+            await relay.on_persona_qq_event(
+                "crab",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_CRAB", "content": "  兩位好"},
+            )
+
+        await asyncio.gather(
+            relay.on_qq_event(
+                "GROUP_MESSAGE_CREATE",
+                {
+                    "id": "MULTI-AT-1",
+                    "group_openid": cfg.qq.group,
+                    "author": {"member_openid": "U1", "username": "Alice"},
+                    "content": "  兩位好",
+                },
+            ),
+            send_delayed_persona_events(),
+        )
+
+    asyncio.run(go())
+    assert len(matrix.sent) == 1
+    assert set(matrix.sent[0][2]["m.mentions"]["user_ids"]) == {
+        "@bigfatfish:example.org",
+        "@crabbot:example.org",
+    }
+    store.close()
+
+
+def test_qq_multipart_message_preserves_persona_mention_across_chunk_boundary(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    fish_qq.bot_username = "大肥魚"
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    content = "中" * 1997 + "@大肥魚" + "中" * 10
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "SPLIT-MENTION-1",
+                "group_openid": cfg.qq.group,
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": content,
+            },
+        )
+    )
+    assert len(matrix.sent) == 2
+    delivered = {
+        mxid
+        for _, _, payload in matrix.sent
+        for mxid in payload.get("m.mentions", {}).get("user_ids", [])
+    }
+    assert "@bigfatfish:example.org" in delivered
+    store.close()

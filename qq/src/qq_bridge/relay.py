@@ -516,6 +516,10 @@ class Relay:
         # record their own group-scoped qq_id against the Matrix event for native QQ replies.
         self._recent_persona_msgs: list[tuple[str, str, str | None, str, float]] = []
         self._recent_primary_relays: list[tuple[str, str, tuple[str, ...], float]] = []
+        # Recent outbound persona sends (norm_text, room_id, matrix_event_id, ts) so when QQ echoes
+        # the persona bot's message to the primary bot with its group-scoped `msg_idx`, we index
+        # that `msg_idx` against the Matrix event and QQ quotes/replies to persona messages resolve.
+        self._recent_persona_sent: list[tuple[str, str, str, float]] = []
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -2192,6 +2196,19 @@ class Relay:
                     )
                 elif job.get("event_id"):
                     self._remember_sent(send_group, job["room"], job["event_id"], response)
+                    if job.get("persona") and not persona_fallback_used and job.get("room"):
+                        now_p = time.monotonic()
+                        self._recent_persona_sent = [
+                            e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
+                        ]
+                        self._recent_persona_sent.append(
+                            (
+                                self._normalize_persona_at_text(encoded_text),
+                                str(job["room"]),
+                                str(job["event_id"]),
+                                now_p,
+                            )
+                        )
                     if not job.get("persona") and self._personas_by_name:
                         norm_sent = self._normalize_persona_at_text(encoded_text)
                         if norm_sent:
@@ -2794,6 +2811,12 @@ class Relay:
 
         assert response is not None
         self._remember_sent(job["group"], job["room"], job["event_id"], response)
+        if job.get("persona") and job.get("room") and job.get("event_id"):
+            now_p = time.monotonic()
+            self._recent_persona_sent = [
+                e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
+            ]
+            self._recent_persona_sent.append(("", str(job["room"]), str(job["event_id"]), now_p))
         self._last_sent_event = event_id or ""
         mark_media_done()
         log.info("sent media to QQ group %s: %s", job["group"], response.get("id"))
@@ -2897,6 +2920,30 @@ class Relay:
             return
         name = author.get("username") or str(member_id)[:8]
         if self._is_persona_echo(str(member_id), str(name)):
+            ref_idx = self._scene_index(data, "msg_idx")
+            qq_id = str(data.get("id") or "")
+            if ref_idx or qq_id:
+                norm_echo = self._normalize_persona_at_text(str(data.get("content") or ""))
+                now_p = time.monotonic()
+                self._recent_persona_sent = [
+                    e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
+                ]
+                matched_idx = None
+                if norm_echo:
+                    for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
+                        if p_norm and p_norm == norm_echo:
+                            matched_idx = idx_s
+                            break
+                else:
+                    for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
+                        if not p_norm:
+                            matched_idx = idx_s
+                            break
+                if matched_idx is not None:
+                    _, p_room, p_ev, _ = self._recent_persona_sent.pop(matched_idx)
+                    self.store.add_message(
+                        qq_id or ref_idx or "", group, p_room, p_ev, ref_idx, "matrix"
+                    )
             log.debug("ignoring echo from persona bot %s (%s)", name, member_id)
             return
         self.store.set_member(group, member_id, name, author.get("member_role"))

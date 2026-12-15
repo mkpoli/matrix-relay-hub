@@ -8106,3 +8106,49 @@ def test_bracketed_qq_face_retry_tracks_delivered_mxc_without_duplicates(tmp_pat
     assert text_items == [("text", "[D] Alice: hi [微笑][大哭][偷笑]", None)]
     assert store.media_progress("$retry-faces")["done"] == 1
     store.close()
+
+
+def test_persona_echo_indexes_msg_idx_for_qq_type_103_replies(tmp_path) -> None:
+    import time
+
+    qq = FakeQQ()
+    persona_qq = FakeQQ()
+    persona_qq.bot_username = "大肥魚"
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay._persona_clients = {"fish": persona_qq}
+    relay._recent_persona_sent.append(("日语的「弊」本身就有谦称用法", ROOM, "$fish-msg-1", time.monotonic()))
+
+    async def go() -> None:
+        # 1. QQ echoes the persona bot's message to the primary bot with msg_idx=REFIDX_FISH_1
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-ECHO-1",
+                "group_openid": "G",
+                "author": {"member_openid": "PERSONA-FISH", "username": "大肥魚"},
+                "content": "日语的「弊」本身就有谦称用法",
+                "message_scene": {"ext": ["msg_idx=REFIDX_FISH_1"]},
+            },
+        )
+        # Echo is not re-posted to Matrix, but its msg_idx is now indexed against $fish-msg-1
+        assert relay.matrix.sent == []
+        assert store.ref_target("G", "REFIDX_FISH_1") == (ROOM, "$fish-msg-1")
+
+        # 2. A QQ user quotes that persona message (type 103 with ref_msg_idx=REFIDX_FISH_1)
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-REPLY-1",
+                "group_openid": "G",
+                "message_type": 103,
+                "author": {"member_openid": "U-HUMEI", "username": "你家胡妹"},
+                "content": "這羅怎麼這麼瘦啊",
+                "message_scene": {"ext": ["msg_idx=REFIDX_REPLY_1", "ref_msg_idx=REFIDX_FISH_1"]},
+            },
+        )
+
+    asyncio.run(go())
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$fish-msg-1"}}
+    store.close()

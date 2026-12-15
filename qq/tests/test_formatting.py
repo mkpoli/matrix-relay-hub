@@ -825,3 +825,53 @@ def test_extract_qq_faces_mixed_text_mentions_and_forwarded():
         "[发送者] Alice\n"
     )
     assert extract_qq_faces(forwarded) == ([], False)
+
+
+def test_extract_bracketed_qq_faces_known_and_face_only():
+    from qq_bridge.formatting import QQFace, extract_bracketed_qq_faces
+
+    assert extract_bracketed_qq_faces("[斜眼笑]") == ([QQFace(178, "[斜眼笑]")], True)
+    assert extract_bracketed_qq_faces("[斜眼笑][微笑]") == (
+        [QQFace(178, "[斜眼笑]"), QQFace(14, "[微笑]")],
+        True,
+    )
+    assert extract_bracketed_qq_faces("  [斜眼笑]  [微笑]  ") == (
+        [QQFace(178, "[斜眼笑]"), QQFace(14, "[微笑]")],
+        True,
+    )
+    assert extract_bracketed_qq_faces("[斜眼笑] [斜眼笑]") == (
+        [QQFace(178, "[斜眼笑]")],
+        True,
+    )
+    assert extract_bracketed_qq_faces("[Doge] [ok]") == (
+        [QQFace(179, "[doge]"), QQFace(124, "[OK]")],
+        True,
+    )
+
+
+def test_extract_bracketed_qq_faces_mixed_and_unknown_safe():
+    from qq_bridge.formatting import QQFace, extract_bracketed_qq_faces
+
+    assert extract_bracketed_qq_faces("哈哈哈 [斜眼笑]") == (
+        [QQFace(178, "[斜眼笑]")],
+        False,
+    )
+    assert extract_bracketed_qq_faces("[图片]") == ([], False)
+    assert extract_bracketed_qq_faces("[1]") == ([], False)
+    assert extract_bracketed_qq_faces("[动画表情] [TODO]") == ([], False)
+    assert extract_bracketed_qq_faces("[图片] [斜眼笑]") == (
+        [QQFace(178, "[斜眼笑]")],
+        False,
+    )
+    assert extract_bracketed_qq_faces("[OK](https://example.com)") == ([], False)
+    assert extract_bracketed_qq_faces("[[斜眼笑]]") == ([], False)
+    assert extract_bracketed_qq_faces(r"\[微笑]") == ([], False)
+    assert extract_bracketed_qq_faces("`[微笑]`") == ([], False)
+    assert extract_bracketed_qq_faces("```\n[微笑]\n```") == ([], False)
+    assert extract_bracketed_qq_faces("`[微笑]` [斜眼笑]") == (
+        [QQFace(178, "[斜眼笑]")],
+        False,
+    )
+    assert extract_bracketed_qq_faces("[斜眼笑") == ([], False)
+    assert extract_bracketed_qq_faces("[]") == ([], False)
+    assert extract_bracketed_qq_faces("[ 斜眼笑 ]") == ([], False)

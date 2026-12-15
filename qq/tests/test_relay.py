@@ -7657,3 +7657,352 @@ def test_qq_multipart_message_preserves_persona_mention_across_chunk_boundary(tm
     }
     assert "@bigfatfish:example.org" in delivered
     store.close()
+
+
+def test_bracketed_qq_face_only_sends_media_via_face_cache(tmp_path):
+    qq = FakeQQ()
+    uploaded = []
+
+    async def capture_upload(group, data, filename, file_type):
+        uploaded.append((filename, file_type))
+        return "FILEINFO"
+
+    qq.upload_group_media = capture_upload
+    relay, store = make_relay(tmp_path, qq)
+    store.set_face(
+        178,
+        "mxc://example.org/face178",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=1000,
+    )
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(gif_bytes)
+    ev = text_event(body="[斜眼笑]", sender="@discord_42:example.org")
+    seq = store.accept_transaction("t-face-only", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice:", None),
+        ("media", "FILEINFO", None, None),
+    ]
+    assert uploaded == [("qq-face-178.gif", 1)]
+    store.close()
+
+
+def test_bracketed_qq_face_mixed_with_text_sends_text_then_face_media(tmp_path):
+    qq = FakeQQ()
+    uploaded = []
+
+    async def capture_upload(group, data, filename, file_type):
+        uploaded.append((filename, file_type))
+        return "FILEINFO"
+
+    qq.upload_group_media = capture_upload
+    relay, store = make_relay(tmp_path, qq)
+    store.set_face(
+        178,
+        "mxc://example.org/face178",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=1000,
+    )
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(gif_bytes)
+    ev = text_event(body="哈哈哈 [斜眼笑]", sender="@discord_42:example.org")
+    seq = store.accept_transaction("t-face-mixed", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice: 哈哈哈 [斜眼笑]", None),
+        ("media", "FILEINFO", None, None),
+    ]
+    assert uploaded == [("qq-face-178.gif", 1)]
+    store.close()
+
+
+def test_bracketed_qq_face_falls_back_to_text_when_mirror_unavailable(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    ev = text_event(body="[斜眼笑]", sender="@discord_42:example.org")
+    seq = store.accept_transaction("t-face-miss", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [("text", "[D] Alice: [斜眼笑]", None)]
+    assert qq.media == []
+    store.close()
+
+
+def test_unknown_bracketed_text_is_not_mangled(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    ev1 = {**text_event(body="[图片]", sender="@discord_42:example.org"), "event_id": "$u1"}
+    ev2 = {
+        **text_event(body="[1] 普通文本", sender="@discord_42:example.org"),
+        "event_id": "$u2",
+    }
+    seqs = store.accept_transaction("t-unknown-brackets", [ev1, ev2])
+    for seq, ev in zip(seqs, [ev1, ev2]):
+        relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice: [图片]", None),
+        ("text", "[D] Alice: [1] 普通文本", None),
+    ]
+    assert qq.media == []
+    store.close()
+
+
+def test_bracketed_qq_face_only_over_cap_keeps_text_and_caps_media(tmp_path):
+    qq = FakeQQ()
+    uploaded = []
+
+    async def capture_upload(group, data, filename, file_type):
+        uploaded.append((filename, file_type))
+        return f"FILE-{len(uploaded)}"
+
+    qq.upload_group_media = capture_upload
+    relay, store = make_relay(tmp_path, qq)
+    for fid in (178, 14, 9, 20, 357):
+        store.set_face(
+            fid,
+            f"mxc://example.org/face{fid}",
+            mimetype="image/gif",
+            width=128,
+            height=128,
+            size=1000,
+        )
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(gif_bytes)
+    ev = text_event(
+        body="[斜眼笑][微笑][大哭][偷笑][裂开]",
+        sender="@discord_42:example.org",
+    )
+    seq = store.accept_transaction("t-face-cap", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order[0] == ("text", "[D] Alice: [斜眼笑][微笑][大哭][偷笑][裂开]", None)
+    assert len(uploaded) == 4
+    assert [name for name, _ in uploaded] == [
+        "qq-face-178.gif",
+        "qq-face-14.gif",
+        "qq-face-9.gif",
+        "qq-face-20.gif",
+    ]
+    store.close()
+
+
+def test_bracketed_qq_face_combined_with_matrix_custom_emoji(tmp_path):
+    qq = FakeQQ()
+    uploaded = []
+
+    async def capture_upload(group, data, filename, file_type):
+        uploaded.append((filename, file_type))
+        return f"FILE-{len(uploaded)}"
+
+    qq.upload_group_media = capture_upload
+    relay, store = make_relay(tmp_path, qq)
+    store.set_face(
+        178,
+        "mxc://example.org/face178",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=1000,
+    )
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(gif_bytes)
+    ev = text_event(
+        body=":spin: [斜眼笑]",
+        sender="@discord_42:example.org",
+        format="org.matrix.custom.html",
+        formatted_body=(
+            '<img data-mx-emoticon data-mau-animated-emoji '
+            'src="mxc://example.org/spin" alt=":spin:" height="32"/> [斜眼笑]'
+        ),
+    )
+    seq = store.accept_transaction("t-face-combo", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice:", None),
+        ("media", "FILE-1", None, None),
+        ("media", "FILE-2", None, None),
+    ]
+    assert [name for name, _ in uploaded] == ["spin.gif", "qq-face-178.gif"]
+    store.close()
+
+
+def test_bracketed_qq_face_in_reply_fallback_is_ignored(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    store.set_face(
+        178,
+        "mxc://example.org/face178",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=1000,
+    )
+    ev = text_event(
+        body="> <@bob:example.org> [斜眼笑]\n\n好的",
+        sender="@discord_42:example.org",
+    )
+    seq = store.accept_transaction("t-face-reply-fallback", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [("text", "[D] Alice: 好的", None)]
+    assert qq.media == []
+    store.close()
+
+
+def test_bracketed_qq_face_only_done_event_not_replayed_on_restart(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    qq = FakeQQ()
+    persona_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@fish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    relay = Relay(cfg, store, FakeMatrix(), qq, persona_clients={"fish": persona_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "in"}
+    relay._incoming = ROOM
+    store.note_media_progress("$done-face", media_sent=1, done=True)
+    ev = {
+        **text_event(body="[斜眼笑]", sender="@fish:example.org"),
+        "event_id": "$done-face",
+    }
+    asyncio.run(relay.handle_matrix_event(ev))
+    assert relay._queue.empty()
+    assert persona_qq.order == []
+    assert qq.order == []
+    store.close()
+
+
+def test_bracketed_qq_face_not_invented_across_custom_emoji_boundary(tmp_path):
+    qq = FakeQQ()
+    uploaded = []
+
+    async def capture_upload(group, data, filename, file_type):
+        uploaded.append((filename, file_type))
+        return "FILE-1"
+
+    qq.upload_group_media = capture_upload
+    relay, store = make_relay(tmp_path, qq)
+    store.set_face(
+        14,
+        "mxc://example.org/face14",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=1000,
+    )
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(png_bytes)
+    ev = text_event(
+        body="[微:spin:笑]",
+        sender="@discord_42:example.org",
+        format="org.matrix.custom.html",
+        formatted_body=(
+            '[微<img data-mx-emoticon src="mxc://example.org/spin" alt=":spin:"/>笑]'
+        ),
+    )
+    seq = store.accept_transaction("t-split-token", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice: [微:spin:笑]", None),
+        ("media", "FILE-1", None, None),
+    ]
+    assert uploaded == [("spin.png", 1)]
+    store.close()
+
+
+def test_bracketed_qq_face_in_html_code_stays_text(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    store.set_face(
+        14,
+        "mxc://example.org/face14",
+        mimetype="image/gif",
+        width=128,
+        height=128,
+        size=1000,
+    )
+    ev = text_event(
+        body="[微笑]",
+        sender="@discord_42:example.org",
+        format="org.matrix.custom.html",
+        formatted_body="<code>[微笑]</code>",
+    )
+    seq = store.accept_transaction("t-html-code", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [("text", "[D] Alice: [微笑]", None)]
+    assert qq.media == []
+    store.close()
+
+
+def test_bracketed_qq_face_dedupes_before_cap_with_custom_emojis(tmp_path):
+    qq = FakeQQ()
+    uploaded = []
+
+    async def capture_upload(group, data, filename, file_type):
+        uploaded.append((filename, file_type))
+        return f"FILE-{len(uploaded)}"
+
+    qq.upload_group_media = capture_upload
+    relay, store = make_relay(tmp_path, qq)
+    for fid in (14, 9):
+        store.set_face(
+            fid,
+            f"mxc://example.org/face{fid}",
+            mimetype="image/gif",
+            width=128,
+            height=128,
+            size=1000,
+        )
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(gif_bytes)
+    imgs = "".join(
+        f'<img data-mx-emoticon data-mau-animated-emoji src="mxc://example.org/{name}" alt=":{name}:"/>'
+        for name in ("face14", "e2", "e3")
+    )
+    ev = text_event(
+        body=":face14: :e2: :e3: [微笑][大哭]",
+        sender="@discord_42:example.org",
+        format="org.matrix.custom.html",
+        formatted_body=imgs + " [微笑][大哭]",
+    )
+    seq = store.accept_transaction("t-dedupe-cap", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert qq.order == [
+        ("text", "[D] Alice:", None),
+        ("media", "FILE-1", None, None),
+        ("media", "FILE-2", None, None),
+        ("media", "FILE-3", None, None),
+        ("media", "FILE-4", None, None),
+    ]
+    assert [name for name, _ in uploaded] == [
+        "face14.gif",
+        "e2.gif",
+        "e3.gif",
+        "qq-face-9.gif",
+    ]
+    store.close()

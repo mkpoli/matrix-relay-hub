@@ -497,6 +497,16 @@ def is_github_issue_or_pr_url(url: str) -> bool:
     return bool(_GITHUB_ISSUE_OR_PR_PATH_RE.match(parts.path or ""))
 
 
+_DEFAULT_OG_IMAGE_RE = re.compile(
+    r"^(?:(?:"
+    + _LOCALE_ROOT_RE.pattern
+    + r")/)?(?:(?:assets|images|img|static|og|card)/)?"
+    r"(?:og(?:[-_](?:image|default|home|card|banner))?|default(?:[-_]og)?|home)"
+    r"\.(?:png|jpe?g|webp|gif|svg)$",
+    re.IGNORECASE,
+)
+
+
 def is_homepage_url(url: str) -> bool:
     """Return True when url points to a site root or bare locale homepage (no subpage/query/fragment)."""
     parts = urllib.parse.urlsplit(url)
@@ -504,6 +514,17 @@ def is_homepage_url(url: str) -> bool:
         return False
     seg = parts.path.strip("/")
     return not seg or bool(_LOCALE_ROOT_RE.fullmatch(seg))
+
+
+def is_default_og_image_url(url: str) -> bool:
+    """Return True when an og:image URL points to a generic site-wide or homepage default image."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.query:
+        params = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if any(k.lower() not in ("v", "ver", "version", "t", "cb", "hash") for k, _ in params):
+            return False
+    seg = parts.path.strip("/")
+    return bool(seg and _DEFAULT_OG_IMAGE_RE.fullmatch(seg))
 
 
 async def fetch(
@@ -572,7 +593,11 @@ async def fetch(
                         and card.image
                         and skip_homepage_image_domains
                         and host_matches(host, skip_homepage_image_domains)
-                        and (is_homepage_url(card.url) or is_homepage_url(url))
+                        and (
+                            is_homepage_url(card.url)
+                            or is_homepage_url(url)
+                            or is_default_og_image_url(card.image)
+                        )
                     ):
                         return Card(
                             url=card.url,

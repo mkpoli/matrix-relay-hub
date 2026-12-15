@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import html
 import json
 
 import aiohttp
@@ -634,6 +635,18 @@ class Relay:
         text = re.sub(r"<@[^>]+>", " ", text)
         return " ".join(text.split())
 
+    @staticmethod
+    def _may_contain_persona_at(content: str) -> bool:
+        """Whether raw QQ content may have had a native @bot mention stripped or tagged."""
+        return (
+            not content.strip()
+            or content.startswith((" ", "\u2005"))
+            or content.endswith((" ", "\u2005"))
+            or "\u2005" in content
+            or "  " in content
+            or "<@" in content
+        )
+
     def _persona_mentions_from_payload(self, mentions: list[dict] | None) -> list[str]:
         """Extract persona Matrix user IDs directly from a primary-bot GROUP_MESSAGE_CREATE mentions list."""
         if not mentions or not self._persona_clients:
@@ -645,7 +658,7 @@ class Relay:
                 continue
             uname = str(getattr(client, "bot_username", "") or "").strip()
             if uname:
-                by_name[uname] = list(persona.matrix_users)
+                by_name[uname.casefold()] = list(persona.matrix_users)
         matched: list[str] = []
         single_persona_users: list[str] = []
         if len(self._persona_clients) == 1:
@@ -656,7 +669,7 @@ class Relay:
             if not isinstance(mention, dict):
                 continue
             name = str(mention.get("username") or mention.get("nickname") or "").strip()
-            users = by_name.get(name, [])
+            users = by_name.get(name.casefold(), []) if name else []
             if not users and single_persona_users:
                 for key in ("id", "member_openid", "user_openid"):
                     val = str(mention.get(key) or "")
@@ -667,6 +680,45 @@ class Relay:
                 if user not in matched:
                     matched.append(user)
         return matched
+
+    def _expand_persona_users(self, mxids: list[str]) -> list[str]:
+        """Expand any persona Matrix user ID to all configured Matrix users for that persona."""
+        expanded: list[str] = []
+        for mxid in mxids:
+            if mxid not in expanded:
+                expanded.append(mxid)
+            for persona in self._personas_by_name.values():
+                if mxid in persona.matrix_users:
+                    for peer in persona.matrix_users:
+                        if peer not in expanded:
+                            expanded.append(peer)
+        return expanded
+
+    def _format_bare_mentions(self, room_id: str, mxids: list[str]) -> tuple[str, str]:
+        """Build plain text and Matrix pill HTML for a mention-only message."""
+        persona_names: dict[str, str] = {}
+        for pname, client in self._persona_clients.items():
+            persona = self._personas_by_name.get(pname)
+            uname = str(getattr(client, "bot_username", "") or "").strip()
+            if persona and uname:
+                for mxid in persona.matrix_users:
+                    persona_names.setdefault(mxid, uname)
+        cached_members = (self._room_members.get(room_id) or ({}, 0.0))[0]
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        for mxid in mxids:
+            label = (
+                persona_names.get(mxid)
+                or cached_members.get(mxid)
+                or (self._names.get((room_id, mxid)) or ("", 0.0))[0]
+                or mxid.removeprefix("@").split(":", 1)[0]
+            )
+            plain_parts.append(f"@{label}")
+            html_parts.append(
+                f'<a href="https://matrix.to/#/{html.escape(mxid, quote=True)}">'
+                f"@{html.escape(label, quote=False)}</a>"
+            )
+        return " ".join(plain_parts), " ".join(html_parts)
 
     def _consume_persona_at(self, content: str) -> list[str]:
         """Match a primary-bot GROUP_MESSAGE_CREATE against recent persona GROUP_AT_MESSAGE_CREATE events."""
@@ -1610,6 +1662,28 @@ class Relay:
                             last_active=last_active,
                         )
                     )
+        seen_targets = {(t.name.casefold(), t.mxid) for t in targets}
+        for pname, client in self._persona_clients.items():
+            persona = self._personas_by_name.get(pname)
+            if not persona:
+                continue
+            uname = str(getattr(client, "bot_username", "") or "").strip()
+            if not uname or not persona.matrix_users:
+                continue
+            primary_mxid = persona.matrix_users[0]
+            key = (uname.casefold(), primary_mxid)
+            if key in seen_targets:
+                continue
+            seen_targets.add(key)
+            targets.append(
+                MentionTarget(
+                    name=uname,
+                    mxid=primary_mxid,
+                    display_name=uname,
+                    priority=0,
+                    last_active=self._member_activity.get((room_id, primary_mxid), 0.0),
+                )
+            )
         return targets
 
     async def _redact(self, event: dict) -> None:
@@ -2796,18 +2870,34 @@ class Relay:
         for user in self._consume_persona_at(content):
             if user not in persona_mentions:
                 persona_mentions.append(user)
+        all_persona_users = {
+            mxid
+            for pname in self._persona_clients
+            for mxid in (
+                self._personas_by_name[pname].matrix_users
+                if pname in self._personas_by_name
+                else ()
+            )
+        }
         if (
-            not persona_mentions
-            and self._persona_clients
-            and (content.startswith((" ", "\u2005")) or not content.strip())
+            self._persona_clients
+            and self._may_contain_persona_at(content)
+            and (not all_persona_users or not all_persona_users.issubset(persona_mentions))
         ):
-            # When someone @-mentions a persona bot in QQ, QQ strips @bot leaving a leading space
-            # and delivers GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE over separate WebSockets.
-            # Yield briefly so a slightly later GROUP_AT_MESSAGE_CREATE can still correlate.
-            await asyncio.sleep(0.35)
-            persona_mentions = self._consume_persona_at(content)
+            # When someone @-mentions a persona bot in QQ, QQ strips @bot (leaving
+            # whitespace around the mention site) or emits a <@openid> tag, and delivers
+            # GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE over separate WebSockets.
+            # Accumulate across the 350 ms window so multiple mentioned personas can all
+            # arrive, stopping early only when every configured persona is already matched.
+            for _ in range(7):
+                await asyncio.sleep(0.05)
+                for user in self._consume_persona_at(content):
+                    if user not in persona_mentions:
+                        persona_mentions.append(user)
+                if all_persona_users and all_persona_users.issubset(persona_mentions):
+                    break
         all_mentions = list(persona_mentions)
-        for mxid in resolved_mentions:
+        for mxid in self._expand_persona_users(resolved_mentions):
             if mxid not in all_mentions:
                 all_mentions.append(mxid)
         fallback_body, fallback_html = ("", "")
@@ -2822,10 +2912,13 @@ class Relay:
             )
             sticker_fallback = sticker_labels(content)
         text_sent = False
+        mentions_sent = False
 
         async def send_text_body() -> None:
-            nonlocal text_sent
+            nonlocal text_sent, mentions_sent
             parts = chunk(body, MATRIX_TEXT_LIMIT)
+            part_payloads: list[tuple[dict, list[str]]] = []
+            delivered_mentions: set[str] = set()
             for index, part in enumerate(parts):
                 payload: dict = {"msgtype": "m.text", "body": part}
                 chunk_mentions: list[str] = []
@@ -2835,7 +2928,7 @@ class Relay:
                 if html_body and len(parts) == 1:
                     payload["format"] = "org.matrix.custom.html"
                     payload["formatted_body"] = html_body
-                    chunk_mentions = all_mentions
+                    chunk_mentions = list(all_mentions)
                 else:
                     if index == 0:
                         chunk_mentions = list(persona_mentions)
@@ -2846,17 +2939,33 @@ class Relay:
                         if part_resolved:
                             payload["format"] = "org.matrix.custom.html"
                             payload["formatted_body"] = part_html
-                            for mxid in part_resolved:
+                            for mxid in self._expand_persona_users(part_resolved):
                                 if mxid not in chunk_mentions:
                                     chunk_mentions.append(mxid)
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+                delivered_mentions.update(chunk_mentions)
+                part_payloads.append((payload, chunk_mentions))
+            # If a plain-text mention straddled a chunk boundary, neither per-chunk render
+            # matched it; carry any missing full-message mentions on the first chunk.
+            if part_payloads:
+                missing_mentions = [
+                    mxid for mxid in all_mentions if mxid not in delivered_mentions
+                ]
+                if missing_mentions:
+                    first_mentions = part_payloads[0][1]
+                    for mxid in missing_mentions:
+                        if mxid not in first_mentions:
+                            first_mentions.append(mxid)
+            for payload, chunk_mentions in part_payloads:
                 if chunk_mentions:
                     payload["m.mentions"] = {"user_ids": chunk_mentions}
                 try:
                     event_id = await self.matrix.send_message(room_id, ghost, payload)
                     sent.append(event_id)
                     text_sent = True
+                    if chunk_mentions:
+                        mentions_sent = True
                 except MatrixError as exc:
                     log.warning("cannot send to %s as %s: %s", room_id, ghost, exc)
                     break
@@ -2878,13 +2987,15 @@ class Relay:
                 "url": asset.mxc,
                 "info": info,
             }
+            attach_sticker_mentions = False
             if not text_sent and face_sticker_sent == 0:
                 if reply_to:
                     sticker_payload["m.relates_to"] = {
                         "m.in_reply_to": {"event_id": reply_to}
                     }
-                if all_mentions:
+                if all_mentions and not mentions_sent:
                     sticker_payload["m.mentions"] = {"user_ids": all_mentions}
+                    attach_sticker_mentions = True
             try:
                 event_id = await self.matrix.send_sticker(
                     room_id, ghost, sticker_payload
@@ -2892,6 +3003,8 @@ class Relay:
                 if event_id:
                     face_sticker_sent += 1
                     sent.append(event_id)
+                    if attach_sticker_mentions:
+                        mentions_sent = True
                 else:
                     failed_faces.append(face.label)
             except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
@@ -2935,6 +3048,7 @@ class Relay:
                 if (is_forwarded_att and text_sent) or (face_sticker_sent and not text_sent)
                 else reply_to
             )
+            att_mentions = all_mentions if (all_mentions and not mentions_sent) else None
             timeout_s: float | None = None
             if is_forwarded_att:
                 remaining = forwarded_deadline - time.monotonic()
@@ -2944,13 +3058,21 @@ class Relay:
                     continue
                 timeout_s = min(20.0, remaining)
             try:
+                att_kwargs: dict = {"reply_to": att_reply, "timeout": timeout_s}
+                if att_mentions:
+                    att_kwargs["mentions"] = att_mentions
                 event_id = await self._send_attachment(
-                    room_id, ghost, attachment, reply_to=att_reply, timeout=timeout_s
+                    room_id,
+                    ghost,
+                    attachment,
+                    **att_kwargs,
                 )
                 if event_id:
                     if str(attachment.get("content_type") or "").startswith("image/"):
                         image_delivered += 1
                     sent.append(event_id)
+                    if att_mentions:
+                        mentions_sent = True
             except MatrixError as exc:
                 if isinstance(exc, MediaTooLarge) or exc.status == 413:
                     name = str(attachment.get("filename") or "file")
@@ -2981,21 +3103,30 @@ class Relay:
             payload: dict = {"msgtype": "m.text", "body": oversized_note}
             if reply_to and not text_sent:
                 payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+            attach_oversized_mentions = bool(all_mentions and not mentions_sent)
+            if attach_oversized_mentions:
+                payload["m.mentions"] = {"user_ids": all_mentions}
             try:
                 event_id = await self.matrix.send_message(room_id, ghost, payload)
                 if event_id:
                     sent.append(event_id)
+                    if attach_oversized_mentions:
+                        mentions_sent = True
             except Exception as exc:
                 log.warning("cannot send oversized attachment notice: %s", exc)
 
         if failed_forwarded:
             failed_note = " ".join(f"[附件下载失败: {name}]" for name in failed_forwarded)
+            failed_payload: dict = {"msgtype": "m.text", "body": failed_note}
+            attach_failed_mentions = bool(all_mentions and not mentions_sent)
+            if attach_failed_mentions:
+                failed_payload["m.mentions"] = {"user_ids": all_mentions}
             try:
-                event_id = await self.matrix.send_message(
-                    room_id, ghost, {"msgtype": "m.text", "body": failed_note}
-                )
+                event_id = await self.matrix.send_message(room_id, ghost, failed_payload)
                 if event_id:
                     sent.append(event_id)
+                    if attach_failed_mentions:
+                        mentions_sent = True
             except Exception as exc:
                 log.warning("cannot send forwarded attachment failure notice: %s", exc)
 
@@ -3009,11 +3140,16 @@ class Relay:
                     payload["formatted_body"] = fallback_html
                 if reply_to and index == 0:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
-                if not text_sent and all_mentions and index == 0:
+                attach_fallback_mentions = bool(
+                    not mentions_sent and all_mentions and index == 0
+                )
+                if attach_fallback_mentions:
                     payload["m.mentions"] = {"user_ids": all_mentions}
                 try:
                     event_id = await self.matrix.send_message(room_id, ghost, payload)
                     sent.append(event_id)
+                    if attach_fallback_mentions:
+                        mentions_sent = True
                 except Exception as exc:
                     log.warning(
                         "cannot send sticker fallback to %s as %s: %s",
@@ -3022,6 +3158,30 @@ class Relay:
                         exc,
                     )
                     break
+
+        if (
+            not sent
+            and all_mentions
+            and not body
+            and not attachments
+            and not resolved_faces
+        ):
+            bare_body, bare_html = self._format_bare_mentions(room_id, all_mentions)
+            bare_payload: dict = {
+                "msgtype": "m.text",
+                "body": bare_body,
+                "format": "org.matrix.custom.html",
+                "formatted_body": bare_html,
+                "m.mentions": {"user_ids": all_mentions},
+            }
+            if reply_to:
+                bare_payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+            try:
+                event_id = await self.matrix.send_message(room_id, ghost, bare_payload)
+                if event_id:
+                    sent.append(event_id)
+            except MatrixError as exc:
+                log.warning("cannot send bare mention to %s as %s: %s", room_id, ghost, exc)
 
         if qq_id:
             self.store.add_message(
@@ -3862,6 +4022,7 @@ class Relay:
         attachment: dict,
         *,
         reply_to: str | None = None,
+        mentions: list[str] | None = None,
         timeout: float | None = None,
     ) -> str | None:
         raw_content_type = str(attachment.get("content_type") or "")
@@ -4034,6 +4195,8 @@ class Relay:
             payload["filename"] = filename
         if reply_to:
             payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+        if mentions:
+            payload["m.mentions"] = {"user_ids": list(mentions)}
         if msgtype == "m.audio" and (used_voice_wav or attachment.get("voice_wav_url")):
             payload["org.matrix.msc3245.voice"] = {}
         return await self.matrix.send_message(room_id, ghost, payload)

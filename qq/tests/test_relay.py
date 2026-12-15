@@ -6006,6 +6006,206 @@ def test_persona_group_at_mention_is_preserved_in_matrix_m_mentions(tmp_path):
     store.close()
 
 
+def test_persona_mid_message_trailing_bare_attachment_and_plaintext_mentions(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+    from qq_bridge.matrix import MatrixError
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    fish_qq.bot_username = "大肥魚"
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    # Matrix display name intentionally differs from QQ bot_username ("大肥魚").
+    matrix.members = {
+        ROOM: {"@bigfatfish:example.org": {"display_name": "fish-bot"}},
+    }
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    # 1. Mid-message and trailing native @bot mentions survive primary-before-persona WS race.
+    async def go_mid_and_trailing_race():
+        async def delayed_mid():
+            await asyncio.sleep(0.05)
+            await relay.on_persona_qq_event(
+                "fish",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_FISH", "id": "QAT_MID", "content": "請問  這個怎麼辦"},
+            )
+
+        await asyncio.gather(
+            relay._on_group_message(
+                {
+                    "group_openid": cfg.qq.group,
+                    "id": "QM_MID",
+                    "author": {"member_openid": "m1", "username": "你家胡妹"},
+                    "content": "請問  這個怎麼辦",
+                }
+            ),
+            delayed_mid(),
+        )
+
+        async def delayed_trailing():
+            await asyncio.sleep(0.05)
+            await relay.on_persona_qq_event(
+                "fish",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_FISH", "id": "QAT_END", "content": "幫我看看 "},
+            )
+
+        await asyncio.gather(
+            relay._on_group_message(
+                {
+                    "group_openid": cfg.qq.group,
+                    "id": "QM_END",
+                    "author": {"member_openid": "m1", "username": "你家胡妹"},
+                    "content": "幫我看看 ",
+                }
+            ),
+            delayed_trailing(),
+        )
+
+    asyncio.run(go_mid_and_trailing_race())
+    assert matrix.sent[-2][2]["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+    assert matrix.sent[-1][2]["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+
+    # 2. Bare @大肥魚 (no text, no attachments) emits a Matrix pill message with m.mentions.
+    async def go_bare():
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {"group_openid": "G_FISH", "id": "QAT_BARE", "content": " "},
+        )
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "QM_BARE",
+                "author": {"member_openid": "m1", "username": "你家胡妹"},
+                "content": " ",
+            }
+        )
+
+    asyncio.run(go_bare())
+    bare_payload = matrix.sent[-1][2]
+    assert bare_payload["body"] == "@大肥魚"
+    assert bare_payload["m.mentions"] == {"user_ids": ["@bigfatfish:example.org"]}
+    assert "https://matrix.to/#/@bigfatfish:example.org" in bare_payload["formatted_body"]
+
+    # 3. Attachment-only @大肥魚 attaches m.mentions to the first relayed media event only.
+    sent_attachments: list[dict] = []
+
+    async def fake_send_attachment(room_id, ghost, attachment, *, reply_to=None, mentions=None, timeout=None):
+        sent_attachments.append({"filename": attachment.get("filename"), "mentions": mentions})
+        return f"$att{len(sent_attachments)}"
+
+    relay._send_attachment = fake_send_attachment
+
+    async def go_attachment_only():
+        await relay.on_persona_qq_event(
+            "fish",
+            "GROUP_AT_MESSAGE_CREATE",
+            {"group_openid": "G_FISH", "id": "QAT_ATT", "content": " "},
+        )
+        await relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "QM_ATT",
+                "author": {"member_openid": "m1", "username": "你家胡妹"},
+                "content": " ",
+                "attachments": [
+                    {"content_type": "image/png", "filename": "a.png", "url": "https://example.invalid/a.png"},
+                    {"content_type": "image/png", "filename": "b.png", "url": "https://example.invalid/b.png"},
+                ],
+            }
+        )
+
+    asyncio.run(go_attachment_only())
+    assert sent_attachments == [
+        {"filename": "a.png", "mentions": ["@bigfatfish:example.org"]},
+        {"filename": "b.png", "mentions": None},
+    ]
+
+    # 4. Plain-text @大肥魚 resolves via persona bot_username even when Matrix display name differs,
+    #    and multi-account personas include all configured Matrix users.
+    multi_cfg = replace(
+        cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org", "@bigfatfish_alt:example.org"),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    multi_relay = Relay(multi_cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    multi_relay._rooms = {ROOM: cfg.qq.group}
+    multi_relay._labels = {ROOM: "中文"}
+    multi_relay._incoming = ROOM
+
+    async def go_plaintext():
+        await multi_relay._on_group_message(
+            {
+                "group_openid": cfg.qq.group,
+                "id": "QM_PLAIN",
+                "author": {"member_openid": "m1", "username": "你家胡妹"},
+                "content": "@大肥魚 你在嗎",
+            }
+        )
+
+    asyncio.run(go_plaintext())
+    plain_payload = matrix.sent[-1][2]
+    assert plain_payload["m.mentions"] == {
+        "user_ids": ["@bigfatfish:example.org", "@bigfatfish_alt:example.org"]
+    }
+    assert "https://matrix.to/#/@bigfatfish:example.org" in plain_payload["formatted_body"]
+
+    # 5. Transient send failure on a text message with mentions must NOT fall back to a bare mention.
+    orig_send = matrix.send_message
+    attempts: list[str] = []
+
+    async def fail_once(room_id, sender, payload):
+        attempts.append(payload["body"])
+        if len(attempts) == 1:
+            raise MatrixError(503, "temporary failure")
+        return await orig_send(room_id, sender, payload)
+
+    matrix.send_message = fail_once
+
+    async def go_transient_fail():
+        msg = {
+            "group_openid": cfg.qq.group,
+            "id": "QM_TRANSIENT",
+            "author": {"member_openid": "m1", "username": "你家胡妹"},
+            "content": "@大肥魚 請解釋這張圖",
+        }
+        await relay._on_group_message(msg)
+        assert store.event_for_qq("QM_TRANSIENT") is None
+        await relay._on_group_message(msg)
+        assert store.event_for_qq("QM_TRANSIENT") is not None
+
+    asyncio.run(go_transient_fail())
+    assert attempts == ["@大肥魚 請解釋這張圖", "@大肥魚 請解釋這張圖"]
+    store.close()
+
+
 def test_primary_bot_suppresses_persona_bot_echo_and_persists_member_openid(tmp_path):
     from dataclasses import replace
     from qq_bridge.config import PersonaConfig
@@ -7329,4 +7529,131 @@ def test_persona_direct_replies_to_bridged_matrix_msg_and_never_pings_primary_bo
     asyncio.run(go())
     assert fish_qq.sent == [("G_FISH", "合併好了老師～", "REF_FISH_TG_MERGE")]
     assert len(primary_qq.sent) == 1
+    store.close()
+
+
+def test_qq_multi_persona_at_correlation_collects_all_personas_in_window(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    crab_qq = FakeQQ()
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+            PersonaConfig(
+                name="crab",
+                matrix_users=("@crabbot:example.org",),
+                app_id="crab-app",
+                app_secret="crab-secret",
+                group="G_CRAB",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(
+        cfg,
+        store,
+        matrix,
+        primary_qq,
+        persona_clients={"fish": fish_qq, "crab": crab_qq},
+    )
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    async def go():
+        async def send_delayed_persona_events():
+            await asyncio.sleep(0.03)
+            await relay.on_persona_qq_event(
+                "fish",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_FISH", "content": "  兩位好"},
+            )
+            await asyncio.sleep(0.08)
+            await relay.on_persona_qq_event(
+                "crab",
+                "GROUP_AT_MESSAGE_CREATE",
+                {"group_openid": "G_CRAB", "content": "  兩位好"},
+            )
+
+        await asyncio.gather(
+            relay.on_qq_event(
+                "GROUP_MESSAGE_CREATE",
+                {
+                    "id": "MULTI-AT-1",
+                    "group_openid": cfg.qq.group,
+                    "author": {"member_openid": "U1", "username": "Alice"},
+                    "content": "  兩位好",
+                },
+            ),
+            send_delayed_persona_events(),
+        )
+
+    asyncio.run(go())
+    assert len(matrix.sent) == 1
+    assert set(matrix.sent[0][2]["m.mentions"]["user_ids"]) == {
+        "@bigfatfish:example.org",
+        "@crabbot:example.org",
+    }
+    store.close()
+
+
+def test_qq_multipart_message_preserves_persona_mention_across_chunk_boundary(tmp_path):
+    from dataclasses import replace
+    from qq_bridge.config import PersonaConfig
+
+    primary_qq = FakeQQ()
+    fish_qq = FakeQQ()
+    fish_qq.bot_username = "大肥魚"
+    base_relay, store = make_relay(tmp_path, primary_qq)
+    cfg = replace(
+        base_relay.cfg,
+        personas=(
+            PersonaConfig(
+                name="fish",
+                matrix_users=("@bigfatfish:example.org",),
+                app_id="fish-app",
+                app_secret="fish-secret",
+                group="G_FISH",
+                strip_prefix=True,
+            ),
+        ),
+    )
+    matrix = FakeMatrix()
+    relay = Relay(cfg, store, matrix, primary_qq, persona_clients={"fish": fish_qq})
+    relay._rooms = {ROOM: cfg.qq.group}
+    relay._labels = {ROOM: "中文"}
+    relay._incoming = ROOM
+
+    content = "中" * 1997 + "@大肥魚" + "中" * 10
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "SPLIT-MENTION-1",
+                "group_openid": cfg.qq.group,
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": content,
+            },
+        )
+    )
+    assert len(matrix.sent) == 2
+    delivered = {
+        mxid
+        for _, _, payload in matrix.sent
+        for mxid in payload.get("m.mentions", {}).get("user_ids", [])
+    }
+    assert "@bigfatfish:example.org" in delivered
     store.close()

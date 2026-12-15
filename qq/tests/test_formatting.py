@@ -631,6 +631,38 @@ def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
     assert "&lt;script&gt;&amp;&lt;/script&gt;" in chtml
 
 
+def test_forwarded_record_with_card_type_metadata_extracts_images():
+    from qq_bridge.formatting import extract_forwarded_attachments
+
+    raw = (
+        "[群聊的聊天记录]\n"
+        "=== 消息 1 ===\n"
+        "[消息内容] [卡片消息] 图文卡片\n"
+        "摘要: [分享帖子] 这字写的相当有水平了！\n"
+        "title: 这字写的相当有水平了！\n"
+        "jump_url: https://pd.qq.com/qqweb/qunpro/hs?_wv=3\n"
+        "tag: 腾讯频道\n"
+        "[发送者] What is life\n"
+        "[消息类型] 卡片消息\n"
+        "[卡片消息] 图文卡片 摘要:[分享帖子] 这字写的相当有水平了！\n\n"
+        "=== 消息 2 ===\n"
+        "[消息内容] 秋天没了\n"
+        "[发送者] 夢迴2010\n\n"
+        "=== 消息 3 ===\n"
+        "[发送者] 夢迴2010\n"
+        "[附件1] 类型:图片 文件名:0DF2AF3A2755580E0ADC062FD42B77C4.jpg 尺寸:720x726 大小:34.8KB "
+        "URL:https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=xyz&spec=0\n"
+    )
+    atts = extract_forwarded_attachments(raw)
+    assert len(atts) == 1
+    assert atts[0]["filename"] == "0DF2AF3A2755580E0ADC062FD42B77C4.jpg"
+    assert atts[0]["trusted_qq_media"] is True
+    body, _ = render_qq_text(raw, [], "example.org")
+    assert "What is life" in body
+    assert "夢迴2010" in body
+    assert "multimedia.nt.qq.com.cn" not in body
+
+
 def test_strip_discord_embed_html_removes_only_discord_embeds():
     from qq_bridge.formatting import strip_discord_embed_html
 

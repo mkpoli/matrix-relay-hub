@@ -334,7 +334,7 @@ def _mention_names(mentions: list[dict] | None) -> tuple[dict[str, str], set[str
 
 _FORWARD_HEADER_RE = re.compile(r"^\[([^\[\]\n]{1,60}聊天记录)\]$")
 _FORWARD_ITEM_RE = re.compile(r"^===\s*消息\s*(\d+)\s*===$")
-_FORWARD_FIELD_RE = re.compile(r"^\[(消息内容|发送者|时间)\]\s?(.*)$")
+_FORWARD_FIELD_RE = re.compile(r"^\[(消息内容|发送者|时间|消息类型|卡片消息)\]\s?(.*)$")
 _FORWARD_ATTACHMENT_RE = re.compile(r"^\[附件\d+\]\s*(.+)$")
 _FORWARD_RELATED_HEADER_RE = re.compile(r"^\[关联消息\]$")
 _FORWARD_RELATED_ITEM_RE = re.compile(r"^---\s*第\d+条\s*---$")
@@ -611,6 +611,8 @@ def _parse_forwarded_record(
                 block.pop()
             elif tag == "时间" and not timestamp:
                 timestamp = value
+                block.pop()
+            elif tag in ("消息类型", "卡片消息") and not sender:
                 block.pop()
             else:
                 break

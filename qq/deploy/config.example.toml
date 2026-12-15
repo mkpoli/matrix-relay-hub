@@ -37,7 +37,7 @@ enabled = true
 # Optional domain filters (match exact host or subdomains).
 # allow_domains = ["example.org"]
 # deny_domains = ["internal.example.org"]
-# Skip sending og:image for root / locale homepages on these domains (subpages still send images).
+# Skip sending og:image for root / locale homepages and default site-wide OG images on these domains (page-specific cards still send images).
 # skip_homepage_image_domains = ["example.org"]
 
 [translate]

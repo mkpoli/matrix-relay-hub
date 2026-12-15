@@ -380,24 +380,61 @@ def test_is_homepage_url_matches_roots_and_locales_only():
     assert not og.is_homepage_url("https://glyphatlas.org/?q=test")
 
 
-def test_fetch_skips_homepage_image_for_configured_domains(monkeypatch):
-    html = (
-        '<html><head>'
-        '<meta property="og:title" content="Glyph Atlas">'
-        '<meta property="og:description" content="Historical character crops">'
-        '<meta property="og:image" content="https://glyphatlas.org/og-default.png">'
-        '</head></html>'
-    ).encode()
+def test_is_default_og_image_url_matches_generic_homepage_cards_only():
+    assert og.is_default_og_image_url("https://glyphatlas.org/og-image.png")
+    assert og.is_default_og_image_url("https://glyphatlas.org/og-default.png")
+    assert og.is_default_og_image_url("https://glyphatlas.org/og-image.png?v=2")
+    assert og.is_default_og_image_url("https://han.mkpo.li/og.png")
+    assert og.is_default_og_image_url("https://ids.mkpo.li/og/default.png")
+    assert og.is_default_og_image_url("https://rare.glyphatlas.org/en/card/home.png")
+    assert og.is_default_og_image_url("https://rare.glyphatlas.org/zh-Hant/card/home.png")
+    assert not og.is_default_og_image_url(
+        "https://rare.glyphatlas.org/en/R+19F6/card.png?v=2026-12-15T04%3A57%3A57.584Z"
+    )
+    assert not og.is_default_og_image_url("https://glyphatlas.org/zh-Hant/crop/42/card.png")
+    assert not og.is_default_og_image_url("https://ids.mkpo.li/og/%E2%BF%B0%E6%9C%A8%E5%8A%9F.png")
+    assert not og.is_default_og_image_url("https://glyphatlas.org/og.png?char=%E9%BE%8D")
+
+
+def test_fetch_skips_homepage_and_default_images_for_configured_domains(monkeypatch):
+    pages = {
+        "https://glyphatlas.org/zh-Hant": (
+            '<html><head>'
+            '<meta property="og:title" content="Glyph Atlas">'
+            '<meta property="og:description" content="Historical character crops">'
+            '<meta property="og:image" content="https://glyphatlas.org/og-image.png">'
+            '</head></html>'
+        ).encode(),
+        "https://glyphatlas.org/zh-Hant/history": (
+            '<html><head>'
+            '<meta property="og:title" content="History">'
+            '<meta property="og:description" content="Historical character crops">'
+            '<meta property="og:image" content="https://glyphatlas.org/og-image.png">'
+            '</head></html>'
+        ).encode(),
+        "https://rare.glyphatlas.org/en/R+19F6": (
+            '<html><head>'
+            '<meta property="og:title" content="R+19F6">'
+            '<meta property="og:description" content="Rare character record">'
+            '<meta property="og:image" content="https://rare.glyphatlas.org/en/R+19F6/card.png?v=1">'
+            '</head></html>'
+        ).encode(),
+    }
 
     class FakeContent:
+        def __init__(self, body: bytes):
+            self._body = body
+
         async def iter_chunked(self, _size):
-            yield html
+            yield self._body
 
     class FakeResp:
         status = 200
         headers = {"content-type": "text/html; charset=utf-8"}
         charset = "utf-8"
-        content = FakeContent()
+
+        def __init__(self, body: bytes):
+            self.content = FakeContent(body)
 
         async def __aenter__(self):
             return self
@@ -406,8 +443,8 @@ def test_fetch_skips_homepage_image_for_configured_domains(monkeypatch):
             return False
 
     class FakeSession:
-        def get(self, _url, **_kwargs):
-            return FakeResp()
+        def get(self, url, **_kwargs):
+            return FakeResp(pages[url])
 
     async def fake_validate(u, **_kwargs):
         return u
@@ -425,12 +462,25 @@ def test_fetch_skips_homepage_image_for_configured_domains(monkeypatch):
     assert home_card.title == "Glyph Atlas"
     assert home_card.image is None
 
-    sub_card = asyncio.run(
+    # Subpage that only falls back to the generic project default OG image also skips the image
+    history_card = asyncio.run(
         og.fetch(
             FakeSession(),
-            "https://glyphatlas.org/zh-Hant/crop/42",
+            "https://glyphatlas.org/zh-Hant/history",
             skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
         )
     )
-    assert sub_card is not None
-    assert sub_card.image == "https://glyphatlas.org/og-default.png"
+    assert history_card is not None
+    assert history_card.title == "History"
+    assert history_card.image is None
+
+    # Subpage with a unique per-item OG card still keeps its image
+    item_card = asyncio.run(
+        og.fetch(
+            FakeSession(),
+            "https://rare.glyphatlas.org/en/R+19F6",
+            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+        )
+    )
+    assert item_card is not None
+    assert item_card.image == "https://rare.glyphatlas.org/en/R+19F6/card.png?v=1"

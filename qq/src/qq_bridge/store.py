@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS media_progress (
     labels_done INTEGER NOT NULL DEFAULT 0,
     media_sent INTEGER NOT NULL DEFAULT 0,
     done INTEGER NOT NULL DEFAULT 0,
+    sent_mxcs TEXT NOT NULL DEFAULT '[]',
     ts INTEGER NOT NULL
 );
 
@@ -181,6 +182,14 @@ class Store:
         if "size" not in face_cols:
             self.conn.execute(
                 "ALTER TABLE faces ADD COLUMN size INTEGER NOT NULL DEFAULT 0"
+            )
+        progress_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(media_progress)").fetchall()
+        }
+        if "sent_mxcs" not in progress_cols:
+            self.conn.execute(
+                "ALTER TABLE media_progress ADD COLUMN sent_mxcs TEXT NOT NULL DEFAULT '[]'"
             )
         # Bindings moved into the configuration; a state file from the single-room
         # layout keeps its reply map under a table this version never reads.
@@ -408,7 +417,7 @@ class Store:
 
     def media_progress(self, event_id: str) -> sqlite3.Row | None:
         return self.conn.execute(
-            "SELECT labels_sent, labels_done, media_sent, done FROM media_progress WHERE event_id = ?",
+            "SELECT labels_sent, labels_done, media_sent, done, sent_mxcs FROM media_progress WHERE event_id = ?",
             (event_id,),
         ).fetchone()
 
@@ -419,6 +428,8 @@ class Store:
         labels_sent: int | None = None,
         labels_done: bool | None = None,
         media_sent: int | None = None,
+        media_mxc: str | None = None,
+        media_total: int | None = None,
         done: bool | None = None,
     ) -> None:
         if not event_id:
@@ -428,26 +439,51 @@ class Store:
         cur_labels_done = int(row["labels_done"]) if row else 0
         cur_media = int(row["media_sent"]) if row else 0
         cur_done = int(row["done"]) if row else 0
+        cur_mxcs: list[str] = []
+        if row and row["sent_mxcs"]:
+            try:
+                loaded = json.loads(row["sent_mxcs"])
+                if isinstance(loaded, list):
+                    cur_mxcs = [m for m in loaded if isinstance(m, str)]
+            except (TypeError, ValueError):
+                cur_mxcs = []
         if labels_sent is not None:
             cur_labels = max(cur_labels, labels_sent)
         if labels_done is not None:
             cur_labels_done = 1 if labels_done else cur_labels_done
+        if media_mxc:
+            if media_mxc not in cur_mxcs:
+                cur_mxcs.append(media_mxc)
+            cur_media = max(cur_media, len(cur_mxcs))
+            if media_total is not None and len(cur_mxcs) >= media_total:
+                cur_done = 1
         if media_sent is not None:
             cur_media = max(cur_media, media_sent)
         if done is not None:
             cur_done = 1 if done else cur_done
         self.conn.execute(
             """
-            INSERT INTO media_progress(event_id, labels_sent, labels_done, media_sent, done, ts)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT INTO media_progress(
+                event_id, labels_sent, labels_done, media_sent, done, sent_mxcs, ts
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(event_id) DO UPDATE SET
                 labels_sent = excluded.labels_sent,
                 labels_done = excluded.labels_done,
                 media_sent = excluded.media_sent,
                 done = excluded.done,
+                sent_mxcs = excluded.sent_mxcs,
                 ts = excluded.ts
             """,
-            (event_id, cur_labels, cur_labels_done, cur_media, cur_done, int(time.time())),
+            (
+                event_id,
+                cur_labels,
+                cur_labels_done,
+                cur_media,
+                cur_done,
+                json.dumps(cur_mxcs),
+                int(time.time()),
+            ),
         )
 
     # -- edits and redactions -------------------------------------------------

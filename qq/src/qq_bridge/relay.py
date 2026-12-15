@@ -36,7 +36,9 @@ from .formatting import (
     CustomEmoji,
     MentionTarget,
     chunk,
+    extract_bracketed_qq_faces,
     extract_custom_emojis,
+    extract_custom_emojis_with_remainder,
     extract_face_ids,
     extract_forwarded_attachments,
     extract_qq_faces,
@@ -50,6 +52,7 @@ from .formatting import (
     sticker_labels,
     strip_bridge_suffix,
     strip_discord_embed_html,
+    strip_html_code_text,
     strip_leading_mentions,
     strip_reply_fallback,
 )
@@ -162,13 +165,32 @@ EDIT_WINDOW_MS = 86_400_000
 MAX_CUSTOM_EMOJIS = 4
 
 
+def _progress_sent_mxcs(progress: object) -> set[str]:
+    if progress is None:
+        return set()
+    try:
+        raw = progress["sent_mxcs"]
+    except (KeyError, IndexError, TypeError):
+        return set()
+    if not raw:
+        return set()
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(loaded, list):
+        return set()
+    return {m for m in loaded if isinstance(m, str)}
+
+
 def _emoji_media_content(
     emoji: CustomEmoji,
     *,
     reply_to: str | None = None,
     mentions: dict | None = None,
 ) -> dict:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", emoji.shortcode.strip(":")).strip("_") or "emoji"
+    raw_stem = emoji.filename_stem or emoji.shortcode.strip(":")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("_") or "emoji"
     ext = ".gif" if emoji.animated else ".png"
     mimetype = "image/gif" if emoji.animated else "image/png"
     media_content: dict = {
@@ -262,6 +284,17 @@ def _extract_message_emojis(content: dict) -> tuple[str, list[CustomEmoji], bool
         return "", [], False
     html_body, emojis, emoji_only = extract_custom_emojis(formatted)
     return html_body, emojis[:MAX_CUSTOM_EMOJIS], emoji_only
+
+
+def _extract_message_emojis_with_remainder(
+    content: dict,
+) -> tuple[str, str, list[CustomEmoji], bool, bool]:
+    if content.get("format") != "org.matrix.custom.html":
+        return "", "", [], False, False
+    formatted = content.get("formatted_body")
+    if not isinstance(formatted, str) or not formatted:
+        return "", "", [], False, False
+    return extract_custom_emojis_with_remainder(formatted)
 
 
 def _media_caption(content: dict) -> str:
@@ -1032,14 +1065,94 @@ class Relay:
                 return
 
         if msgtype in ("m.text", "m.emote"):
-            html_body, custom_emojis, emoji_only = _extract_message_emojis(content)
+            html_body, non_emoji_text, raw_custom_emojis, emoji_only, had_code_text = (
+                _extract_message_emojis_with_remainder(content)
+            )
+            custom_emojis = raw_custom_emojis[:MAX_CUSTOM_EMOJIS]
+            plain_body = strip_reply_fallback(str(content.get("body", "")))
+            if not emoji_only and not sticker:
+                if raw_custom_emojis:
+                    face_source_text = non_emoji_text
+                else:
+                    formatted_html = (
+                        content.get("formatted_body")
+                        if content.get("format") == "org.matrix.custom.html"
+                        else None
+                    )
+                    if (
+                        isinstance(formatted_html, str)
+                        and ("<code" in formatted_html.lower() or "<pre" in formatted_html.lower())
+                    ):
+                        face_source_text, had_code_text = strip_html_code_text(
+                            formatted_html
+                        )
+                    else:
+                        face_source_text = plain_body
+                bracketed_faces, bracketed_only = extract_bracketed_qq_faces(
+                    face_source_text
+                )
+                if had_code_text:
+                    bracketed_only = False
+                if bracketed_faces:
+                    if bracketed_only and progress is not None and progress["done"]:
+                        log.debug("ignoring an event already carried to QQ: %s", event_id)
+                        return
+                    seen_mxc = {emoji.mxc for emoji in custom_emojis}
+                    resolved_face_emojis: list[CustomEmoji] = []
+                    resolved_count = 0
+                    overflowed = len(raw_custom_emojis) > MAX_CUSTOM_EMOJIS
+                    max_probes = MAX_CUSTOM_EMOJIS + len(seen_mxc)
+                    for probe_index, face in enumerate(bracketed_faces):
+                        if probe_index >= max_probes:
+                            overflowed = True
+                            break
+                        if len(custom_emojis) + len(resolved_face_emojis) >= MAX_CUSTOM_EMOJIS:
+                            # Still allow cached duplicates to count as resolved for emoji_only,
+                            # but do not fetch new network assets past the media cap.
+                            cached = self.store.face_asset(face.face_id)
+                            if cached and cached.mxc in seen_mxc:
+                                resolved_count += 1
+                                continue
+                            overflowed = True
+                            break
+                        try:
+                            asset = await self._face_asset(face.face_id)
+                        except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
+                            log.debug(
+                                "cannot resolve QQ face %s for %s: %s",
+                                face.face_id,
+                                event_id,
+                                exc,
+                            )
+                            continue
+                        if not asset:
+                            continue
+                        resolved_count += 1
+                        if asset.mxc not in seen_mxc:
+                            seen_mxc.add(asset.mxc)
+                            resolved_face_emojis.append(
+                                CustomEmoji(
+                                    mxc=asset.mxc,
+                                    shortcode=face.label,
+                                    animated=(asset.mimetype == "image/gif"),
+                                    filename_stem=f"qq-face-{face.face_id}",
+                                )
+                            )
+                    if resolved_count:
+                        custom_emojis = [*custom_emojis, *resolved_face_emojis]
+                        if (
+                            bracketed_only
+                            and not overflowed
+                            and resolved_count == len(bracketed_faces)
+                        ):
+                            emoji_only = True
             if emoji_only:
                 if progress is not None and progress["done"]:
                     log.debug("ignoring an event already carried to QQ: %s", event_id)
                     return
                 if progress is not None:
                     media_sent = int(progress["media_sent"])
-                    labels_done = bool(progress["labels_done"])
+                    labels_done = bool(progress["labels_done"]) or sent > media_sent
                     labels_sent = int(progress["labels_sent"])
                 elif sent:
                     media_sent = max(0, sent - 1)
@@ -1049,6 +1162,7 @@ class Relay:
                     media_sent = 0
                     labels_done = False
                     labels_sent = 0
+                sent_mxcs = _progress_sent_mxcs(progress)
                 reply_to = self._reply_event_id(content)
                 mentions = (
                     content.get("m.mentions")
@@ -1057,7 +1171,10 @@ class Relay:
                 )
                 total = len(custom_emojis)
                 for index, emoji in enumerate(custom_emojis):
-                    if index < media_sent:
+                    if sent_mxcs:
+                        if emoji.mxc in sent_mxcs:
+                            continue
+                    elif index < media_sent:
                         continue
                     if index == 0:
                         self._enqueue_media(
@@ -1105,11 +1222,7 @@ class Relay:
                             }
                         )
                 return
-            body = (
-                html_body
-                if custom_emojis
-                else strip_reply_fallback(str(content.get("body", "")))
-            )
+            body = html_body if raw_custom_emojis else plain_body
             if not body.strip():
                 return
             links = twitter.find(body) if self.cfg.twitter else []
@@ -1208,8 +1321,12 @@ class Relay:
                     }
                 )
             total = len(custom_emojis)
+            sent_mxcs = _progress_sent_mxcs(progress)
             for index, emoji in enumerate(custom_emojis):
-                if index < media_sent:
+                if sent_mxcs:
+                    if emoji.mxc in sent_mxcs:
+                        continue
+                elif index < media_sent:
                     continue
                 self._enqueue_media(
                     {
@@ -2237,14 +2354,26 @@ class Relay:
         event_id = job.get("event_id") or ""
         media_index = int(job.get("media_index") or 0)
         media_total = int(job.get("media_total") or 1)
+        media_mxc = (
+            job["content"].get("url")
+            if job.get("custom_emoji") and isinstance(job.get("content"), dict)
+            else None
+        )
 
         def mark_media_done() -> None:
             if event_id:
-                self.store.note_media_progress(
-                    event_id,
-                    media_sent=media_index + 1,
-                    done=(media_index + 1 >= media_total),
-                )
+                if isinstance(media_mxc, str) and media_mxc:
+                    self.store.note_media_progress(
+                        event_id,
+                        media_mxc=media_mxc,
+                        media_total=media_total,
+                    )
+                else:
+                    self.store.note_media_progress(
+                        event_id,
+                        media_sent=media_index + 1,
+                        done=(media_index + 1 >= media_total),
+                    )
 
         reference = job.get("reference")
         reply_to: str | None = None
@@ -3825,7 +3954,7 @@ class Relay:
                 mxc = await self.matrix.upload(
                     upload_data, mimetype, filename, self.bot_mxid
                 )
-            except MatrixError as exc:
+            except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
                 log.debug("cannot upload QQ face %s: %s", face_id, exc)
                 return None
             size = len(upload_data)

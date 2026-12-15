@@ -12,7 +12,13 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
+from .faces import lookup_qq_face
+
 SPACE_RE = re.compile(r"[ \t]*")
+BRACKETED_FACE_RE = re.compile(r"(?<!\[)(?<!\\)\[([^\[\]\n]{1,16})\](?!\]|\()")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 FACE_RE = re.compile(r'<faceType=(\d+),faceId="([^"]*)"?,ext="([^"]*)"\s*/?>')
 TOKEN_RE = re.compile(
     r'<faceType=(?P<ftype>\d+),faceId="(?P<face_id>[^"]*)"?,ext="(?P<ext>[^"]*)"\s*/?>'
@@ -128,6 +134,139 @@ def extract_qq_faces(
     if text[position:].strip():
         has_non_face = True
     return faces, bool(faces) and not has_non_face
+
+
+def _append_inline_code_spans(
+    text: str, seg_start: int, seg_end: int, spans: list[tuple[int, int]]
+) -> None:
+    """Append sorted, non-overlapping inline backtick code spans in `text[seg_start:seg_end]`."""
+    if "`" not in text[seg_start:seg_end]:
+        return
+    # CommonMark inline code spans cannot cross blank lines.
+    para_start = seg_start
+    for blank in _BLANK_LINE_RE.finditer(text, seg_start, seg_end):
+        _append_paragraph_code_spans(text, para_start, blank.start(), spans)
+        para_start = blank.end()
+    _append_paragraph_code_spans(text, para_start, seg_end, spans)
+
+
+def _append_paragraph_code_spans(
+    text: str, start: int, end: int, spans: list[tuple[int, int]]
+) -> None:
+    if "`" not in text[start:end]:
+        return
+    runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(text, start, end)]
+    if len(runs) < 2:
+        return
+    by_len: dict[int, list[int]] = {}
+    for idx, (r_start, r_end) in enumerate(runs):
+        by_len.setdefault(r_end - r_start, []).append(idx)
+    pos_by_len: dict[int, int] = {length: 0 for length in by_len}
+    idx = 0
+    while idx < len(runs):
+        r_start, r_end = runs[idx]
+        length = r_end - r_start
+        indices = by_len[length]
+        pos = pos_by_len[length]
+        while pos < len(indices) and indices[pos] <= idx:
+            pos += 1
+        pos_by_len[length] = pos
+        if pos < len(indices):
+            close_idx = indices[pos]
+            spans.append((r_start, runs[close_idx][1]))
+            idx = close_idx + 1
+        else:
+            idx += 1
+
+
+def _markdown_code_spans(text: str) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping `(start, end)` ranges of Markdown fenced blocks and inline code."""
+    if "`" not in text and "~" not in text:
+        return []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    seg_start = 0
+    length = len(text)
+    while pos < length:
+        nl = text.find("\n", pos)
+        line_end = length if nl == -1 else nl
+        next_pos = length if nl == -1 else nl + 1
+        line = text[pos:line_end].rstrip("\r")
+        opener = _FENCE_OPEN_RE.match(line)
+        if opener is not None:
+            fence = opener.group(1)
+            info = opener.group(2)
+            fence_char = fence[0]
+            fence_len = len(fence)
+            # CommonMark: backtick fence info strings cannot contain backticks.
+            if fence_char != "`" or "`" not in info:
+                if seg_start < pos:
+                    _append_inline_code_spans(text, seg_start, pos, spans)
+                block_start = pos
+                scan = next_pos
+                block_end = length
+                while scan < length:
+                    c_nl = text.find("\n", scan)
+                    c_end = length if c_nl == -1 else c_nl
+                    c_next = length if c_nl == -1 else c_nl + 1
+                    c_line = text[scan:c_end].rstrip("\r")
+                    stripped = c_line.lstrip(" ")
+                    indent = len(c_line) - len(stripped)
+                    if indent <= 3 and stripped.startswith(fence_char * fence_len):
+                        rest = stripped.lstrip(fence_char)
+                        if not rest.strip(" \t"):
+                            block_end = c_next
+                            scan = c_next
+                            break
+                    scan = c_next
+                spans.append((block_start, block_end))
+                pos = scan
+                seg_start = scan
+                continue
+        pos = next_pos
+    if seg_start < length:
+        _append_inline_code_spans(text, seg_start, length, spans)
+    return spans
+
+
+def extract_bracketed_qq_faces(text: str) -> tuple[list[QQFace], bool]:
+    """Extract unique known QQ faces written as `[name]` and whether the text contains only them.
+
+    Unknown bracketed tokens such as `[图片]` or `[1]`, Markdown links `[OK](url)`,
+    escaped brackets `\\[微笑]`, double-bracketed syntax `[[微笑]]`, and inline/fenced
+    code spans are treated as ordinary non-face text.
+    """
+    if not text or "[" not in text:
+        return [], False
+    code_spans = _markdown_code_spans(text)
+    faces: list[QQFace] = []
+    seen: set[int] = set()
+    has_non_face = False
+    position = 0
+    span_idx = 0
+    span_count = len(code_spans)
+    for match in BRACKETED_FACE_RE.finditer(text):
+        m_start = match.start()
+        m_end = match.end()
+        while span_idx < span_count and code_spans[span_idx][1] <= m_start:
+            span_idx += 1
+        if span_idx < span_count and code_spans[span_idx][0] < m_end:
+            continue
+        found = lookup_qq_face(match.group(1))
+        if found is None:
+            continue
+        if text[position : m_start].strip():
+            has_non_face = True
+        face_id, canonical = found
+        if face_id not in seen:
+            seen.add(face_id)
+            faces.append(QQFace(face_id, f"[{canonical}]"))
+        position = m_end
+    if not faces:
+        return [], False
+    if text[position:].strip():
+        has_non_face = True
+    return faces, not has_non_face
 
 
 def extract_face_ids(content: str) -> list[int]:
@@ -1043,6 +1182,7 @@ class CustomEmoji:
     mxc: str
     shortcode: str
     animated: bool = False
+    filename_stem: str = ""
 
 
 _BLOCK_TAGS = frozenset(
@@ -1055,9 +1195,11 @@ class _EmoticonHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.non_emoji_parts: list[str] = []
+        self.face_scan_parts: list[str] = []
         self.emojis: list[CustomEmoji] = []
         self._seen_mxc: set[str] = set()
         self._mx_reply_depth = 0
+        self._code_depth = 0
         self._link_stack: list[tuple[str, int]] = []
         self._last_emoji_alt: str | None = None
 
@@ -1066,6 +1208,8 @@ class _EmoticonHTMLParser(HTMLParser):
             self.parts.append("\n")
         if self.non_emoji_parts and not self.non_emoji_parts[-1].endswith("\n"):
             self.non_emoji_parts.append("\n")
+        if self.face_scan_parts and not self.face_scan_parts[-1].endswith("\n"):
+            self.face_scan_parts.append("\n")
         self._last_emoji_alt = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -1075,10 +1219,15 @@ class _EmoticonHTMLParser(HTMLParser):
             return
         if self._mx_reply_depth:
             return
+        if tag in ("code", "pre"):
+            self._code_depth += 1
+            if self.face_scan_parts and not self.face_scan_parts[-1].endswith("\n"):
+                self.face_scan_parts.append("\n")
         attr_map = {k.lower(): v for k, v in attrs}
         if tag == "br":
             self.parts.append("\n")
             self.non_emoji_parts.append("\n")
+            self.face_scan_parts.append("\n")
             self._last_emoji_alt = None
             return
         if tag in _BLOCK_TAGS:
@@ -1098,6 +1247,7 @@ class _EmoticonHTMLParser(HTMLParser):
         if tag == "br":
             self.parts.append("\n")
             self.non_emoji_parts.append("\n")
+            self.face_scan_parts.append("\n")
             self._last_emoji_alt = None
             return
         if tag == "img":
@@ -1110,6 +1260,10 @@ class _EmoticonHTMLParser(HTMLParser):
             return
         if self._mx_reply_depth:
             return
+        if tag in ("code", "pre"):
+            self._code_depth = max(0, self._code_depth - 1)
+            if self.face_scan_parts and not self.face_scan_parts[-1].endswith("\n"):
+                self.face_scan_parts.append("\n")
         if tag == "a" and self._link_stack:
             href, start_index = self._link_stack.pop()
             if href.startswith(("http://", "https://")):
@@ -1122,6 +1276,8 @@ class _EmoticonHTMLParser(HTMLParser):
                         suffix = f" ({href})"
                         self.parts.append(suffix)
                         self.non_emoji_parts.append(suffix)
+                        if not self._code_depth:
+                            self.face_scan_parts.append(suffix)
             self._last_emoji_alt = None
         elif tag in _BLOCK_TAGS:
             self._append_break()
@@ -1137,6 +1293,8 @@ class _EmoticonHTMLParser(HTMLParser):
         if text:
             self.parts.append(text)
             self.non_emoji_parts.append(text)
+            if not self._code_depth:
+                self.face_scan_parts.append(text)
 
     def _handle_img(self, attrs: dict[str, str | None]) -> None:
         src = (attrs.get("src") or "").strip()
@@ -1150,12 +1308,51 @@ class _EmoticonHTMLParser(HTMLParser):
                     CustomEmoji(mxc=src, shortcode=alt, animated=animated)
                 )
             self.parts.append(alt)
+            # Keep a separator so adjacent fragments around an emoticon cannot merge into `[face]`.
+            self.non_emoji_parts.append("\n")
+            self.face_scan_parts.append("\n")
             self._last_emoji_alt = alt
             return
         if alt:
             self.parts.append(alt)
             self.non_emoji_parts.append(alt)
+            if not self._code_depth:
+                self.face_scan_parts.append(alt)
             self._last_emoji_alt = None
+
+
+def strip_html_code_text(formatted_body: str) -> tuple[str, bool]:
+    """Return `(non_code_text, had_code_text)` for Matrix HTML outside `<mx-reply>`."""
+    if not formatted_body:
+        return "", False
+    parser = _EmoticonHTMLParser()
+    parser.feed(formatted_body)
+    parser.close()
+    non_emoji = "".join(parser.non_emoji_parts).strip()
+    face_scan = "".join(parser.face_scan_parts).strip()
+    return face_scan, face_scan != non_emoji
+
+
+def extract_custom_emojis_with_remainder(
+    formatted_body: str,
+) -> tuple[str, str, list[CustomEmoji], bool, bool]:
+    """Extract Matrix custom emoticons (`<img data-mx-emoticon>`) from HTML.
+
+    Returns `(plain_text, face_scan_text, unique_emojis, emoji_only, had_code_text)`
+    while ignoring `<mx-reply>` fallback blocks and empty-alt decorative icons such as
+    Discord embed author avatars.
+    """
+    if not formatted_body or "data-mx-emoticon" not in formatted_body.lower():
+        return "", "", [], False, False
+    parser = _EmoticonHTMLParser()
+    parser.feed(formatted_body)
+    parser.close()
+    if not parser.emojis:
+        return "", "", [], False, False
+    text = re.sub(r"\n{3,}", "\n\n", "".join(parser.parts)).strip()
+    non_emoji = "".join(parser.non_emoji_parts).strip()
+    face_scan = "".join(parser.face_scan_parts).strip()
+    return text, face_scan, parser.emojis, not non_emoji, face_scan != non_emoji
 
 
 def extract_custom_emojis(formatted_body: str) -> tuple[str, list[CustomEmoji], bool]:
@@ -1165,16 +1362,8 @@ def extract_custom_emojis(formatted_body: str) -> tuple[str, list[CustomEmoji], 
     fallback blocks and empty-alt decorative icons such as Discord embed author
     avatars.
     """
-    if not formatted_body or "data-mx-emoticon" not in formatted_body.lower():
-        return "", [], False
-    parser = _EmoticonHTMLParser()
-    parser.feed(formatted_body)
-    parser.close()
-    if not parser.emojis:
-        return "", [], False
-    text = re.sub(r"\n{3,}", "\n\n", "".join(parser.parts)).strip()
-    non_emoji = "".join(parser.non_emoji_parts).strip()
-    return text, parser.emojis, not non_emoji
+    text, _, emojis, emoji_only, _ = extract_custom_emojis_with_remainder(formatted_body)
+    return text, emojis, emoji_only
 
 
 class _DiscordEmbedStripper(HTMLParser):

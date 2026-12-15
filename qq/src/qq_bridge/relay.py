@@ -165,6 +165,24 @@ EDIT_WINDOW_MS = 86_400_000
 MAX_CUSTOM_EMOJIS = 4
 
 
+def _progress_sent_mxcs(progress: object) -> set[str]:
+    if progress is None:
+        return set()
+    try:
+        raw = progress["sent_mxcs"]
+    except (KeyError, IndexError, TypeError):
+        return set()
+    if not raw:
+        return set()
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(loaded, list):
+        return set()
+    return {m for m in loaded if isinstance(m, str)}
+
+
 def _emoji_media_content(
     emoji: CustomEmoji,
     *,
@@ -1097,7 +1115,16 @@ class Relay:
                                 continue
                             overflowed = True
                             break
-                        asset = await self._face_asset(face.face_id)
+                        try:
+                            asset = await self._face_asset(face.face_id)
+                        except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
+                            log.debug(
+                                "cannot resolve QQ face %s for %s: %s",
+                                face.face_id,
+                                event_id,
+                                exc,
+                            )
+                            continue
                         if not asset:
                             continue
                         resolved_count += 1
@@ -1125,7 +1152,7 @@ class Relay:
                     return
                 if progress is not None:
                     media_sent = int(progress["media_sent"])
-                    labels_done = bool(progress["labels_done"])
+                    labels_done = bool(progress["labels_done"]) or sent > media_sent
                     labels_sent = int(progress["labels_sent"])
                 elif sent:
                     media_sent = max(0, sent - 1)
@@ -1135,6 +1162,7 @@ class Relay:
                     media_sent = 0
                     labels_done = False
                     labels_sent = 0
+                sent_mxcs = _progress_sent_mxcs(progress)
                 reply_to = self._reply_event_id(content)
                 mentions = (
                     content.get("m.mentions")
@@ -1143,7 +1171,10 @@ class Relay:
                 )
                 total = len(custom_emojis)
                 for index, emoji in enumerate(custom_emojis):
-                    if index < media_sent:
+                    if sent_mxcs:
+                        if emoji.mxc in sent_mxcs:
+                            continue
+                    elif index < media_sent:
                         continue
                     if index == 0:
                         self._enqueue_media(
@@ -1290,8 +1321,12 @@ class Relay:
                     }
                 )
             total = len(custom_emojis)
+            sent_mxcs = _progress_sent_mxcs(progress)
             for index, emoji in enumerate(custom_emojis):
-                if index < media_sent:
+                if sent_mxcs:
+                    if emoji.mxc in sent_mxcs:
+                        continue
+                elif index < media_sent:
                     continue
                 self._enqueue_media(
                     {
@@ -2319,14 +2354,26 @@ class Relay:
         event_id = job.get("event_id") or ""
         media_index = int(job.get("media_index") or 0)
         media_total = int(job.get("media_total") or 1)
+        media_mxc = (
+            job["content"].get("url")
+            if job.get("custom_emoji") and isinstance(job.get("content"), dict)
+            else None
+        )
 
         def mark_media_done() -> None:
             if event_id:
-                self.store.note_media_progress(
-                    event_id,
-                    media_sent=media_index + 1,
-                    done=(media_index + 1 >= media_total),
-                )
+                if isinstance(media_mxc, str) and media_mxc:
+                    self.store.note_media_progress(
+                        event_id,
+                        media_mxc=media_mxc,
+                        media_total=media_total,
+                    )
+                else:
+                    self.store.note_media_progress(
+                        event_id,
+                        media_sent=media_index + 1,
+                        done=(media_index + 1 >= media_total),
+                    )
 
         reference = job.get("reference")
         reply_to: str | None = None
@@ -3907,7 +3954,7 @@ class Relay:
                 mxc = await self.matrix.upload(
                     upload_data, mimetype, filename, self.bot_mxid
                 )
-            except MatrixError as exc:
+            except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
                 log.debug("cannot upload QQ face %s: %s", face_id, exc)
                 return None
             size = len(upload_data)

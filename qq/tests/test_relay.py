@@ -8006,3 +8006,103 @@ def test_bracketed_qq_face_dedupes_before_cap_with_custom_emojis(tmp_path):
         "qq-face-9.gif",
     ]
     store.close()
+
+
+def test_bracketed_qq_face_upload_transport_error_preserves_text(tmp_path):
+    import aiohttp
+
+    for exc in (aiohttp.ClientConnectionError("reset"), TimeoutError("upload timed out")):
+        qq = FakeQQ()
+        relay, store = make_relay(tmp_path / type(exc).__name__, qq)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 120
+
+        class _FakeResp:
+            status = 200
+            headers = {"content-type": "image/png"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def read(self):
+                return png_bytes
+
+        class _FakeSession:
+            def get(self, url, timeout=None):
+                return _FakeResp()
+
+        async def fail_upload(data, mimetype, filename, user_id):
+            raise exc
+
+        relay.matrix.session = _FakeSession()
+        relay.matrix.upload = fail_upload
+
+        ev = text_event(body="hello [微笑]", sender="@discord_42:example.org")
+        seq = store.accept_transaction(f"t-upload-{type(exc).__name__}", [ev])[0]
+        relay.incoming.put_nowait((seq, ev))
+        asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+        assert qq.order == [("text", "[D] Alice: hello [微笑]", None)]
+        assert qq.media == []
+        store.close()
+
+
+def test_bracketed_qq_face_retry_tracks_delivered_mxc_without_duplicates(tmp_path):
+    from qq_bridge.qq import QQError
+    from qq_bridge.store import FaceAsset
+
+    qq = FakeQQ()
+    uploaded = []
+    fail_once = {"laugh": True}
+
+    async def scripted_upload(group, data, filename, file_type):
+        if filename == "qq-face-20.gif" and fail_once["laugh"]:
+            fail_once["laugh"] = False
+            raise QQError(500, 50000, "temporary error", "trace-1")
+        uploaded.append(filename)
+        return f"FILE-{filename}"
+
+    qq.upload_group_media = scripted_upload
+    relay, store = make_relay(tmp_path, qq)
+    assets = {
+        14: FaceAsset("mxc://example.org/face14", "image/gif", 128, 128, 1000),
+        9: FaceAsset("mxc://example.org/face9", "image/gif", 128, 128, 1000),
+        20: FaceAsset("mxc://example.org/face20", "image/gif", 128, 128, 1000),
+    }
+    smile_available = {"ready": False}
+
+    async def scripted_face_asset(face_id: int):
+        if face_id == 14 and not smile_available["ready"]:
+            return None
+        return assets.get(face_id)
+
+    relay._face_asset = scripted_face_asset
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    relay.matrix.download = lambda url, max_bytes=None: _async(gif_bytes)
+
+    ev = {
+        **text_event(body="hi [微笑][大哭][偷笑]", sender="@discord_42:example.org"),
+        "event_id": "$retry-faces",
+    }
+    seq = store.accept_transaction("t-retry-faces", [ev])[0]
+    relay.incoming.put_nowait((seq, ev))
+    # Attempt 1: smile misses, text + cry send, laugh fails transiently and keeps pending.
+    asyncio.run(_run_media_loops(relay, lambda: len(uploaded) == 1 and not fail_once["laugh"]))
+    assert uploaded == ["qq-face-9.gif"]
+    progress = store.media_progress("$retry-faces")
+    assert progress is not None
+    assert not progress["done"]
+
+    # Attempt 2: smile now resolves; retry must send only smile and laugh, never cry again.
+    smile_available["ready"] = True
+    relay._claimed.discard(seq)
+    relay._outstanding.pop(seq, None)
+    relay._keep.discard(seq)
+    relay.incoming.put_nowait((seq, ev))
+    asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
+    assert uploaded == ["qq-face-9.gif", "qq-face-14.gif", "qq-face-20.gif"]
+    text_items = [item for item in qq.order if item[0] == "text"]
+    assert text_items == [("text", "[D] Alice: hi [微笑][大哭][偷笑]", None)]
+    assert store.media_progress("$retry-faces")["done"] == 1
+    store.close()

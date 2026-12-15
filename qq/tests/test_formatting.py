@@ -868,8 +868,20 @@ def test_extract_bracketed_qq_faces_mixed_and_unknown_safe():
     assert extract_bracketed_qq_faces(r"\[微笑]") == ([], False)
     assert extract_bracketed_qq_faces("`[微笑]`") == ([], False)
     assert extract_bracketed_qq_faces("```\n[微笑]\n```") == ([], False)
+    assert extract_bracketed_qq_faces("~~~\n[微笑]\n~~~") == ([], False)
+    assert extract_bracketed_qq_faces("````\n```\n[微笑]\n```\n````") == ([], False)
+    assert extract_bracketed_qq_faces("`` `[微笑]` ``") == ([], False)
+    assert extract_bracketed_qq_faces("~~~\n[微笑]\n```\n[大哭]") == ([], False)
+    assert extract_bracketed_qq_faces("`unclosed [微笑]") == (
+        [QQFace(14, "[微笑]")],
+        False,
+    )
     assert extract_bracketed_qq_faces("`[微笑]` [斜眼笑]") == (
         [QQFace(178, "[斜眼笑]")],
+        False,
+    )
+    assert extract_bracketed_qq_faces("`x` [微笑] " * 4000) == (
+        [QQFace(14, "[微笑]")],
         False,
     )
     assert extract_bracketed_qq_faces("[斜眼笑") == ([], False)

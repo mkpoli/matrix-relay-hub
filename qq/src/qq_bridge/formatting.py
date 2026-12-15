@@ -16,7 +16,9 @@ from .faces import lookup_qq_face
 
 SPACE_RE = re.compile(r"[ \t]*")
 BRACKETED_FACE_RE = re.compile(r"(?<!\[)(?<!\\)\[([^\[\]\n]{1,16})\](?!\]|\()")
-_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 FACE_RE = re.compile(r'<faceType=(\d+),faceId="([^"]*)"?,ext="([^"]*)"\s*/?>')
 TOKEN_RE = re.compile(
     r'<faceType=(?P<ftype>\d+),faceId="(?P<face_id>[^"]*)"?,ext="(?P<ext>[^"]*)"\s*/?>'
@@ -134,6 +136,99 @@ def extract_qq_faces(
     return faces, bool(faces) and not has_non_face
 
 
+def _append_inline_code_spans(
+    text: str, seg_start: int, seg_end: int, spans: list[tuple[int, int]]
+) -> None:
+    """Append sorted, non-overlapping inline backtick code spans in `text[seg_start:seg_end]`."""
+    if "`" not in text[seg_start:seg_end]:
+        return
+    # CommonMark inline code spans cannot cross blank lines.
+    para_start = seg_start
+    for blank in _BLANK_LINE_RE.finditer(text, seg_start, seg_end):
+        _append_paragraph_code_spans(text, para_start, blank.start(), spans)
+        para_start = blank.end()
+    _append_paragraph_code_spans(text, para_start, seg_end, spans)
+
+
+def _append_paragraph_code_spans(
+    text: str, start: int, end: int, spans: list[tuple[int, int]]
+) -> None:
+    if "`" not in text[start:end]:
+        return
+    runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(text, start, end)]
+    if len(runs) < 2:
+        return
+    by_len: dict[int, list[int]] = {}
+    for idx, (r_start, r_end) in enumerate(runs):
+        by_len.setdefault(r_end - r_start, []).append(idx)
+    pos_by_len: dict[int, int] = {length: 0 for length in by_len}
+    idx = 0
+    while idx < len(runs):
+        r_start, r_end = runs[idx]
+        length = r_end - r_start
+        indices = by_len[length]
+        pos = pos_by_len[length]
+        while pos < len(indices) and indices[pos] <= idx:
+            pos += 1
+        pos_by_len[length] = pos
+        if pos < len(indices):
+            close_idx = indices[pos]
+            spans.append((r_start, runs[close_idx][1]))
+            idx = close_idx + 1
+        else:
+            idx += 1
+
+
+def _markdown_code_spans(text: str) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping `(start, end)` ranges of Markdown fenced blocks and inline code."""
+    if "`" not in text and "~" not in text:
+        return []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    seg_start = 0
+    length = len(text)
+    while pos < length:
+        nl = text.find("\n", pos)
+        line_end = length if nl == -1 else nl
+        next_pos = length if nl == -1 else nl + 1
+        line = text[pos:line_end].rstrip("\r")
+        opener = _FENCE_OPEN_RE.match(line)
+        if opener is not None:
+            fence = opener.group(1)
+            info = opener.group(2)
+            fence_char = fence[0]
+            fence_len = len(fence)
+            # CommonMark: backtick fence info strings cannot contain backticks.
+            if fence_char != "`" or "`" not in info:
+                if seg_start < pos:
+                    _append_inline_code_spans(text, seg_start, pos, spans)
+                block_start = pos
+                scan = next_pos
+                block_end = length
+                while scan < length:
+                    c_nl = text.find("\n", scan)
+                    c_end = length if c_nl == -1 else c_nl
+                    c_next = length if c_nl == -1 else c_nl + 1
+                    c_line = text[scan:c_end].rstrip("\r")
+                    stripped = c_line.lstrip(" ")
+                    indent = len(c_line) - len(stripped)
+                    if indent <= 3 and stripped.startswith(fence_char * fence_len):
+                        rest = stripped.lstrip(fence_char)
+                        if not rest.strip(" \t"):
+                            block_end = c_next
+                            scan = c_next
+                            break
+                    scan = c_next
+                spans.append((block_start, block_end))
+                pos = scan
+                seg_start = scan
+                continue
+        pos = next_pos
+    if seg_start < length:
+        _append_inline_code_spans(text, seg_start, length, spans)
+    return spans
+
+
 def extract_bracketed_qq_faces(text: str) -> tuple[list[QQFace], bool]:
     """Extract unique known QQ faces written as `[name]` and whether the text contains only them.
 
@@ -143,30 +238,30 @@ def extract_bracketed_qq_faces(text: str) -> tuple[list[QQFace], bool]:
     """
     if not text or "[" not in text:
         return [], False
-    code_spans = (
-        [(m.start(), m.end()) for m in _CODE_SPAN_RE.finditer(text)]
-        if "`" in text
-        else []
-    )
+    code_spans = _markdown_code_spans(text)
     faces: list[QQFace] = []
     seen: set[int] = set()
     has_non_face = False
     position = 0
+    span_idx = 0
+    span_count = len(code_spans)
     for match in BRACKETED_FACE_RE.finditer(text):
-        if code_spans and any(
-            start < match.end() and match.start() < end for start, end in code_spans
-        ):
+        m_start = match.start()
+        m_end = match.end()
+        while span_idx < span_count and code_spans[span_idx][1] <= m_start:
+            span_idx += 1
+        if span_idx < span_count and code_spans[span_idx][0] < m_end:
             continue
         found = lookup_qq_face(match.group(1))
         if found is None:
             continue
-        if text[position : match.start()].strip():
+        if text[position : m_start].strip():
             has_non_face = True
         face_id, canonical = found
         if face_id not in seen:
             seen.add(face_id)
             faces.append(QQFace(face_id, f"[{canonical}]"))
-        position = match.end()
+        position = m_end
     if not faces:
         return [], False
     if text[position:].strip():

@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from qq_bridge.config import Config, MatrixConfig, OGConfig, QQConfig, RoomConfig
 from qq_bridge.formatting import chunk
 from qq_bridge.qq import QQError
@@ -8256,4 +8258,74 @@ def test_persona_echo_matches_when_qq_omits_echo_content(tmp_path) -> None:
     asyncio.run(go())
     assert len(relay.matrix.sent) == 1
     assert relay.matrix.sent[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$fish-text-1"}}
+    store.close()
+
+
+def persona_echo(qq_id: str, ref: str, content: str, **author) -> dict:
+    return {
+        "id": qq_id,
+        "group_openid": "G",
+        "author": {"username": "大肥魚", **author},
+        "content": content,
+        "message_scene": {"ext": [f"msg_idx={ref}"]},
+    }
+
+
+def persona_relay(tmp_path):
+    persona_qq = FakeQQ()
+    persona_qq.bot_username = "大肥魚"
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    relay._persona_clients = {"fish": persona_qq}
+    return relay, store
+
+
+@pytest.mark.parametrize(
+    "author", [{"member_openid": "FISH", "bot": True}, {"bot": True}, {}]
+)
+def test_persona_echo_is_indexed_before_bot_messages_are_dropped(tmp_path, author) -> None:
+    relay, store = persona_relay(tmp_path)
+    relay._record_persona_sent("博文里只提到这几处", ROOM, "$fish")
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE", persona_echo("Q1", "REF1", "博文里只提到这几处", **author)
+        )
+    )
+    assert store.ref_target("G", "REF1") == (ROOM, "$fish")
+    assert "" not in relay._persona_member_openids
+    assert relay.matrix.sent == []
+    store.close()
+
+
+def test_messages_from_other_bots_stay_dropped(tmp_path) -> None:
+    relay, store = persona_relay(tmp_path)
+    event = persona_echo("Q1", "REF1", "hi", member_openid="OTHER", bot=True)
+    event["author"]["username"] = "Other bot"
+    asyncio.run(relay.on_qq_event("GROUP_MESSAGE_CREATE", event))
+    assert relay.matrix.sent == []
+    assert relay._recent_persona_echoes == []
+    store.close()
+
+
+def test_redelivered_persona_echo_keeps_its_first_target(tmp_path) -> None:
+    relay, store = persona_relay(tmp_path)
+    relay._record_persona_sent("first", ROOM, "$first")
+    relay._record_persona_sent("second", ROOM, "$second")
+    for _ in range(2):
+        relay._record_persona_echo("", "G", "Q1", "REF1")
+    assert store.ref_target("G", "REF1") == (ROOM, "$first")
+    relay._record_persona_echo("", "G", "Q2", "REF2")
+    assert store.ref_target("G", "REF2") == (ROOM, "$second")
+    for _ in range(2):
+        relay._record_persona_echo("", "G", "Q3", "REF3")
+    assert len(relay._recent_persona_echoes) == 1
+    store.close()
+
+
+def test_empty_persona_echo_prefers_the_media_send(tmp_path) -> None:
+    relay, store = persona_relay(tmp_path)
+    relay._record_persona_sent("caption", ROOM, "$text")
+    relay._record_persona_sent("", ROOM, "$media")
+    relay._record_persona_echo("", "G", "Q1", "REF1")
+    assert store.ref_target("G", "REF1") == (ROOM, "$media")
     store.close()

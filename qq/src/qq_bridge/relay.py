@@ -665,93 +665,77 @@ class Relay:
             return True
         return False
 
+    @classmethod
+    def _match_persona_text(
+        cls, text: str, candidates: list[tuple[str, float]], *, text_is_echo: bool
+    ) -> int | None:
+        """Index of the `(text, age)` candidate that pairs with `text`, oldest first.
+
+        An echo without content may stand for a text send, so it falls back to the oldest
+        counterpart from the last 10 seconds once no candidate matches on text.
+        """
+        for idx, (other, _age) in enumerate(candidates):
+            if cls._persona_echo_matches(text, other):
+                return idx
+        for idx, (other, age) in enumerate(candidates):
+            echo, sent = (text, other) if text_is_echo else (other, text)
+            if sent and not echo and age <= 10.0:
+                return idx
+        recent = [idx for idx, (other, age) in enumerate(candidates) if text and other and age <= 5.0]
+        return recent[0] if len(recent) == 1 else None
+
+    def _prune_persona_pending(self, now: float) -> None:
+        self._recent_persona_sent = [e for e in self._recent_persona_sent if now - e[3] <= 15.0]
+        self._recent_persona_echoes = [e for e in self._recent_persona_echoes if now - e[4] <= 15.0]
+
     def _record_persona_sent(self, norm_text: str, room_id: str, event_id: str) -> None:
-        now_p = time.monotonic()
-        self._recent_persona_sent = [
-            e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
-        ]
-        self._recent_persona_echoes = [
-            e for e in self._recent_persona_echoes if now_p - e[4] <= 15.0
-        ]
-        matched_idx: int | None = None
-        if norm_text:
-            for idx_e, (e_norm, _e_group, _e_qq, _e_ref, _e_ts) in enumerate(self._recent_persona_echoes):
-                if e_norm and self._persona_echo_matches(norm_text, e_norm):
-                    matched_idx = idx_e
-                    break
-        if matched_idx is None:
-            # QQ may omit content ("") on bot-to-bot GROUP_MESSAGE_CREATE echoes (or media echoes);
-            # match the oldest recent echo within 10s in FIFO order.
-            empty_candidates = [
-                idx_e
-                for idx_e, (e_norm, _e_group, _e_qq, _e_ref, e_ts) in enumerate(self._recent_persona_echoes)
-                if (not e_norm or not norm_text) and now_p - e_ts <= 10.0
-            ]
-            if empty_candidates:
-                matched_idx = empty_candidates[0]
-        if matched_idx is None:
-            recent = [
-                idx_e
-                for idx_e, (_e_norm, _e_group, _e_qq, _e_ref, e_ts) in enumerate(self._recent_persona_echoes)
-                if now_p - e_ts <= 5.0
-            ]
-            if len(recent) == 1:
-                matched_idx = recent[0]
-        if matched_idx is not None:
-            e_norm, e_group, e_qq, e_ref, _ = self._recent_persona_echoes.pop(matched_idx)
-            self.store.add_message(e_qq or e_ref or "", e_group, room_id, event_id, e_ref, "matrix")
-            log.info(
-                "persona echo indexed (send matched buffered echo): group=%s event=%s has_ref=%s echo_len=%d",
-                e_group, event_id, bool(e_ref), len(e_norm),
-            )
+        now = time.monotonic()
+        self._prune_persona_pending(now)
+        matched = self._match_persona_text(
+            norm_text,
+            [(e[0], now - e[4]) for e in self._recent_persona_echoes],
+            text_is_echo=False,
+        )
+        if matched is None:
+            self._recent_persona_sent.append((norm_text, room_id, event_id, now))
             return
-        self._recent_persona_sent.append((norm_text, room_id, event_id, now_p))
+        echo_text, group, qq_id, ref_idx, _ = self._recent_persona_echoes.pop(matched)
+        self._index_persona_echo(echo_text, group, qq_id, ref_idx, room_id, event_id)
 
     def _record_persona_echo(
         self, norm_echo: str, group: str, qq_id: str, ref_idx: str | None
     ) -> None:
-        now_p = time.monotonic()
-        self._recent_persona_sent = [
-            e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
-        ]
-        self._recent_persona_echoes = [
-            e for e in self._recent_persona_echoes if now_p - e[4] <= 15.0
-        ]
-        matched_idx: int | None = None
-        if norm_echo:
-            for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
-                if p_norm and self._persona_echo_matches(p_norm, norm_echo):
-                    matched_idx = idx_s
-                    break
-        if matched_idx is None:
-            empty_candidates = [
-                idx_s
-                for idx_s, (p_norm, _p_room, _p_ev, p_ts) in enumerate(self._recent_persona_sent)
-                if (not norm_echo or not p_norm) and now_p - p_ts <= 10.0
-            ]
-            if empty_candidates:
-                matched_idx = empty_candidates[0]
-        if matched_idx is None:
-            recent = [
-                idx_s
-                for idx_s, (_p_norm, _p_room, _p_ev, p_ts) in enumerate(self._recent_persona_sent)
-                if now_p - p_ts <= 5.0
-            ]
-            if len(recent) == 1:
-                matched_idx = recent[0]
-        if matched_idx is not None:
-            _, p_room, p_ev, _ = self._recent_persona_sent.pop(matched_idx)
-            self.store.add_message(qq_id or ref_idx or "", group, p_room, p_ev, ref_idx, "matrix")
-            log.info(
-                "persona echo indexed: group=%s event=%s has_ref=%s echo_len=%d",
-                group, p_ev, bool(ref_idx), len(norm_echo),
-            )
+        now = time.monotonic()
+        self._prune_persona_pending(now)
+        key = qq_id or ref_idx or ""
+        if self.store.event_for_qq(key) or any(
+            (e[2] or e[3]) == key for e in self._recent_persona_echoes
+        ):
+            log.debug("dropping redelivered persona echo %s", key)
             return
-        log.info(
-            "persona echo buffered (unmatched): group=%s has_ref=%s echo_len=%d pending_sends=%d",
-            group, bool(ref_idx), len(norm_echo), len(self._recent_persona_sent),
+        matched = self._match_persona_text(
+            norm_echo,
+            [(e[0], now - e[3]) for e in self._recent_persona_sent],
+            text_is_echo=True,
         )
-        self._recent_persona_echoes.append((norm_echo, group, qq_id, ref_idx, now_p))
+        if matched is None:
+            log.info(
+                "persona echo waiting for its send: has_ref=%s echo_len=%d pending_sends=%d",
+                bool(ref_idx), len(norm_echo), len(self._recent_persona_sent),
+            )
+            self._recent_persona_echoes.append((norm_echo, group, qq_id, ref_idx, now))
+            return
+        _, room_id, event_id, _ = self._recent_persona_sent.pop(matched)
+        self._index_persona_echo(norm_echo, group, qq_id, ref_idx, room_id, event_id)
+
+    def _index_persona_echo(
+        self, echo_text: str, group: str, qq_id: str, ref_idx: str | None, room_id: str, event_id: str
+    ) -> None:
+        self.store.add_message(qq_id or ref_idx or "", group, room_id, event_id, ref_idx, "matrix")
+        log.info(
+            "persona echo indexed: event=%s has_ref=%s echo_len=%d",
+            event_id, bool(ref_idx), len(echo_text),
+        )
 
     def _is_persona_echo(self, member_id: str, name: str) -> bool:
         """Return True when an inbound QQ message on the primary bot was actually sent by one of our persona bots."""
@@ -765,6 +749,8 @@ class Relay:
             if (uname := str(getattr(client, "bot_username", "") or "").strip())
         }
         if name and name in bot_names:
+            if not member_id:
+                return True
             self._persona_member_openids.add(member_id)
             self.store.set_meta(
                 "persona_member_openids",
@@ -3009,15 +2995,15 @@ class Relay:
     async def _on_group_message(self, data: dict) -> None:
         group = data.get("group_openid")
         author = data.get("author") or {}
-        if not group or author.get("bot"):
+        if not group:
             return
         if group != self.cfg.qq.group:
             log.info("ignoring QQ group %s, which is not the bridged group", group)
             return
-        member_id = author.get("member_openid") or author.get("id")
-        if not member_id:
-            return
+        member_id = author.get("member_openid") or author.get("id") or ""
         name = author.get("username") or str(member_id)[:8]
+        # Persona echoes carry the only `msg_idx` this bot can resolve a quote with, so they are
+        # recorded before messages from bots are dropped.
         if self._is_persona_echo(str(member_id), str(name)):
             ref_idx = self._scene_index(data, "msg_idx")
             qq_id = str(data.get("id") or "")
@@ -3025,6 +3011,8 @@ class Relay:
                 norm_echo = self._normalize_persona_at_text(str(data.get("content") or ""))
                 self._record_persona_echo(norm_echo, group, qq_id, ref_idx)
             log.debug("ignoring echo from persona bot %s (%s)", name, member_id)
+            return
+        if author.get("bot") or not member_id:
             return
         self.store.set_member(group, member_id, name, author.get("member_role"))
         content = str(data.get("content") or "")

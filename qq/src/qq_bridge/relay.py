@@ -520,6 +520,9 @@ class Relay:
         # the persona bot's message to the primary bot with its group-scoped `msg_idx`, we index
         # that `msg_idx` against the Matrix event and QQ quotes/replies to persona messages resolve.
         self._recent_persona_sent: list[tuple[str, str, str, float]] = []
+        # Unmatched persona echoes that arrived over WebSocket before the persona HTTP send
+        # returned: (norm_echo, group, qq_id, ref_idx, ts).
+        self._recent_persona_echoes: list[tuple[str, str, str, str | None, float]] = []
         # Media keeps its place in the send queue but is downloaded and shrunk
         # in these lanes, so a long transcode holds up neither text nor images.
         self._images: asyncio.Queue[dict] = asyncio.Queue()
@@ -642,6 +645,81 @@ class Relay:
                 entry for entry in self._recent_persona_at if now - entry[2] <= 10.0
             ]
             self._recent_persona_at.append((persona_name, at_text, now))
+
+    @staticmethod
+    def _persona_echo_matches(sent_norm: str, echo_norm: str) -> bool:
+        if not sent_norm and not echo_norm:
+            return True
+        if not sent_norm or not echo_norm:
+            return False
+        if sent_norm == echo_norm:
+            return True
+        # QQ may strip/mutate emoji, URLs, or whitespace on echoed text; compare core text.
+        a = re.sub(r"[^\w\u3400-\u9fff\U00020000-\U0003347f]", "", sent_norm)
+        b = re.sub(r"[^\w\u3400-\u9fff\U00020000-\U0003347f]", "", echo_norm)
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        if min(len(a), len(b)) >= 8 and (a[:16] == b[:16] or a in b or b in a):
+            return True
+        return False
+
+    def _record_persona_sent(self, norm_text: str, room_id: str, event_id: str) -> None:
+        now_p = time.monotonic()
+        self._recent_persona_sent = [
+            e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
+        ]
+        self._recent_persona_echoes = [
+            e for e in self._recent_persona_echoes if now_p - e[4] <= 15.0
+        ]
+        matched_idx: int | None = None
+        for idx_e, (e_norm, _e_group, _e_qq, _e_ref, _e_ts) in enumerate(self._recent_persona_echoes):
+            if self._persona_echo_matches(norm_text, e_norm):
+                matched_idx = idx_e
+                break
+        if matched_idx is None:
+            same_kind = [
+                idx_e
+                for idx_e, (e_norm, _e_group, _e_qq, _e_ref, e_ts) in enumerate(self._recent_persona_echoes)
+                if bool(e_norm) == bool(norm_text) and now_p - e_ts <= 5.0
+            ]
+            if len(same_kind) == 1:
+                matched_idx = same_kind[0]
+        if matched_idx is not None:
+            _, e_group, e_qq, e_ref, _ = self._recent_persona_echoes.pop(matched_idx)
+            self.store.add_message(e_qq or e_ref or "", e_group, room_id, event_id, e_ref, "matrix")
+            return
+        self._recent_persona_sent.append((norm_text, room_id, event_id, now_p))
+
+    def _record_persona_echo(
+        self, norm_echo: str, group: str, qq_id: str, ref_idx: str | None
+    ) -> None:
+        now_p = time.monotonic()
+        self._recent_persona_sent = [
+            e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
+        ]
+        self._recent_persona_echoes = [
+            e for e in self._recent_persona_echoes if now_p - e[4] <= 15.0
+        ]
+        matched_idx: int | None = None
+        for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
+            if self._persona_echo_matches(p_norm, norm_echo):
+                matched_idx = idx_s
+                break
+        if matched_idx is None:
+            same_kind = [
+                idx_s
+                for idx_s, (p_norm, _p_room, _p_ev, p_ts) in enumerate(self._recent_persona_sent)
+                if bool(p_norm) == bool(norm_echo) and now_p - p_ts <= 5.0
+            ]
+            if len(same_kind) == 1:
+                matched_idx = same_kind[0]
+        if matched_idx is not None:
+            _, p_room, p_ev, _ = self._recent_persona_sent.pop(matched_idx)
+            self.store.add_message(qq_id or ref_idx or "", group, p_room, p_ev, ref_idx, "matrix")
+            return
+        self._recent_persona_echoes.append((norm_echo, group, qq_id, ref_idx, now_p))
 
     def _is_persona_echo(self, member_id: str, name: str) -> bool:
         """Return True when an inbound QQ message on the primary bot was actually sent by one of our persona bots."""
@@ -2197,17 +2275,10 @@ class Relay:
                 elif job.get("event_id"):
                     self._remember_sent(send_group, job["room"], job["event_id"], response)
                     if job.get("persona") and not persona_fallback_used and job.get("room"):
-                        now_p = time.monotonic()
-                        self._recent_persona_sent = [
-                            e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
-                        ]
-                        self._recent_persona_sent.append(
-                            (
-                                self._normalize_persona_at_text(encoded_text),
-                                str(job["room"]),
-                                str(job["event_id"]),
-                                now_p,
-                            )
+                        self._record_persona_sent(
+                            self._normalize_persona_at_text(encoded_text),
+                            str(job["room"]),
+                            str(job["event_id"]),
                         )
                     if not job.get("persona") and self._personas_by_name:
                         norm_sent = self._normalize_persona_at_text(encoded_text)
@@ -2812,11 +2883,7 @@ class Relay:
         assert response is not None
         self._remember_sent(job["group"], job["room"], job["event_id"], response)
         if job.get("persona") and job.get("room") and job.get("event_id"):
-            now_p = time.monotonic()
-            self._recent_persona_sent = [
-                e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
-            ]
-            self._recent_persona_sent.append(("", str(job["room"]), str(job["event_id"]), now_p))
+            self._record_persona_sent("", str(job["room"]), str(job["event_id"]))
         self._last_sent_event = event_id or ""
         mark_media_done()
         log.info("sent media to QQ group %s: %s", job["group"], response.get("id"))
@@ -2924,26 +2991,7 @@ class Relay:
             qq_id = str(data.get("id") or "")
             if ref_idx or qq_id:
                 norm_echo = self._normalize_persona_at_text(str(data.get("content") or ""))
-                now_p = time.monotonic()
-                self._recent_persona_sent = [
-                    e for e in self._recent_persona_sent if now_p - e[3] <= 15.0
-                ]
-                matched_idx = None
-                if norm_echo:
-                    for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
-                        if p_norm and p_norm == norm_echo:
-                            matched_idx = idx_s
-                            break
-                else:
-                    for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
-                        if not p_norm:
-                            matched_idx = idx_s
-                            break
-                if matched_idx is not None:
-                    _, p_room, p_ev, _ = self._recent_persona_sent.pop(matched_idx)
-                    self.store.add_message(
-                        qq_id or ref_idx or "", group, p_room, p_ev, ref_idx, "matrix"
-                    )
+                self._record_persona_echo(norm_echo, group, qq_id, ref_idx)
             log.debug("ignoring echo from persona bot %s (%s)", name, member_id)
             return
         self.store.set_member(group, member_id, name, author.get("member_role"))

@@ -8152,3 +8152,51 @@ def test_persona_echo_indexes_msg_idx_for_qq_type_103_replies(tmp_path) -> None:
     assert len(relay.matrix.sent) == 1
     assert relay.matrix.sent[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$fish-msg-1"}}
     store.close()
+
+
+def test_persona_echo_arriving_before_http_send_completes_and_mutated_text(tmp_path) -> None:
+    qq = FakeQQ()
+    persona_qq = FakeQQ()
+    persona_qq.bot_username = "大肥魚"
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay._persona_clients = {"fish": persona_qq}
+
+    async def go() -> None:
+        # Case 1: WS echo arrives BEFORE _record_persona_sent (HTTP response finishes later),
+        # and QQ slightly mutated the emoji/URL spacing.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-ECHO-EARLY",
+                "group_openid": "G",
+                "author": {"member_openid": "PERSONA-FISH", "username": "大肥魚"},
+                "content": "本鲸认罪，大不敬 刚才掉线没接上——关于标义项这事儿",
+                "message_scene": {"ext": ["msg_idx=REFIDX_EARLY_1"]},
+            },
+        )
+        assert store.ref_target("G", "REFIDX_EARLY_1") is None
+        relay._record_persona_sent(
+            "本鲸认罪，大不敬 🐳 刚才掉线没接上——关于标义项这事儿 https://rare.glyphatlas.org",
+            ROOM,
+            "$fish-early-1",
+        )
+        assert store.ref_target("G", "REFIDX_EARLY_1") == (ROOM, "$fish-early-1")
+
+        # Case 2: Subsequent type=103 QQ reply resolves to $fish-early-1
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-REPLY-EARLY",
+                "group_openid": "G",
+                "message_type": 103,
+                "author": {"member_openid": "U-SYZYGY", "username": "クリス"},
+                "content": "[笑哭]",
+                "message_scene": {"ext": ["msg_idx=REFIDX_REPLY_EARLY", "ref_msg_idx=REFIDX_EARLY_1"]},
+            },
+        )
+
+    asyncio.run(go())
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$fish-early-1"}}
+    store.close()

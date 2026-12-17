@@ -8200,3 +8200,60 @@ def test_persona_echo_arriving_before_http_send_completes_and_mutated_text(tmp_p
     assert len(relay.matrix.sent) == 1
     assert relay.matrix.sent[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$fish-early-1"}}
     store.close()
+
+
+def test_persona_echo_matches_when_qq_omits_echo_content(tmp_path) -> None:
+    qq = FakeQQ()
+    persona_qq = FakeQQ()
+    persona_qq.bot_username = "大肥魚"
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay._persona_clients = {"fish": persona_qq}
+
+    async def go() -> None:
+        # Case 1: Persona sends text, QQ echoes with empty content ("") and msg_idx.
+        relay._record_persona_sent("Syzygy老师，博文里只提到这几处", ROOM, "$fish-text-1")
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-ECHO-EMPTY-1",
+                "group_openid": "G",
+                "author": {"member_openid": "PERSONA-FISH", "username": "大肥魚"},
+                "content": "",
+                "message_scene": {"ext": ["msg_idx=REFIDX_EMPTY_1"]},
+            },
+        )
+        assert store.ref_target("G", "REFIDX_EMPTY_1") == (ROOM, "$fish-text-1")
+
+        # Case 2: Empty-content WS echo arrives BEFORE _record_persona_sent.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-ECHO-EMPTY-2",
+                "group_openid": "G",
+                "author": {"member_openid": "PERSONA-FISH", "username": "大肥魚"},
+                "content": "",
+                "message_scene": {"ext": ["msg_idx=REFIDX_EMPTY_2"]},
+            },
+        )
+        assert store.ref_target("G", "REFIDX_EMPTY_2") is None
+        relay._record_persona_sent("第二条回复正文", ROOM, "$fish-text-2")
+        assert store.ref_target("G", "REFIDX_EMPTY_2") == (ROOM, "$fish-text-2")
+
+        # Case 3: Subsequent QQ type=103 reply resolves m.in_reply_to to $fish-text-1.
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-REPLY-EMPTY-1",
+                "group_openid": "G",
+                "message_type": 103,
+                "author": {"member_openid": "U-SYZYGY", "username": "クリス"},
+                "content": "東大东洋文化研究所藏内府本哪里能获得",
+                "message_scene": {"ext": ["msg_idx=REFIDX_REPLY_E1", "ref_msg_idx=REFIDX_EMPTY_1"]},
+            },
+        )
+
+    asyncio.run(go())
+    assert len(relay.matrix.sent) == 1
+    assert relay.matrix.sent[0][2]["m.relates_to"] == {"m.in_reply_to": {"event_id": "$fish-text-1"}}
+    store.close()

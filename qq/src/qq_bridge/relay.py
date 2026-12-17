@@ -674,21 +674,36 @@ class Relay:
             e for e in self._recent_persona_echoes if now_p - e[4] <= 15.0
         ]
         matched_idx: int | None = None
-        for idx_e, (e_norm, _e_group, _e_qq, _e_ref, _e_ts) in enumerate(self._recent_persona_echoes):
-            if self._persona_echo_matches(norm_text, e_norm):
-                matched_idx = idx_e
-                break
+        if norm_text:
+            for idx_e, (e_norm, _e_group, _e_qq, _e_ref, _e_ts) in enumerate(self._recent_persona_echoes):
+                if e_norm and self._persona_echo_matches(norm_text, e_norm):
+                    matched_idx = idx_e
+                    break
         if matched_idx is None:
-            same_kind = [
+            # QQ may omit content ("") on bot-to-bot GROUP_MESSAGE_CREATE echoes (or media echoes);
+            # match the oldest recent echo within 10s in FIFO order.
+            empty_candidates = [
                 idx_e
                 for idx_e, (e_norm, _e_group, _e_qq, _e_ref, e_ts) in enumerate(self._recent_persona_echoes)
-                if bool(e_norm) == bool(norm_text) and now_p - e_ts <= 5.0
+                if (not e_norm or not norm_text) and now_p - e_ts <= 10.0
             ]
-            if len(same_kind) == 1:
-                matched_idx = same_kind[0]
+            if empty_candidates:
+                matched_idx = empty_candidates[0]
+        if matched_idx is None:
+            recent = [
+                idx_e
+                for idx_e, (_e_norm, _e_group, _e_qq, _e_ref, e_ts) in enumerate(self._recent_persona_echoes)
+                if now_p - e_ts <= 5.0
+            ]
+            if len(recent) == 1:
+                matched_idx = recent[0]
         if matched_idx is not None:
-            _, e_group, e_qq, e_ref, _ = self._recent_persona_echoes.pop(matched_idx)
+            e_norm, e_group, e_qq, e_ref, _ = self._recent_persona_echoes.pop(matched_idx)
             self.store.add_message(e_qq or e_ref or "", e_group, room_id, event_id, e_ref, "matrix")
+            log.info(
+                "persona echo indexed (send matched buffered echo): group=%s event=%s has_ref=%s echo_len=%d",
+                e_group, event_id, bool(e_ref), len(e_norm),
+            )
             return
         self._recent_persona_sent.append((norm_text, room_id, event_id, now_p))
 
@@ -703,22 +718,39 @@ class Relay:
             e for e in self._recent_persona_echoes if now_p - e[4] <= 15.0
         ]
         matched_idx: int | None = None
-        for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
-            if self._persona_echo_matches(p_norm, norm_echo):
-                matched_idx = idx_s
-                break
+        if norm_echo:
+            for idx_s, (p_norm, _p_room, _p_ev, _p_ts) in enumerate(self._recent_persona_sent):
+                if p_norm and self._persona_echo_matches(p_norm, norm_echo):
+                    matched_idx = idx_s
+                    break
         if matched_idx is None:
-            same_kind = [
+            empty_candidates = [
                 idx_s
                 for idx_s, (p_norm, _p_room, _p_ev, p_ts) in enumerate(self._recent_persona_sent)
-                if bool(p_norm) == bool(norm_echo) and now_p - p_ts <= 5.0
+                if (not norm_echo or not p_norm) and now_p - p_ts <= 10.0
             ]
-            if len(same_kind) == 1:
-                matched_idx = same_kind[0]
+            if empty_candidates:
+                matched_idx = empty_candidates[0]
+        if matched_idx is None:
+            recent = [
+                idx_s
+                for idx_s, (_p_norm, _p_room, _p_ev, p_ts) in enumerate(self._recent_persona_sent)
+                if now_p - p_ts <= 5.0
+            ]
+            if len(recent) == 1:
+                matched_idx = recent[0]
         if matched_idx is not None:
             _, p_room, p_ev, _ = self._recent_persona_sent.pop(matched_idx)
             self.store.add_message(qq_id or ref_idx or "", group, p_room, p_ev, ref_idx, "matrix")
+            log.info(
+                "persona echo indexed: group=%s event=%s has_ref=%s echo_len=%d",
+                group, p_ev, bool(ref_idx), len(norm_echo),
+            )
             return
+        log.info(
+            "persona echo buffered (unmatched): group=%s has_ref=%s echo_len=%d pending_sends=%d",
+            group, bool(ref_idx), len(norm_echo), len(self._recent_persona_sent),
+        )
         self._recent_persona_echoes.append((norm_echo, group, qq_id, ref_idx, now_p))
 
     def _is_persona_echo(self, member_id: str, name: str) -> bool:

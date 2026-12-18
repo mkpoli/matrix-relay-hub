@@ -1,9 +1,12 @@
 """Shrink Matrix media until QQ's group upload accepts it.
 
-Direct `file_data` uploads cap at 5–10 MiB (on 2026-11-13 a 10,215,531-byte JPEG
-was accepted and a 10,507,538-byte one refused with 40093011); larger uploads
-use QQ's chunked upload flow (up to 20 MB for audio and 200 MB for files). QQ
-refuses WebM (40034002) and accepts JPEG, PNG, GIF, WebP, MP4 and MOV.
+Pictures and videos go up as direct `file_data`, which caps near 10 MiB (on
+2026-11-13 a 10,215,531-byte JPEG was accepted and a 10,507,538-byte one refused
+with 40093011). QQ's chunked upload flow carries audio up to 20 MB and files up
+to 200 MB; its merge step refuses pictures and videos with 40034002 (on
+2026-12-18 a 7,299,931-byte MP4 and a 6,753,618-byte PNG were refused there and
+accepted directly). QQ refuses WebM (40034002) and accepts JPEG, PNG, GIF, WebP,
+MP4 and MOV.
 """
 
 from __future__ import annotations

@@ -40,10 +40,10 @@ index 0c1ab13..3d27627 100644
  
 diff --git a/filelink.go b/filelink.go
 new file mode 100644
-index 0000000..cd4ddd5
+index 0000000..071a149
 --- /dev/null
 +++ b/filelink.go
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,175 @@
 +package main
 +
 +import (
@@ -55,6 +55,7 @@ index 0000000..cd4ddd5
 +	"mime"
 +	"net/http"
 +	"net/url"
++	"regexp"
 +	"strings"
 +
 +	"github.com/gorilla/mux"
@@ -78,6 +79,9 @@ index 0000000..cd4ddd5
 +	"audio/ogg":       true,
 +	"audio/wav":       true,
 +}
++
++// Media IDs and server names that can sit in a URL path and a Markdown link unescaped.
++var fileProxyURLPart = regexp.MustCompile(`^[A-Za-z0-9._:\[\]-]+$`)
 +
 +// The proxy streams files of any size, so it must not inherit the bot client's total request timeout.
 +var fileProxyClient = &http.Client{}
@@ -165,15 +169,19 @@ index 0000000..cd4ddd5
 +	header.Set("Content-Type", contentType)
 +	header.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": vars["filename"]}))
 +	header.Set("X-Content-Type-Options", "nosniff")
-+	header.Set("Content-Security-Policy", "sandbox; default-src 'none'")
-+	header.Set("Cache-Control", "public, max-age=31536000, immutable")
++	if disposition == "attachment" {
++		header.Set("Content-Security-Policy", "sandbox; default-src 'none'")
++	}
++	header.Set("Cache-Control", "private, max-age=86400")
 +	for _, key := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
 +		if value := resp.Header.Get(key); value != "" {
 +			header.Set(key, value)
 +		}
 +	}
 +	w.WriteHeader(resp.StatusCode)
-+	_, _ = io.Copy(w, resp.Body)
++	if r.Method != http.MethodHead {
++		_, _ = io.Copy(w, resp.Body)
++	}
 +}
 +
 +func formatFileSize(size int) string {
@@ -192,27 +200,31 @@ index 0000000..cd4ddd5
 +
 +// oversizedFileLink returns the Discord message line that stands in for an attachment above the
 +// configured size, or an empty string when the attachment should be uploaded as usual.
-+func (portal *Portal) oversizedFileLink(content *event.MessageEventContent, filename string, size int) string {
++func (portal *Portal) oversizedFileLink(content *event.MessageEventContent, filename string, size int, spoiler bool) string {
 +	limit := portal.bridge.Config.Bridge.LinkAttachmentsAboveMB * 1024 * 1024
 +	if limit <= 0 || size <= limit || content.File != nil {
 +		return ""
 +	}
 +	mxc, err := content.URL.Parse()
-+	if err != nil || mxc.IsEmpty() {
++	if err != nil || !fileProxyURLPart.MatchString(mxc.Homeserver) || !fileProxyURLPart.MatchString(mxc.FileID) {
 +		return ""
 +	}
 +	link := portal.bridge.makeFileProxyURL(mxc, filename)
 +	if link == "" {
 +		return ""
 +	}
-+	return fmt.Sprintf("📎 %s ([⬇ %s](%s))", escapeDiscordMarkdown(filename), formatFileSize(size), link)
++	line := fmt.Sprintf("📎 %s ([⬇ %s](%s))", escapeDiscordMarkdown(filename), formatFileSize(size), link)
++	if spoiler {
++		line = "||" + line + "||"
++	}
++	return line
 +}
 diff --git a/filelink_test.go b/filelink_test.go
 new file mode 100644
-index 0000000..12d70e1
+index 0000000..d4a2899
 --- /dev/null
 +++ b/filelink_test.go
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,163 @@
 +package main
 +
 +import (
@@ -259,11 +271,11 @@ index 0000000..12d70e1
 +	}
 +	const mib = 1024 * 1024
 +
-+	if link := portal.oversizedFileLink(content, "small.pdf", 10*mib); link != "" {
++	if link := portal.oversizedFileLink(content, "small.pdf", 10*mib, false); link != "" {
 +		t.Errorf("file at the limit should upload, got %q", link)
 +	}
 +
-+	link := portal.oversizedFileLink(content, "字汇补1 [a]/b_c.pdf", 115*mib+mib/2)
++	link := portal.oversizedFileLink(content, "字汇补1 [a]/b_c.pdf", 115*mib+mib/2, false)
 +	if !strings.HasPrefix(link, `📎 字汇补1 [a]/b\_c.pdf ([⬇ 115.5 MB](https://bridge.example.org/mautrix-discord/file/example.org/abc123/`) {
 +		t.Errorf("unexpected link line %q", link)
 +	}
@@ -271,19 +283,27 @@ index 0000000..12d70e1
 +		t.Errorf("unexpected filename segment in %q", link)
 +	}
 +
++	if link := portal.oversizedFileLink(content, "big.png", 115*mib, true); !strings.HasPrefix(link, "||📎 ") || !strings.HasSuffix(link, "))||") {
++		t.Errorf("spoiler should wrap the line, got %q", link)
++	}
++	odd := &event.MessageEventContent{MsgType: event.MsgFile, URL: "mxc://example.org/a)b c"}
++	if link := portal.oversizedFileLink(odd, "big.pdf", 115*mib, false); link != "" {
++		t.Errorf("unusual media ID should not be linked, got %q", link)
++	}
++
 +	portal.bridge.Config.Bridge.LinkAttachmentsAboveMB = 0
-+	if link := portal.oversizedFileLink(content, "big.pdf", 115*mib); link != "" {
++	if link := portal.oversizedFileLink(content, "big.pdf", 115*mib, false); link != "" {
 +		t.Errorf("disabled threshold should upload, got %q", link)
 +	}
 +	portal.bridge.Config.Bridge.LinkAttachmentsAboveMB = 10
 +
 +	encrypted := &event.MessageEventContent{MsgType: event.MsgFile, File: &event.EncryptedFileInfo{URL: "mxc://example.org/abc123"}}
-+	if link := portal.oversizedFileLink(encrypted, "big.pdf", 115*mib); link != "" {
++	if link := portal.oversizedFileLink(encrypted, "big.pdf", 115*mib, false); link != "" {
 +		t.Errorf("encrypted file should not be linked, got %q", link)
 +	}
 +
 +	portal.bridge.Config.Bridge.PublicAddress = ""
-+	if link := portal.oversizedFileLink(content, "big.pdf", 115*mib); link != "" {
++	if link := portal.oversizedFileLink(content, "big.pdf", 115*mib, false); link != "" {
 +		t.Errorf("link needs a public address, got %q", link)
 +	}
 +}
@@ -310,7 +330,7 @@ index 0000000..12d70e1
 +
 +	br := newFileLinkBridge(t, homeserver.URL)
 +	router := mux.NewRouter()
-+	router.HandleFunc(fileProxyPrefix+"{server}/{mediaID}/{checksum}/{filename}", br.serveFileProxy).Methods(http.MethodGet)
++	router.HandleFunc(fileProxyPrefix+"{server}/{mediaID}/{checksum}/{filename}", br.serveFileProxy).Methods(http.MethodGet, http.MethodHead)
 +	public := httptest.NewServer(router)
 +	defer public.Close()
 +
@@ -331,6 +351,19 @@ index 0000000..12d70e1
 +	}
 +	if disposition := resp.Header.Get("Content-Disposition"); !strings.HasPrefix(disposition, "inline; filename*=utf-8''%E5%AD%97") {
 +		t.Errorf("unexpected disposition %q", disposition)
++	}
++
++	if resp.Header.Get("Content-Security-Policy") != "" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
++		t.Errorf("unexpected security headers %v", resp.Header)
++	}
++
++	resp, err = http.Head(target)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusOK || resp.ContentLength != 19 {
++		t.Errorf("unexpected HEAD response %d length %d", resp.StatusCode, resp.ContentLength)
 +	}
 +
 +	req, _ := http.NewRequest(http.MethodGet, target, nil)
@@ -356,22 +389,22 @@ index 0000000..12d70e1
 +	}
 +}
 diff --git a/main.go b/main.go
-index 2792443..1d54c9b 100644
+index 2792443..d3b21b0 100644
 --- a/main.go
 +++ b/main.go
 @@ -110,6 +110,7 @@ func (br *DiscordBridge) Start() {
  	}
  	if br.Config.Bridge.PublicAddress != "" {
  		br.AS.Router.HandleFunc("/mautrix-discord/avatar/{server}/{mediaID}/{checksum}", br.serveMediaProxy).Methods(http.MethodGet)
-+		br.AS.Router.HandleFunc(fileProxyPrefix+"{server}/{mediaID}/{checksum}/{filename}", br.serveFileProxy).Methods(http.MethodGet)
++		br.AS.Router.HandleFunc(fileProxyPrefix+"{server}/{mediaID}/{checksum}/{filename}", br.serveFileProxy).Methods(http.MethodGet, http.MethodHead)
  	}
  	br.DMA = newDirectMediaAPI(br)
  	br.WaitWebsocketConnected()
 diff --git a/portal.go b/portal.go
-index 5af22af..ec0f455 100644
+index 5af22af..5d65d89 100644
 --- a/portal.go
 +++ b/portal.go
-@@ -1658,17 +1658,41 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+@@ -1658,18 +1658,43 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
  			sendReq.Content = fmt.Sprintf("_%s_", sendReq.Content)
  		}
  	case event.MsgAudio, event.MsgFile, event.MsgImage, event.MsgVideo:
@@ -386,12 +419,14 @@ index 5af22af..ec0f455 100644
  			sendReq.Content, sendReq.AllowedMentions = portal.parseMatrixHTML(content, parseAllowedLinkPreviews(evt.Content.Raw))
  		}
  
+-		if evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true {
 +		// Relayed and bot sends are bound by the guild's upload limit, which a logged-in user can exceed.
 +		canLink := isWebhookSend || !sess.IsUser
 +		var data []byte
 +		var fileLink string
++		spoiler := evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true
 +		if canLink && content.Info != nil {
-+			fileLink = portal.oversizedFileLink(content, filename, content.Info.Size)
++			fileLink = portal.oversizedFileLink(content, filename, content.Info.Size, spoiler)
 +		}
 +		if fileLink == "" {
 +			var err error
@@ -401,7 +436,7 @@ index 5af22af..ec0f455 100644
 +				return
 +			}
 +			if canLink {
-+				fileLink = portal.oversizedFileLink(content, filename, len(data))
++				fileLink = portal.oversizedFileLink(content, filename, len(data), spoiler)
 +			}
 +		}
 +		if fileLink != "" {
@@ -415,6 +450,7 @@ index 5af22af..ec0f455 100644
 +			break
 +		}
 +
- 		if evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true {
++		if spoiler {
  			filename = "SPOILER_" + filename
  		}
+ 

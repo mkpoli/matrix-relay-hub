@@ -126,6 +126,16 @@ def _format_oversized_attachment(attachment: dict) -> str:
     url = _attachment_download_url(attachment)
     label = f"[附件过大，未转发: {name}{size_part}]"
     return f"{label} {url}" if url else label
+
+
+def _format_large_attachment(attachment: dict, network: str) -> str:
+    """The line that names a relayed file for a network whose bridge cannot carry it."""
+    name = str(attachment.get("filename") or "file")
+    size = _attachment_size_bytes(attachment)
+    size_part = f" ({_format_byte_size(size)})" if size is not None else ""
+    url = _attachment_download_url(attachment)
+    label = f"[附件过大，{network or '部分平台'}未转发: {name}{size_part}]"
+    return f"{label} {url}" if url else label
 MAX_AVATAR_DOWNLOAD = 2 * 1024 * 1024
 AVATAR_TTL = 86_400
 AVATAR_RETRY_BACKOFF = 300.0
@@ -3317,6 +3327,16 @@ class Relay:
                     sent.append(event_id)
                     if att_mentions:
                         mentions_sent = True
+                    notice = self.cfg.attachment_notice
+                    declared = _attachment_size_bytes(attachment)
+                    if (
+                        notice.above_bytes is not None
+                        and declared is not None
+                        and declared > notice.above_bytes
+                    ):
+                        oversized_attachments.append(
+                            _format_large_attachment(attachment, notice.label)
+                        )
             except MatrixError as exc:
                 if isinstance(exc, MediaTooLarge) or exc.status == 413:
                     name = str(attachment.get("filename") or "file")

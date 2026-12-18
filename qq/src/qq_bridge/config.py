@@ -93,6 +93,14 @@ class PersonaConfig:
 
 
 @dataclass(frozen=True)
+class AttachmentNoticeConfig:
+    """Names a relayed QQ file in text when it is larger than another bridged network accepts."""
+
+    above_bytes: int | None = None
+    label: str = ""
+
+
+@dataclass(frozen=True)
 class Config:
     matrix: MatrixConfig
     qq: QQConfig
@@ -105,6 +113,7 @@ class Config:
     og: OGConfig = OGConfig()
     translate: TranslateConfig = TranslateConfig()
     personas: tuple[PersonaConfig, ...] = ()
+    attachment_notice: AttachmentNoticeConfig = AttachmentNoticeConfig()
 
 
 def _require(section: dict, key: str, where: str) -> str:
@@ -184,6 +193,22 @@ def load(path: str | Path) -> Config:
     ignore_raw = raw.get("ignore_senders", [])
     if not isinstance(ignore_raw, list) or not all(isinstance(x, str) for x in ignore_raw):
         raise ConfigError("ignore_senders must be a list of strings")
+
+    notice_raw = raw.get("attachment_notice", {})
+    if not isinstance(notice_raw, dict):
+        raise ConfigError("[attachment_notice] must be a table")
+    notice_above = notice_raw.get("above_mb")
+    if notice_above is not None and (
+        isinstance(notice_above, bool) or not isinstance(notice_above, (int, float)) or notice_above <= 0
+    ):
+        raise ConfigError("attachment_notice.above_mb must be a positive number")
+    notice_label = notice_raw.get("label", "")
+    if not isinstance(notice_label, str):
+        raise ConfigError("attachment_notice.label must be a string")
+    attachment_notice = AttachmentNoticeConfig(
+        above_bytes=int(notice_above * 1024 * 1024) if notice_above is not None else None,
+        label=notice_label.strip(),
+    )
 
     twitter_raw = raw.get("twitter", {})
     if not isinstance(twitter_raw, dict):
@@ -329,4 +354,5 @@ def load(path: str | Path) -> Config:
         og=og_cfg,
         translate=translate_cfg,
         personas=tuple(personas),
+        attachment_notice=attachment_notice,
     )

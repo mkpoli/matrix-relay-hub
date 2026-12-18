@@ -1,0 +1,6 @@
+services:
+  discord:
+    image: ${DISCORD_BRIDGE_IMAGE:-matrix-relay-hub/discord-bridge:local}
+    build:
+      context: ..
+      dockerfile: deploy/discord/Dockerfile

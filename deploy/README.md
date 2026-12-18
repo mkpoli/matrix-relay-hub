@@ -2,7 +2,7 @@
 
 Each profile runs one bridge on an existing Docker network shared with an external Matrix homeserver. The homeserver must support application services, and its administrator must register each bridge. The scaffold publishes no ports and does not manage the homeserver or network. The IRC image is amd64-only.
 
-Discord, Telegram and IRC use pinned images. QQ and WeCom use small images built from the repository through optional overlays.
+Discord, Telegram and IRC use pinned images. QQ and WeCom use small images built from the repository through optional overlays; a further overlay rebuilds the Discord bridge with download links for oversized files.
 
 ## Prepare
 
@@ -48,6 +48,25 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$IRC_DATA_DIR:/dat
 `-u` is the address the homeserver uses to reach the bridge. The bot localpart defaults to `appservice-irc`; `-l <localpart>` changes it.
 
 Configure the homeserver URL as reachable from the bridge, and the appservice URL as reachable from the homeserver over the shared network. `localhost` inside a container refers to that container. Use the configured internal port and a unique network alias for each appservice URL. Defaults are `matrix-relay-discord`, `matrix-relay-telegram`, `matrix-relay-irc`, `matrix-relay-qq` and `matrix-relay-wecom`; set `DISCORD_NETWORK_ALIAS`, `TELEGRAM_NETWORK_ALIAS`, `IRC_NETWORK_ALIAS`, `QQ_NETWORK_ALIAS` or `WECOM_NETWORK_ALIAS` to change them. Docker does not enforce alias uniqueness, so check the shared network for collisions. Ensure appservice IDs and namespaces do not collide. Give the registration file to the homeserver administrator through a secure channel and follow [appservice registration](https://docs.mau.fi/bridges/general/registering-appservices.html). Synapse needs access to the file inside its container and a restart after registration changes. Follow your homeserver's own restart or reload procedure; update both sides when registration-related settings change.
+
+### Discord download links for oversized files
+
+Discord refuses a relayed upload above the guild's limit (10 MiB without boosts), and the stock bridge then drops the file. `deploy/discord/file-links.patch` makes the bridge post the file name, its size and a download link in its place, under the sender's relayed name. The link is signed with `bridge.avatar_proxy_key` and streams the file from the homeserver, so it keeps working where Matrix media needs a login. Encrypted files are still dropped.
+
+Build the patched image from the repository root and add the overlay to every Discord command:
+
+```sh
+docker build -f deploy/discord/Dockerfile -t matrix-relay-hub/discord-bridge:local .
+docker compose -f deploy/compose.yaml -f deploy/compose.discord.yaml --profile discord up -d
+```
+
+Set `bridge.public_address` in the bridge configuration and route `/mautrix-discord/file/` on that address to the bridge's appservice port, next to `/mautrix-discord/avatar/`. `bridge.link_attachments_above_mb` (default `10`) is the size above which a link replaces the upload; raise it to match a boosted guild and set `0` to turn the links off. The bridge is one static binary, which a host without Docker can take alone:
+
+```sh
+docker build -f deploy/discord/Dockerfile --target static --output type=local,dest=out .
+```
+
+When the pinned upstream commit changes, update `MAUTRIX_DISCORD_COMMIT` and the final `FROM` digest in `deploy/discord/Dockerfile` together with `deploy/compose.yaml`, and re-export the patch if it no longer applies.
 
 ### QQ (official bot)
 
@@ -113,6 +132,7 @@ From the repository root, after configuration and registration, select any combi
 
 ```sh
 docker compose -f deploy/compose.yaml --profile discord up -d
+docker compose -f deploy/compose.yaml -f deploy/compose.discord.yaml --profile discord up -d
 docker compose -f deploy/compose.yaml --profile telegram --profile irc up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.qq.yaml --profile qq up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.wecom.yaml --profile wecom up -d

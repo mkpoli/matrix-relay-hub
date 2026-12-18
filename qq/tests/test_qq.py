@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 
 import pytest
@@ -246,6 +247,26 @@ def test_upload_group_media_uses_direct_upload_within_limit():
     assert calls[0][2]["json"]["file_name"] == "a.pdf"
     assert calls[0][2]["json"]["file_type"] == 4
     assert "file_data" in calls[0][2]["json"]
+
+
+@pytest.mark.parametrize("file_type", [1, 2])
+def test_pictures_and_videos_above_direct_limit_upload_directly(file_type):
+    data = b"V" * (DIRECT_UPLOAD_LIMIT + 1024)
+    client = QQClient(
+        QQConfig(app_id="", app_secret="", group="G", incoming="#in"), object()
+    )
+    calls = []
+
+    async def request(method, path, **kwargs):
+        calls.append((path, kwargs["json"]))
+        return {"file_info": "DIRECT_INFO"}
+
+    client.request = request
+    info = asyncio.run(client.upload_group_media("G", data, "clip", file_type))
+    assert info == "DIRECT_INFO"
+    assert [path for path, _ in calls] == ["/v2/groups/G/files"]
+    assert calls[0][1]["file_type"] == file_type
+    assert base64.b64decode(calls[0][1]["file_data"]) == data
 
 
 def test_upload_group_media_uses_chunked_upload_above_direct_limit():

@@ -21,8 +21,6 @@ from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
     QQ_FILE_TYPES,
-    QQ_IMAGE,
-    QQ_VIDEO,
     TOO_LARGE,
     UNREADABLE,
     Prepared,
@@ -64,7 +62,7 @@ from .matrix import (
     _read_capped,
     _read_capped_spooled,
 )
-from .qq import DIRECT_UPLOAD_LIMIT, QQClient, QQError
+from .qq import QQClient, QQError
 from .ratelimit import RateLimiter
 from .sources import is_network_bot, source_tag
 from .store import FaceAsset, Store
@@ -2608,21 +2606,7 @@ class Relay:
             )
 
         async def upload(media: Prepared) -> str:
-            try:
-                return await qq.upload_group_media(job["group"], media.data, media.filename, media.file_type)
-            except QQError as exc:
-                if (exc.code != 850012 or len(media.data) <= DIRECT_UPLOAD_LIMIT
-                        or media.file_type not in (QQ_IMAGE, QQ_VIDEO) or self._superseded_media(job)):
-                    raise
-                # Bypass the failing chunk merge with one smaller direct upload.
-                kind = "m.image" if media.file_type == QQ_IMAGE else "m.video"
-                try:
-                    small = await prepare(media.data, kind, "", media.filename, limit=DIRECT_UPLOAD_LIMIT)
-                except (Unfit, OSError, TimeoutError):
-                    raise exc from None
-                if len(small.data) > DIRECT_UPLOAD_LIMIT or self._superseded_media(job):
-                    raise
-                return await qq.upload_group_media(job["group"], small.data, small.filename, small.file_type)
+            return await qq.upload_group_media(job["group"], media.data, media.filename, media.file_type)
 
         async def send_upload_failure(*, after_label: bool = False) -> None:
             # Reuse the text fallback after upload-local retries without

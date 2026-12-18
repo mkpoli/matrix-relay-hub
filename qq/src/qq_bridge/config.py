@@ -199,9 +199,11 @@ def load(path: str | Path) -> Config:
         raise ConfigError("[attachment_notice] must be a table")
     notice_above = notice_raw.get("above_mb")
     if notice_above is not None and (
-        isinstance(notice_above, bool) or not isinstance(notice_above, (int, float)) or notice_above <= 0
+        isinstance(notice_above, bool)
+        or not isinstance(notice_above, (int, float))
+        or not 0 < notice_above <= 1024 * 1024
     ):
-        raise ConfigError("attachment_notice.above_mb must be a positive number")
+        raise ConfigError("attachment_notice.above_mb must be a positive number of megabytes")
     notice_label = notice_raw.get("label", "")
     if not isinstance(notice_label, str):
         raise ConfigError("attachment_notice.label must be a string")

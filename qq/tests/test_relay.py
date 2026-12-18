@@ -4927,9 +4927,10 @@ def test_attachment_notice_config_is_read_and_validated(tmp_path) -> None:
     assert cfg.attachment_notice.above_bytes == 10 * 1024 * 1024
     assert cfg.attachment_notice.label == "Discord"
     assert load(example).attachment_notice.above_bytes is None
-    base.write_text(text + "\n[attachment_notice]\nabove_mb = 0\n", encoding="utf-8")
-    with pytest.raises(ConfigError):
-        load(base)
+    for bad in ("0", "nan", "inf", "1e308", "true"):
+        base.write_text(text + f"\n[attachment_notice]\nabove_mb = {bad}\n", encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load(base)
 
 
 def test_qq_oversized_attachment_ignores_malformed_declared_sizes() -> None:

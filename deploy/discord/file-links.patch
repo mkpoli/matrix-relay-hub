@@ -1,0 +1,420 @@
+diff --git a/config/bridge.go b/config/bridge.go
+index c546aa8..f02c147 100644
+--- a/config/bridge.go
++++ b/config/bridge.go
+@@ -40,6 +40,8 @@ type BridgeConfig struct {
+ 	PublicAddress  string `yaml:"public_address"`
+ 	AvatarProxyKey string `yaml:"avatar_proxy_key"`
+ 
++	LinkAttachmentsAboveMB int `yaml:"link_attachments_above_mb"`
++
+ 	DeliveryReceipts            bool `yaml:"delivery_receipts"`
+ 	MessageStatusEvents         bool `yaml:"message_status_events"`
+ 	MessageErrorNotices         bool `yaml:"message_error_notices"`
+diff --git a/config/upgrade.go b/config/upgrade.go
+index 3d7a9fa..a808c66 100644
+--- a/config/upgrade.go
++++ b/config/upgrade.go
+@@ -41,6 +41,7 @@ func DoUpgrade(helper *up.Helper) {
+ 	}
+ 	helper.Copy(up.Int, "bridge", "startup_private_channel_create_limit")
+ 	helper.Copy(up.Str|up.Null, "bridge", "public_address")
++	helper.Copy(up.Int, "bridge", "link_attachments_above_mb")
+ 	if apkey, ok := helper.Get(up.Str, "bridge", "avatar_proxy_key"); !ok || apkey == "generate" {
+ 		helper.Set(up.Str, random.String(32), "bridge", "avatar_proxy_key")
+ 	} else {
+diff --git a/example-config.yaml b/example-config.yaml
+index 0c1ab13..3d27627 100644
+--- a/example-config.yaml
++++ b/example-config.yaml
+@@ -116,6 +116,10 @@ bridge:
+     public_address: null
+     # A random key used to sign the avatar URLs. The bridge will only accept requests with a valid signature.
+     avatar_proxy_key: generate
++    # Relayed Matrix attachments above this size in MiB are sent as a download link served from the
++    # /mautrix-discord/file/{server}/{id}/{hash}/{filename} endpoint on public_address, because Discord
++    # refuses the upload. Match the guild's upload limit; 0 disables the links.
++    link_attachments_above_mb: 10
+ 
+     portal_message_buffer: 128
+ 
+diff --git a/filelink.go b/filelink.go
+new file mode 100644
+index 0000000..cd4ddd5
+--- /dev/null
++++ b/filelink.go
+@@ -0,0 +1,163 @@
++package main
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"fmt"
++	"io"
++	"mime"
++	"net/http"
++	"net/url"
++	"strings"
++
++	"github.com/gorilla/mux"
++	"maunium.net/go/mautrix"
++	"maunium.net/go/mautrix/event"
++	"maunium.net/go/mautrix/id"
++)
++
++const fileProxyPrefix = "/mautrix-discord/file/"
++
++// Media types a browser may display on the bridge's public origin. Everything else is served as a download.
++var fileProxyInlineTypes = map[string]bool{
++	"application/pdf": true,
++	"image/png":       true,
++	"image/jpeg":      true,
++	"image/gif":       true,
++	"image/webp":      true,
++	"video/mp4":       true,
++	"video/webm":      true,
++	"audio/mpeg":      true,
++	"audio/ogg":       true,
++	"audio/wav":       true,
++}
++
++// The proxy streams files of any size, so it must not inherit the bot client's total request timeout.
++var fileProxyClient = &http.Client{}
++
++func (br *DiscordBridge) hashFileProxyURL(mxc id.ContentURI) (string, []byte) {
++	path := fmt.Sprintf("%s%s/%s/", fileProxyPrefix, mxc.Homeserver, mxc.FileID)
++	checksum := hmac.New(sha256.New, []byte(br.Config.Bridge.AvatarProxyKey))
++	checksum.Write([]byte(path))
++	return path, checksum.Sum(nil)
++}
++
++func (br *DiscordBridge) makeFileProxyURL(mxc id.ContentURI, filename string) string {
++	if br.Config.Bridge.PublicAddress == "" {
++		return ""
++	}
++	path, checksum := br.hashFileProxyURL(mxc)
++	filename = strings.NewReplacer("/", "_", "\\", "_").Replace(filename)
++	if filename == "" || filename == "." || filename == ".." {
++		filename = "file"
++	}
++	return br.Config.Bridge.PublicAddress + path + base64.RawURLEncoding.EncodeToString(checksum) + "/" + url.PathEscape(filename)
++}
++
++func (br *DiscordBridge) serveFileProxy(w http.ResponseWriter, r *http.Request) {
++	vars := mux.Vars(r)
++	mxc := id.ContentURI{
++		Homeserver: vars["server"],
++		FileID:     vars["mediaID"],
++	}
++	checksum, err := base64.RawURLEncoding.DecodeString(vars["checksum"])
++	if err != nil || len(checksum) != 32 {
++		w.WriteHeader(http.StatusNotFound)
++		return
++	}
++	_, expectedChecksum := br.hashFileProxyURL(mxc)
++	if !hmac.Equal(checksum, expectedChecksum) {
++		w.WriteHeader(http.StatusNotFound)
++		return
++	}
++
++	cli := br.Bot.Client
++	downloadURL := cli.GetDownloadURL(mxc)
++	authedMedia := cli.SpecVersions.ContainsGreaterOrEqual(mautrix.SpecV111)
++	if authedMedia {
++		downloadURL = cli.BuildClientURL("v1", "media", "download", mxc.Homeserver, mxc.FileID)
++	}
++	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, downloadURL, nil)
++	if err != nil {
++		w.WriteHeader(http.StatusInternalServerError)
++		return
++	}
++	req.Header.Set("User-Agent", cli.UserAgent+" (file proxy)")
++	if authedMedia {
++		req.Header.Set("Authorization", "Bearer "+cli.AccessToken)
++	}
++	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
++		req.Header.Set("Range", rangeHeader)
++	}
++	resp, err := fileProxyClient.Do(req)
++	if err != nil {
++		br.ZLog.Warn().Err(err).Msg("Failed to download file to proxy")
++		w.WriteHeader(http.StatusBadGateway)
++		return
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
++		br.ZLog.Warn().Int("status", resp.StatusCode).Msg("Homeserver refused file proxy download")
++		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
++			w.WriteHeader(resp.StatusCode)
++		} else {
++			w.WriteHeader(http.StatusBadGateway)
++		}
++		return
++	}
++
++	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
++	if err != nil || contentType == "" {
++		contentType = "application/octet-stream"
++	}
++	disposition := "attachment"
++	if fileProxyInlineTypes[contentType] {
++		disposition = "inline"
++	}
++	header := w.Header()
++	header.Set("Content-Type", contentType)
++	header.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": vars["filename"]}))
++	header.Set("X-Content-Type-Options", "nosniff")
++	header.Set("Content-Security-Policy", "sandbox; default-src 'none'")
++	header.Set("Cache-Control", "public, max-age=31536000, immutable")
++	for _, key := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
++		if value := resp.Header.Get(key); value != "" {
++			header.Set(key, value)
++		}
++	}
++	w.WriteHeader(resp.StatusCode)
++	_, _ = io.Copy(w, resp.Body)
++}
++
++func formatFileSize(size int) string {
++	const unit = 1024
++	switch {
++	case size >= unit*unit*unit:
++		return fmt.Sprintf("%.2f GB", float64(size)/(unit*unit*unit))
++	case size >= unit*unit:
++		return fmt.Sprintf("%.1f MB", float64(size)/(unit*unit))
++	case size >= unit:
++		return fmt.Sprintf("%.1f KB", float64(size)/unit)
++	default:
++		return fmt.Sprintf("%d B", size)
++	}
++}
++
++// oversizedFileLink returns the Discord message line that stands in for an attachment above the
++// configured size, or an empty string when the attachment should be uploaded as usual.
++func (portal *Portal) oversizedFileLink(content *event.MessageEventContent, filename string, size int) string {
++	limit := portal.bridge.Config.Bridge.LinkAttachmentsAboveMB * 1024 * 1024
++	if limit <= 0 || size <= limit || content.File != nil {
++		return ""
++	}
++	mxc, err := content.URL.Parse()
++	if err != nil || mxc.IsEmpty() {
++		return ""
++	}
++	link := portal.bridge.makeFileProxyURL(mxc, filename)
++	if link == "" {
++		return ""
++	}
++	return fmt.Sprintf("📎 %s ([⬇ %s](%s))", escapeDiscordMarkdown(filename), formatFileSize(size), link)
++}
+diff --git a/filelink_test.go b/filelink_test.go
+new file mode 100644
+index 0000000..12d70e1
+--- /dev/null
++++ b/filelink_test.go
+@@ -0,0 +1,142 @@
++package main
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gorilla/mux"
++	"github.com/rs/zerolog"
++	"maunium.net/go/mautrix"
++	"maunium.net/go/mautrix/appservice"
++	"maunium.net/go/mautrix/event"
++	"maunium.net/go/mautrix/id"
++
++	"go.mau.fi/mautrix-discord/config"
++)
++
++func newFileLinkBridge(t *testing.T, homeserverURL string) *DiscordBridge {
++	t.Helper()
++	br := &DiscordBridge{Config: &config.Config{}}
++	br.Config.Bridge.PublicAddress = "https://bridge.example.org"
++	br.Config.Bridge.AvatarProxyKey = "test-key"
++	br.Config.Bridge.LinkAttachmentsAboveMB = 10
++	log := zerolog.Nop()
++	br.ZLog = &log
++	if homeserverURL != "" {
++		client, err := mautrix.NewClient(homeserverURL, "@bot:example.org", "bot-token")
++		if err != nil {
++			t.Fatal(err)
++		}
++		client.SpecVersions = &mautrix.RespVersions{Versions: []mautrix.SpecVersion{mautrix.SpecV111}}
++		br.Bot = &appservice.IntentAPI{Client: client}
++	}
++	return br
++}
++
++func TestOversizedFileLink(t *testing.T) {
++	portal := &Portal{bridge: newFileLinkBridge(t, "")}
++	content := &event.MessageEventContent{
++		MsgType: event.MsgFile,
++		URL:     "mxc://example.org/abc123",
++	}
++	const mib = 1024 * 1024
++
++	if link := portal.oversizedFileLink(content, "small.pdf", 10*mib); link != "" {
++		t.Errorf("file at the limit should upload, got %q", link)
++	}
++
++	link := portal.oversizedFileLink(content, "字汇补1 [a]/b_c.pdf", 115*mib+mib/2)
++	if !strings.HasPrefix(link, `📎 字汇补1 [a]/b\_c.pdf ([⬇ 115.5 MB](https://bridge.example.org/mautrix-discord/file/example.org/abc123/`) {
++		t.Errorf("unexpected link line %q", link)
++	}
++	if !strings.HasSuffix(link, "/%E5%AD%97%E6%B1%87%E8%A1%A51%20%5Ba%5D_b_c.pdf))") {
++		t.Errorf("unexpected filename segment in %q", link)
++	}
++
++	portal.bridge.Config.Bridge.LinkAttachmentsAboveMB = 0
++	if link := portal.oversizedFileLink(content, "big.pdf", 115*mib); link != "" {
++		t.Errorf("disabled threshold should upload, got %q", link)
++	}
++	portal.bridge.Config.Bridge.LinkAttachmentsAboveMB = 10
++
++	encrypted := &event.MessageEventContent{MsgType: event.MsgFile, File: &event.EncryptedFileInfo{URL: "mxc://example.org/abc123"}}
++	if link := portal.oversizedFileLink(encrypted, "big.pdf", 115*mib); link != "" {
++		t.Errorf("encrypted file should not be linked, got %q", link)
++	}
++
++	portal.bridge.Config.Bridge.PublicAddress = ""
++	if link := portal.oversizedFileLink(content, "big.pdf", 115*mib); link != "" {
++		t.Errorf("link needs a public address, got %q", link)
++	}
++}
++
++func TestServeFileProxy(t *testing.T) {
++	const body = "%PDF-1.7 0123456789"
++	homeserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/_matrix/client/v1/media/download/example.org/abc123" || r.Header.Get("Authorization") != "Bearer bot-token" {
++			w.WriteHeader(http.StatusNotFound)
++			return
++		}
++		w.Header().Set("Content-Type", "application/pdf")
++		if r.Header.Get("Range") == "bytes=0-3" {
++			w.Header().Set("Content-Range", "bytes 0-3/19")
++			w.Header().Set("Content-Length", "4")
++			w.WriteHeader(http.StatusPartialContent)
++			_, _ = io.WriteString(w, body[:4])
++			return
++		}
++		w.Header().Set("Content-Length", "19")
++		_, _ = io.WriteString(w, body)
++	}))
++	defer homeserver.Close()
++
++	br := newFileLinkBridge(t, homeserver.URL)
++	router := mux.NewRouter()
++	router.HandleFunc(fileProxyPrefix+"{server}/{mediaID}/{checksum}/{filename}", br.serveFileProxy).Methods(http.MethodGet)
++	public := httptest.NewServer(router)
++	defer public.Close()
++
++	link := br.makeFileProxyURL(id.ContentURI{Homeserver: "example.org", FileID: "abc123"}, "字汇补1.pdf")
++	target := public.URL + strings.TrimPrefix(link, "https://bridge.example.org")
++
++	resp, err := http.Get(target)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, _ := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusOK || string(got) != body {
++		t.Fatalf("unexpected response %d %q", resp.StatusCode, got)
++	}
++	if resp.Header.Get("Content-Type") != "application/pdf" || resp.ContentLength != 19 {
++		t.Errorf("unexpected type %q or length %d", resp.Header.Get("Content-Type"), resp.ContentLength)
++	}
++	if disposition := resp.Header.Get("Content-Disposition"); !strings.HasPrefix(disposition, "inline; filename*=utf-8''%E5%AD%97") {
++		t.Errorf("unexpected disposition %q", disposition)
++	}
++
++	req, _ := http.NewRequest(http.MethodGet, target, nil)
++	req.Header.Set("Range", "bytes=0-3")
++	resp, err = http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, _ = io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusPartialContent || string(got) != "%PDF" || resp.Header.Get("Content-Range") != "bytes 0-3/19" {
++		t.Errorf("unexpected range response %d %q %q", resp.StatusCode, got, resp.Header.Get("Content-Range"))
++	}
++
++	forged := strings.Replace(target, "/abc123/", "/other/", 1)
++	resp, err = http.Get(forged)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusNotFound {
++		t.Errorf("forged media ID should be refused, got %d", resp.StatusCode)
++	}
++}
+diff --git a/main.go b/main.go
+index 2792443..1d54c9b 100644
+--- a/main.go
++++ b/main.go
+@@ -110,6 +110,7 @@ func (br *DiscordBridge) Start() {
+ 	}
+ 	if br.Config.Bridge.PublicAddress != "" {
+ 		br.AS.Router.HandleFunc("/mautrix-discord/avatar/{server}/{mediaID}/{checksum}", br.serveMediaProxy).Methods(http.MethodGet)
++		br.AS.Router.HandleFunc(fileProxyPrefix+"{server}/{mediaID}/{checksum}/{filename}", br.serveFileProxy).Methods(http.MethodGet)
+ 	}
+ 	br.DMA = newDirectMediaAPI(br)
+ 	br.WaitWebsocketConnected()
+diff --git a/portal.go b/portal.go
+index 5af22af..ec0f455 100644
+--- a/portal.go
++++ b/portal.go
+@@ -1658,17 +1658,41 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+ 			sendReq.Content = fmt.Sprintf("_%s_", sendReq.Content)
+ 		}
+ 	case event.MsgAudio, event.MsgFile, event.MsgImage, event.MsgVideo:
+-		data, err := downloadMatrixAttachment(portal.MainIntent(), content)
+-		if err != nil {
+-			go portal.sendMessageMetrics(evt, err, "Error downloading media in")
+-			return
+-		}
+ 		filename := content.Body
+ 		if content.FileName != "" && content.FileName != content.Body {
+ 			filename = content.FileName
+ 			sendReq.Content, sendReq.AllowedMentions = portal.parseMatrixHTML(content, parseAllowedLinkPreviews(evt.Content.Raw))
+ 		}
+ 
++		// Relayed and bot sends are bound by the guild's upload limit, which a logged-in user can exceed.
++		canLink := isWebhookSend || !sess.IsUser
++		var data []byte
++		var fileLink string
++		if canLink && content.Info != nil {
++			fileLink = portal.oversizedFileLink(content, filename, content.Info.Size)
++		}
++		if fileLink == "" {
++			var err error
++			data, err = downloadMatrixAttachment(portal.MainIntent(), content)
++			if err != nil {
++				go portal.sendMessageMetrics(evt, err, "Error downloading media in")
++				return
++			}
++			if canLink {
++				fileLink = portal.oversizedFileLink(content, filename, len(data))
++			}
++		}
++		if fileLink != "" {
++			if sendReq.Content != "" {
++				sendReq.Content += "\n"
++			}
++			sendReq.Content += fileLink
++			if sendReq.AllowedMentions == nil {
++				sendReq.AllowedMentions = &discordgo.MessageAllowedMentions{}
++			}
++			break
++		}
++
+ 		if evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true {
+ 			filename = "SPOILER_" + filename
+ 		}

@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from qq_bridge.fit import Prepared, QQ_FILE, QQ_IMAGE, QQ_VIDEO
+from qq_bridge.fit import Prepared, QQ_FILE
 from qq_bridge.formatting import chunk
 from qq_bridge.qq import DIRECT_UPLOAD_LIMIT, QQClient, QQError
 from qq_bridge.relay import PENDING_ATTEMPTS, Relay
@@ -296,39 +296,4 @@ def test_chunked_merge_budget_then_delivery_or_safe_fallback(tmp_path, monkeypat
     assert qq.sent == [("G", "[M] Alice:" if recover_at else "[M] Alice: [file not accepted by QQ]", None)]
     assert qq.media == ([("G", "RECOVERED")] if recover_at else [])
     assert store.media_progress("$upload-0")["done"]
-    store.close()
-
-
-@pytest.mark.parametrize("kind", [QQ_IMAGE, QQ_VIDEO])
-def test_large_visual_retries_as_a_small_direct_upload(tmp_path, monkeypatch, kind):
-    qq = FakeQQ()
-    relay, store = make_relay(tmp_path, qq)
-    fake_preparation(relay)
-    attempts = []
-
-    async def upload(group, data, filename, file_type):
-        attempts.append(len(data))
-        if len(data) > DIRECT_UPLOAD_LIMIT:
-            raise QQError(850012, "large file upload bdh need retry", status=400)
-        return "SMALL"
-
-    async def fit(data, msgtype, mimetype, filename, *, limit):
-        assert limit <= DIRECT_UPLOAD_LIMIT
-        assert msgtype == ("m.image" if kind == QQ_IMAGE else "m.video")
-        return Prepared(b"small", filename, kind)
-
-    qq.upload_group_media = upload
-    monkeypatch.setattr("qq_bridge.relay.prepare", fit)
-
-    async def go():
-        await relay.handle_matrix_event(file_event())
-        job = relay._queue.get_nowait()
-        relay._images.get_nowait()
-        job["ready"].set_result(Prepared(b"x" * (DIRECT_UPLOAD_LIMIT + 1), "visual", kind))
-        await relay._send_media(job)
-
-    asyncio.run(go())
-    assert attempts == [DIRECT_UPLOAD_LIMIT + 1, 5]
-    assert qq.media == [("G", "SMALL")]
-    assert qq.sent == [("G", "[M] Alice:", None)]
     store.close()

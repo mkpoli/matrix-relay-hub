@@ -21,8 +21,6 @@ from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
     QQ_FILE_TYPES,
-    QQ_IMAGE,
-    QQ_VIDEO,
     TOO_LARGE,
     UNREADABLE,
     Prepared,

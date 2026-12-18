@@ -24,6 +24,8 @@ TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=20)
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60)
 CHUNK_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
+# A direct upload carries up to about 14 MB of base64 in one request.
+DIRECT_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
 HEARTBEAT_SEND_TIMEOUT = 15.0
 DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024
 # The chunk merge answers 40034002 for pictures and videos of any size, so only
@@ -194,7 +196,7 @@ class QQClient:
             "POST",
             f"/v2/groups/{group_openid}/files",
             json=payload,
-            timeout=UPLOAD_TIMEOUT,
+            timeout=DIRECT_UPLOAD_TIMEOUT,
         )
         return response["file_info"]
 

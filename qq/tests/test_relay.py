@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -4855,6 +4856,81 @@ def test_qq_oversized_attachment_fast_fails_on_declared_size_and_formats_url(
     assert "rkey=abc" not in caplog.text
     assert store.event_for_qq("BIG-2") is not None
     store.close()
+
+
+def _relay_one_attachment(tmp_path, monkeypatch, notice, size):
+    from dataclasses import replace
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay._incoming = ROOM
+    relay.cfg = replace(relay.cfg, attachment_notice=notice)
+
+    async def fake_send_attachment(room_id, ghost, attachment, **kwargs):
+        return "$file"
+
+    monkeypatch.setattr(relay, "_send_attachment", fake_send_attachment)
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "PDF-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {
+                        "content_type": "application/pdf",
+                        "filename": "book.pdf",
+                        "size": size,
+                        "url": "https://gzc-download.ftn.qq.com/book.pdf",
+                    }
+                ],
+            },
+        )
+    )
+    sent = [content for _room, _ghost, content in relay.matrix.sent]
+    store.close()
+    return sent
+
+
+def test_qq_attachment_above_notice_size_is_relayed_and_named_in_text(tmp_path, monkeypatch) -> None:
+    from qq_bridge.config import AttachmentNoticeConfig
+
+    notice = AttachmentNoticeConfig(above_bytes=10 * 1024 * 1024, label="Discord")
+    assert _relay_one_attachment(tmp_path, monkeypatch, notice, 123_500_000) == [
+        {
+            "msgtype": "m.text",
+            "body": "[附件过大，Discord未转发: book.pdf (117.8 MiB)] https://gzc-download.ftn.qq.com/book.pdf",
+        }
+    ]
+
+
+def test_qq_attachment_at_or_below_notice_size_or_without_setting_gets_no_text(
+    tmp_path, monkeypatch
+) -> None:
+    from qq_bridge.config import AttachmentNoticeConfig
+
+    notice = AttachmentNoticeConfig(above_bytes=10 * 1024 * 1024, label="Discord")
+    assert _relay_one_attachment(tmp_path / "a", monkeypatch, notice, 10 * 1024 * 1024) == []
+    assert _relay_one_attachment(tmp_path / "b", monkeypatch, AttachmentNoticeConfig(), 123_500_000) == []
+
+
+def test_attachment_notice_config_is_read_and_validated(tmp_path) -> None:
+    from qq_bridge.config import ConfigError, load
+
+    base = tmp_path / "base.toml"
+    example = Path(__file__).resolve().parents[1] / "deploy" / "config.example.toml"
+    text = example.read_text(encoding="utf-8")
+    base.write_text(text + '\n[attachment_notice]\nabove_mb = 10\nlabel = " Discord "\n', encoding="utf-8")
+    cfg = load(base)
+    assert cfg.attachment_notice.above_bytes == 10 * 1024 * 1024
+    assert cfg.attachment_notice.label == "Discord"
+    assert load(example).attachment_notice.above_bytes is None
+    for bad in ("0", "nan", "inf", "1e308", "true"):
+        base.write_text(text + f"\n[attachment_notice]\nabove_mb = {bad}\n", encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load(base)
 
 
 def test_qq_oversized_attachment_ignores_malformed_declared_sizes() -> None:

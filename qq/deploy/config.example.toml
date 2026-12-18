@@ -40,6 +40,12 @@ enabled = true
 # Skip sending og:image for root / locale homepages and default site-wide OG images on these domains (page-specific cards still send images).
 # skip_homepage_image_domains = ["example.org"]
 
+# Bridges to other networks drop files above their own upload limit. A QQ file larger than this is
+# still relayed, followed by a text line with its name, size and link for the network that misses it.
+# [attachment_notice]
+# above_mb = 10
+# label = "Discord"
+
 [translate]
 # Send a QQ-only follow-up translation for non-Chinese Matrix messages.
 enabled = false

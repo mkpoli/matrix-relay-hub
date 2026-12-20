@@ -8405,3 +8405,40 @@ def test_empty_persona_echo_prefers_the_media_send(tmp_path) -> None:
     relay._record_persona_echo("", "G", "Q1", "REF1")
     assert store.ref_target("G", "REF1") == (ROOM, "$media")
     store.close()
+
+
+def test_ghost_join_403_falls_back_to_bot_mxid_with_sender_prefix(tmp_path) -> None:
+    from qq_bridge.matrix import MatrixError
+
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    orig_join = relay.matrix.join
+
+    async def broken_ghost_join(room_id: str, user_id: str) -> None:
+        if user_id == "@qq_a503:example.org":
+            raise MatrixError(
+                403,
+                '{"errcode":"M_FORBIDDEN","error":"Auth check failed: missing field `membership`"}',
+            )
+        await orig_join(room_id, user_id)
+
+    relay.matrix.join = broken_ghost_join
+
+    async def go() -> None:
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-403-1",
+                "group_openid": "G",
+                "author": {"member_openid": "A503", "username": "Roysama"},
+                "content": "请问这个字怎么写",
+            },
+        )
+
+    asyncio.run(go())
+    assert len(relay.matrix.sent) == 1
+    room_id, sender, payload = relay.matrix.sent[0]
+    assert room_id == ROOM
+    assert sender == relay.bot_mxid
+    assert payload["body"] == "Roysama: 请问这个字怎么写"
+    store.close()

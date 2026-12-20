@@ -3043,6 +3043,7 @@ class Relay:
             return
         avatar_url = author.get("avatar") if isinstance(author.get("avatar"), str) else None
         ghost = await self._ghost(group, room_id, member_id, name, avatar_url=avatar_url)
+        ghost_fallback = ghost == self.bot_mxid
         ref_idx = self._scene_index(data, "msg_idx")
         member_ref = ref_idx or qq_id
         if member_ref:
@@ -3149,6 +3150,19 @@ class Relay:
                 mention_targets=mention_targets,
             )
             sticker_fallback = sticker_labels(content)
+        if ghost_fallback and name:
+            if body and not suppress_face_text:
+                body = f"{name}: {body}"
+                if html_body:
+                    html_body = f"<strong>{html.escape(name)}</strong>: {html_body}"
+            elif attachments or resolved_faces:
+                body = f"[{name}]"
+                html_body = ""
+                suppress_face_text = False
+            if fallback_body:
+                fallback_body = f"{name}: {fallback_body}"
+                if fallback_html:
+                    fallback_html = f"<strong>{html.escape(name)}</strong>: {fallback_html}"
         text_sent = False
         mentions_sent = False
 
@@ -4260,6 +4274,15 @@ class Relay:
                 await self.matrix.join(room_id, mxid)
                 self._joined.add(key)
             except MatrixError as exc:
+                if exc.status == 403:
+                    log.warning(
+                        "cannot join %s to %s (falling back to %s): %s",
+                        mxid,
+                        room_id,
+                        self.bot_mxid,
+                        exc,
+                    )
+                    return self.bot_mxid
                 log.warning("cannot join %s to %s: %s", mxid, room_id, exc)
         return mxid
 

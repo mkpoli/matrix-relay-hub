@@ -1938,11 +1938,27 @@ def test_unresolved_quote_prepends_fallback_quote_preview(tmp_path):
     d2["msg_elements"] = [{"msg_idx": "UNKNOWN2", "attachments": [{"content_type": "image/png"}]}]
     asyncio.run(relay._on_group_message(d2))
 
-    p1, p2 = [content for _, _, content in relay.matrix.sent]
+    # Later-element quote preview and non-image attachment label ([文件])
+    d3 = qq_group_message("看到了", msg_id="U3", own_idx="UO3")
+    d3["message_type"] = 103
+    d3["msg_elements"] = [{}, {"msg_idx": "UNKNOWN3", "attachments": [{"content_type": "application/pdf"}]}]
+    asyncio.run(relay._on_group_message(d3))
+
+    # List-shaped parallel_message resolves to stored target
+    store.add_message("Q_PLIST", "G", ROOM, "$plist_target", "REF_PLIST", "matrix")
+    d4 = qq_group_message("from list", msg_id="U4", own_idx="UO4")
+    d4["message_type"] = 103
+    d4["parallel_message"] = [{"msg_idx": "REF_PLIST"}]
+    asyncio.run(relay._on_group_message(d4))
+
+    p1, p2, p3, p4 = [content for _, _, content in relay.matrix.sent]
     assert "m.relates_to" not in p1
     assert p1["body"].startswith("> 大肥魚: 群籍玉篇校異圖\n\n你这乱对应")
     assert "m.relates_to" not in p2
     assert p2["body"].startswith("> [图片]\n\n不对")
+    assert "m.relates_to" not in p3
+    assert p3["body"].startswith("> [文件]\n\n看到了")
+    assert p4["m.relates_to"] == {"m.in_reply_to": {"event_id": "$plist_target"}}
     store.close()
 
 

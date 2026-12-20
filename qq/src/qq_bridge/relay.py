@@ -3185,10 +3185,16 @@ class Relay:
                 mention_targets=mention_targets,
             )
             sticker_fallback = sticker_labels(content)
-        if unresolved_quote and body:
-            body = f"> {unresolved_quote}\n\n{body}"
-            if html_body:
-                html_body = f"<blockquote>{html.escape(unresolved_quote)}</blockquote>{html_body}"
+        if unresolved_quote:
+            if body:
+                body = f"> {unresolved_quote}\n\n{body}"
+                if html_body:
+                    html_body = f"<blockquote>{html.escape(unresolved_quote)}</blockquote>{html_body}"
+            elif attachments or resolved_faces:
+                body = f"> {unresolved_quote}"
+                html_body = ""
+            if suppress_face_text:
+                suppress_face_text = False
         if ghost_fallback and name:
             if body:
                 body = f"{name}: {body}"
@@ -4580,17 +4586,30 @@ class Relay:
     def _unresolved_qq_quote_text(data: dict) -> str:
         """Best-effort single-line quote preview when a QQ type-103 reply target is not in store."""
         elements = data.get("msg_elements")
-        if not isinstance(elements, list) or not elements or not isinstance(elements[0], dict):
+        if not isinstance(elements, list):
             return ""
-        first = elements[0]
-        raw = str(first.get("content") or "").strip()
-        if raw:
-            snippet = " ".join(raw.split())
-            return snippet[:200] + ("…" if len(snippet) > 200 else "")
-        atts = first.get("attachments")
-        if isinstance(atts, list) and atts:
-            return "[图片]"
-        return ""
+        fallback_att = ""
+        for elem in elements:
+            if not isinstance(elem, dict):
+                continue
+            raw = str(elem.get("content") or "").strip()
+            if raw:
+                snippet = " ".join(raw.split())
+                return snippet[:200] + ("…" if len(snippet) > 200 else "")
+            if not fallback_att:
+                atts = elem.get("attachments")
+                if isinstance(atts, list) and atts:
+                    first_att = atts[0] if isinstance(atts[0], dict) else {}
+                    ctype = str(first_att.get("content_type") or "").lower()
+                    if ctype.startswith("image/"):
+                        fallback_att = "[图片]"
+                    elif ctype.startswith("video/"):
+                        fallback_att = "[视频]"
+                    elif ctype.startswith("audio/"):
+                        fallback_att = "[语音]"
+                    else:
+                        fallback_att = "[文件]"
+        return fallback_att
 
     async def _command(
         self, group: str, content: str, msg_id: str | None = None

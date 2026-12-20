@@ -3043,6 +3043,7 @@ class Relay:
             return
         avatar_url = author.get("avatar") if isinstance(author.get("avatar"), str) else None
         ghost = await self._ghost(group, room_id, member_id, name, avatar_url=avatar_url)
+        ghost_fallback = ghost == self.bot_mxid
         ref_idx = self._scene_index(data, "msg_idx")
         member_ref = ref_idx or qq_id
         if member_ref:
@@ -3149,6 +3150,18 @@ class Relay:
                 mention_targets=mention_targets,
             )
             sticker_fallback = sticker_labels(content)
+        if ghost_fallback and name:
+            if body:
+                body = f"{name}: {body}"
+                if html_body:
+                    html_body = f"<strong>{html.escape(name)}</strong>: {html_body}"
+            elif attachments and not resolved_faces:
+                body = f"[{name}]"
+                html_body = ""
+            if fallback_body:
+                fallback_body = f"{name}: {fallback_body}"
+                if fallback_html:
+                    fallback_html = f"<strong>{html.escape(name)}</strong>: {fallback_html}"
         text_sent = False
         mentions_sent = False
 
@@ -3259,17 +3272,38 @@ class Relay:
             if not face_sticker_sent and body:
                 await send_text_body()
             elif failed_faces:
+                failed_text = " ".join(failed_faces)
+                if ghost_fallback and name and not text_sent:
+                    failed_text = f"{name}: {failed_text}"
                 try:
                     event_id = await self.matrix.send_message(
                         room_id,
                         ghost,
-                        {"msgtype": "m.text", "body": " ".join(failed_faces)},
+                        {"msgtype": "m.text", "body": failed_text},
                     )
                     if event_id:
                         sent.append(event_id)
+                        text_sent = True
                 except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
                     log.warning(
                         "cannot send QQ face fallback to %s as %s: %s",
+                        room_id,
+                        ghost,
+                        exc,
+                    )
+            if ghost_fallback and name and face_sticker_sent and not text_sent:
+                try:
+                    event_id = await self.matrix.send_message(
+                        room_id,
+                        ghost,
+                        {"msgtype": "m.text", "body": f"[{name}]"},
+                    )
+                    if event_id:
+                        sent.append(event_id)
+                        text_sent = True
+                except (MatrixError, aiohttp.ClientError, TimeoutError) as exc:
+                    log.warning(
+                        "cannot send ghost fallback attribution to %s as %s: %s",
                         room_id,
                         ghost,
                         exc,
@@ -3415,6 +3449,9 @@ class Relay:
             and not resolved_faces
         ):
             bare_body, bare_html = self._format_bare_mentions(room_id, all_mentions)
+            if ghost_fallback and name:
+                bare_body = f"{name}: {bare_body}"
+                bare_html = f"<strong>{html.escape(name)}</strong>: {bare_html}"
             bare_payload: dict = {
                 "msgtype": "m.text",
                 "body": bare_body,
@@ -4260,6 +4297,15 @@ class Relay:
                 await self.matrix.join(room_id, mxid)
                 self._joined.add(key)
             except MatrixError as exc:
+                if exc.status == 403:
+                    log.warning(
+                        "cannot join %s to %s (falling back to %s): %s",
+                        mxid,
+                        room_id,
+                        self.bot_mxid,
+                        exc,
+                    )
+                    return self.bot_mxid
                 log.warning("cannot join %s to %s: %s", mxid, room_id, exc)
         return mxid
 

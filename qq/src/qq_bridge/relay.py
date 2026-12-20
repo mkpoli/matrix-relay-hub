@@ -4575,6 +4575,14 @@ class Relay:
         if isinstance(parallel, dict):
             _add(parallel.get("ref_msg_idx"))
             _add(parallel.get("msg_idx"))
+            nodes = parallel.get("msg_nodes")
+            if isinstance(nodes, list):
+                for node in nodes:
+                    if isinstance(node, dict):
+                        _add(node.get("ref_msg_idx"))
+                        _add(node.get("msg_idx"))
+                        _add(cls._scene_index(node, "ref_msg_idx"))
+                        _add(cls._scene_index(node, "msg_idx"))
         elif isinstance(parallel, list):
             for item in parallel:
                 if isinstance(item, dict):
@@ -4583,7 +4591,45 @@ class Relay:
         return found
 
     @staticmethod
-    def _unresolved_qq_quote_text(data: dict) -> str:
+    def _clean_qq_quote_content(raw: str) -> str:
+        """Extract clean quoted text from QQ's raw msg_elements content dump, stripping metadata and internal URLs."""
+        text = raw.strip()
+        if not text:
+            return ""
+        if "=== 消息" in text or "[消息内容]" in text or "[消息类型]" in text or "[附件" in text:
+            contents = [
+                " ".join(m.group(1).split())
+                for m in re.finditer(
+                    r"\[消息内容\]\s*(.*?)(?=\s*(?:\[(?:消息类型|关联消息|附件\d+|发送者|时间)\]|===|---|$))",
+                    text,
+                    flags=re.DOTALL,
+                )
+                if m.group(1).strip()
+            ]
+            att_labels: list[str] = []
+            for m in re.finditer(r"\[附件\d+\]\s*类型:([^\s\]]+)", text):
+                kind = m.group(1).strip()
+                label = {
+                    "图片": "[图片]",
+                    "视频": "[视频]",
+                    "语音": "[语音]",
+                }.get(kind, "[文件]")
+                if label not in att_labels:
+                    att_labels.append(label)
+            parts: list[str] = []
+            if contents:
+                parts.append(contents[0])
+            if att_labels:
+                parts.append(" ".join(att_labels))
+            text = " ".join(parts).strip()
+        text = re.sub(r"URL:https?://multimedia\.nt\.qq\.com\.cn\S*", "", text)
+        snippet = " ".join(text.split())
+        if not snippet:
+            return ""
+        return snippet[:200] + ("…" if len(snippet) > 200 else "")
+
+    @classmethod
+    def _unresolved_qq_quote_text(cls, data: dict) -> str:
         """Best-effort single-line quote preview when a QQ type-103 reply target is not in store."""
         elements = data.get("msg_elements")
         if not isinstance(elements, list):
@@ -4594,8 +4640,9 @@ class Relay:
                 continue
             raw = str(elem.get("content") or "").strip()
             if raw:
-                snippet = " ".join(raw.split())
-                return snippet[:200] + ("…" if len(snippet) > 200 else "")
+                cleaned = cls._clean_qq_quote_content(raw)
+                if cleaned:
+                    return cleaned
             if not fallback_att:
                 atts = elem.get("attachments")
                 if isinstance(atts, list) and atts:

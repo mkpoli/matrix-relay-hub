@@ -1951,7 +1951,27 @@ def test_unresolved_quote_prepends_fallback_quote_preview(tmp_path):
     d4["parallel_message"] = [{"msg_idx": "REF_PLIST"}]
     asyncio.run(relay._on_group_message(d4))
 
-    p1, p2, p3, p4 = [content for _, _, content in relay.matrix.sent]
+    # Structured QQ quote dump in msg_elements[0].content is cleaned without leaking metadata or URLs
+    d5 = qq_group_message("@UTAI物代 紅框是這個", msg_id="U5", own_idx="UO5")
+    d5["message_type"] = 103
+    d5["msg_elements"] = [{
+        "content": (
+            "=== 消息 1 ===\n[消息内容] 红框质量好高\n[消息类型] 引用消息\n[关联消息]\n"
+            "--- 第1条 ---\n[消息类型] 引用消息\n"
+            "[附件1] 类型:图片 文件名:FC5E2E0E.png 尺寸:1494x1106 大小:2.6MB "
+            "URL:https://multimedia.nt.qq.com.cn/download?appid=1407&rkey=SECRET"
+        ),
+    }]
+    asyncio.run(relay._on_group_message(d5))
+
+    # parallel_message.msg_nodes resolves to stored target
+    store.add_message("Q_NODE", "G", ROOM, "$node_target", "REF_NODE", "matrix")
+    d6 = qq_group_message("from msg_nodes", msg_id="U6", own_idx="UO6")
+    d6["message_type"] = 103
+    d6["parallel_message"] = {"msg_nodes": [{"msg_idx": "REF_NODE"}]}
+    asyncio.run(relay._on_group_message(d6))
+
+    p1, p2, p3, p4, p5, p6 = [content for _, _, content in relay.matrix.sent]
     assert "m.relates_to" not in p1
     assert p1["body"].startswith("> 大肥魚: 群籍玉篇校異圖\n\n你这乱对应")
     assert "m.relates_to" not in p2
@@ -1959,6 +1979,10 @@ def test_unresolved_quote_prepends_fallback_quote_preview(tmp_path):
     assert "m.relates_to" not in p3
     assert p3["body"].startswith("> [文件]\n\n看到了")
     assert p4["m.relates_to"] == {"m.in_reply_to": {"event_id": "$plist_target"}}
+    assert p5["body"] == "> 红框质量好高 [图片]\n\n@UTAI物代 紅框是這個"
+    assert "multimedia.nt.qq.com.cn" not in p5["body"]
+    assert "=== 消息" not in p5["body"]
+    assert p6["m.relates_to"] == {"m.in_reply_to": {"event_id": "$node_target"}}
     store.close()
 
 

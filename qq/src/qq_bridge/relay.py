@@ -3041,9 +3041,20 @@ class Relay:
             target = self.store.qq_target(ref_msg_id)
             if target and target[0] and (target[0] == self._incoming or target[0] in self._labels):
                 quoted_target = target
+        quoted_element_atts = self._quoted_element_attachments(data) if quoted_target is None else []
+        if quoted_target is None and quoted_element_atts:
+            for qatt in quoted_element_atts:
+                qfname = str(qatt.get("filename") or "").strip()
+                if not qfname:
+                    continue
+                target = self.store.media_target(group, qfname)
+                if target and target[0] and (target[0] == self._incoming or target[0] in self._labels):
+                    quoted_target = target
+                    break
         room_id = self._incoming
         reply_to: str | None = None
         unresolved_quote = ""
+        unresolved_quoted_atts: list[dict] = []
         if quoted_target is not None:
             room_id, reply_to = quoted_target
         elif data.get("message_type") == 103 or quoted_indexes or ref_msg_id:
@@ -3060,15 +3071,22 @@ class Relay:
                 else []
             )
             log.info(
-                "unresolved QQ quote group=%s type=%s quoted_indexes=%d has_msg_ref=%s elem_keys=%s parallel_keys=%s",
+                "unresolved QQ quote group=%s type=%s quoted_indexes=%d ref_prefix=%s has_msg_ref=%s elem_keys=%s parallel_keys=%s",
                 group,
                 data.get("message_type"),
                 len(quoted_indexes),
+                quoted_indexes[0][:16] if quoted_indexes else "",
                 bool(ref_msg_id),
                 elem_keys,
                 parallel_keys,
             )
             unresolved_quote = self._unresolved_qq_quote_text(data)
+            unresolved_quoted_atts = [
+                {**qatt, "trusted_qq_media": True}
+                for qatt in quoted_element_atts
+                if _attachment_download_url(qatt)
+                and str(qatt.get("content_type") or "").lower().startswith("image/")
+            ][:1]
         if room_id is None:
             log.warning(
                 "QQ message for %s cannot be posted: %s is not resolved",
@@ -3110,6 +3128,18 @@ class Relay:
                 else:
                     existing_by_url[key] = item
                     attachments.append(item)
+        if unresolved_quoted_atts:
+            seen_att_urls = {
+                normalize_media_url_key(str(item.get("url") or ""))
+                for item in attachments
+                if item.get("url")
+            }
+            for item in unresolved_quoted_atts:
+                ukey = normalize_media_url_key(str(item.get("url") or ""))
+                if not ukey or ukey not in seen_att_urls:
+                    attachments.append(item)
+                    if ukey:
+                        seen_att_urls.add(ukey)
 
         face_assets = await self._resolve_faces(content)
         face_images = {fid: asset.mxc for fid, asset in face_assets.items()}
@@ -3385,6 +3415,9 @@ class Relay:
                     **att_kwargs,
                 )
                 if event_id:
+                    att_fname = str(attachment.get("filename") or "").strip()
+                    if att_fname:
+                        self.store.set_media_target(group, att_fname, room_id, event_id)
                     if str(attachment.get("content_type") or "").startswith("image/"):
                         image_delivered += 1
                     sent.append(event_id)
@@ -4664,6 +4697,25 @@ class Relay:
                     else:
                         fallback_att = "[文件]"
         return fallback_att
+
+    @staticmethod
+    def _quoted_element_attachments(data: dict) -> list[dict]:
+        """Return attachment dicts carried inside `msg_elements` for a QQ quote (type 103)."""
+        if data.get("message_type") != 103:
+            return []
+        elements = data.get("msg_elements")
+        if not isinstance(elements, list):
+            return []
+        found: list[dict] = []
+        for elem in elements:
+            if not isinstance(elem, dict):
+                continue
+            atts = elem.get("attachments")
+            if isinstance(atts, list):
+                for att in atts:
+                    if isinstance(att, dict):
+                        found.append(att)
+        return found
 
     async def _command(
         self, group: str, content: str, msg_id: str | None = None

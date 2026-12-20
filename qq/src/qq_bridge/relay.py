@@ -4581,8 +4581,9 @@ class Relay:
                     if isinstance(node, dict):
                         _add(node.get("ref_msg_idx"))
                         _add(node.get("msg_idx"))
-                        _add(cls._scene_index(node, "ref_msg_idx"))
-                        _add(cls._scene_index(node, "msg_idx"))
+                        if isinstance(node.get("message_scene"), dict):
+                            _add(cls._scene_index(node, "ref_msg_idx"))
+                            _add(cls._scene_index(node, "msg_idx"))
         elif isinstance(parallel, list):
             for item in parallel:
                 if isinstance(item, dict):
@@ -4596,18 +4597,24 @@ class Relay:
         text = raw.strip()
         if not text:
             return ""
-        if "=== 消息" in text or "[消息内容]" in text or "[消息类型]" in text or "[附件" in text:
+        is_dump = bool(
+            re.search(
+                r"(?:^|\n)\s*(?:===\s*消息\s*\d+\s*===|\[(?:消息内容|消息类型|关联消息|附件\d+)\])",
+                text,
+            )
+        )
+        if is_dump:
             contents = [
                 " ".join(m.group(1).split())
                 for m in re.finditer(
-                    r"\[消息内容\]\s*(.*?)(?=\s*(?:\[(?:消息类型|关联消息|附件\d+|发送者|时间)\]|===|---|$))",
+                    r"(?:^|\n)\s*\[消息内容\]\s*(.*?)(?=(?:\n\s*(?:\[(?:消息类型|关联消息|附件\d+|发送者|时间)\]|===|---))|\Z)",
                     text,
                     flags=re.DOTALL,
                 )
                 if m.group(1).strip()
             ]
             att_labels: list[str] = []
-            for m in re.finditer(r"\[附件\d+\]\s*类型:([^\s\]]+)", text):
+            for m in re.finditer(r"(?:^|\n)\s*\[附件\d+\]\s*类型:([^\s\]]+)", text):
                 kind = m.group(1).strip()
                 label = {
                     "图片": "[图片]",

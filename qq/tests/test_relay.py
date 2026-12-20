@@ -1964,12 +1964,16 @@ def test_unresolved_quote_prepends_fallback_quote_preview(tmp_path):
     }]
     asyncio.run(relay._on_group_message(d5))
 
-    # parallel_message.msg_nodes resolves to stored target
+    # parallel_message.msg_nodes resolves to stored target even with non-dict message_scene
     store.add_message("Q_NODE", "G", ROOM, "$node_target", "REF_NODE", "matrix")
     d6 = qq_group_message("from msg_nodes", msg_id="U6", own_idx="UO6")
     d6["message_type"] = 103
-    d6["parallel_message"] = {"msg_nodes": [{"msg_idx": "REF_NODE"}]}
+    d6["parallel_message"] = {"msg_nodes": [{"msg_idx": "REF_NODE", "message_scene": "group"}]}
     asyncio.run(relay._on_group_message(d6))
+
+    # Literal bracket text and inline --- inside structured content are preserved
+    assert Relay._clean_qq_quote_content("请查看[附件说明]") == "请查看[附件说明]"
+    assert Relay._clean_qq_quote_content("=== 消息 1 ===\n[消息内容] before---after\n[消息类型] 文本") == "before---after"
 
     p1, p2, p3, p4, p5, p6 = [content for _, _, content in relay.matrix.sent]
     assert "m.relates_to" not in p1

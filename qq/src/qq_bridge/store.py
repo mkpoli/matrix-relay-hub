@@ -133,6 +133,15 @@ CREATE TABLE IF NOT EXISTS member_avatars (
     updated INTEGER NOT NULL,
     sha256 TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS media_refs (
+    group_openid TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (group_openid, filename)
+);
 """
 
 
@@ -397,6 +406,37 @@ class Store:
         if not row:
             return None
         return (row["room_id"] or None, row["event_id"])
+
+    def set_media_target(
+        self, group_openid: str, filename: str, room_id: str, event_id: str
+    ) -> None:
+        key = filename.strip().lower()
+        if not group_openid or not key or not room_id or not event_id:
+            return
+        self.conn.execute(
+            """
+            INSERT INTO media_refs(group_openid, filename, room_id, event_id, ts)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(group_openid, filename) DO UPDATE SET
+                room_id = excluded.room_id,
+                event_id = excluded.event_id,
+                ts = excluded.ts
+            """,
+            (group_openid, key, room_id, event_id, int(time.time())),
+        )
+        self.conn.commit()
+
+    def media_target(self, group_openid: str, filename: str) -> tuple[str, str] | None:
+        key = filename.strip().lower()
+        if not group_openid or not key:
+            return None
+        row = self.conn.execute(
+            "SELECT room_id, event_id FROM media_refs WHERE group_openid = ? AND filename = ?",
+            (group_openid, key),
+        ).fetchone()
+        if not row:
+            return None
+        return (row["room_id"], row["event_id"])
 
     def sent_count(self, event_id: str) -> int:
         """QQ messages posted for a Matrix event (a long text posts several)."""

@@ -1990,6 +1990,49 @@ def test_unresolved_quote_prepends_fallback_quote_preview(tmp_path):
     store.close()
 
 
+def test_quoted_image_resolves_by_media_filename_and_falls_back_to_uploading_quoted_image(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    store.set_media_target("G", "AD45CF53A36B53F70BCCE11F0052CD51.png", ROOM, "$img_ev")
+
+    # 1. Quoted image with mismatched msg_idx resolves via stored media filename (case-insensitive)
+    d1 = qq_group_message("大肥鱼，是这张图", msg_id="QI1", own_idx="QIO1")
+    d1["message_type"] = 103
+    d1["msg_elements"] = [{
+        "msg_idx": "MISMATCHED_REF",
+        "attachments": [{"filename": "ad45cf53a36b53f70bcce11f0052cd51.png", "content_type": "image/png"}],
+    }]
+    asyncio.run(relay._on_group_message(d1))
+    (p1,) = [content for _, _, content in relay.matrix.sent]
+    assert p1["m.relates_to"] == {"m.in_reply_to": {"event_id": "$img_ev"}}
+    assert p1["body"] == "大肥鱼，是这张图"
+
+    # 2. Unseen quoted image with a download URL is uploaded to Matrix so bots receive the actual image
+    uploaded: list[dict] = []
+
+    async def fake_send_att(room_id, ghost, att, **kwargs):
+        uploaded.append(att)
+        return "$uploaded_quoted_img"
+
+    relay._send_attachment = fake_send_att
+    d2 = qq_group_message("把这张图加进去", msg_id="QI2", own_idx="QIO2")
+    d2["message_type"] = 103
+    d2["msg_elements"] = [{
+        "msg_idx": "UNSEEN_REF",
+        "attachments": [{
+            "filename": "old_unseen.png",
+            "content_type": "image/png",
+            "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc",
+        }],
+    }]
+    asyncio.run(relay._on_group_message(d2))
+    assert len(uploaded) == 1
+    assert uploaded[0]["filename"] == "old_unseen.png"
+    assert uploaded[0]["trusted_qq_media"] is True
+    assert store.media_target("G", "old_unseen.png") == (ROOM, "$uploaded_quoted_img")
+    store.close()
+
+
 def test_qq_reply_routes_to_quoted_configured_room_and_preserves_chain(tmp_path):
     rooms = [
         RoomConfig(alias="#test:example.org", label="test"),

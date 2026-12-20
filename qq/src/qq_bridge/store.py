@@ -4,6 +4,7 @@ Matrix events still on their way to QQ."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -143,6 +144,9 @@ CREATE TABLE IF NOT EXISTS media_refs (
     PRIMARY KEY (group_openid, filename)
 );
 """
+
+
+_HASH_MEDIA_FILENAME_RE = re.compile(r"^[0-9a-f]{32}\.[a-z0-9]{1,8}$")
 
 
 class Store:
@@ -413,6 +417,8 @@ class Store:
         key = filename.strip().lower()
         if not group_openid or not key or not room_id or not event_id:
             return
+        if not _HASH_MEDIA_FILENAME_RE.match(key):
+            return
         self.conn.execute(
             """
             INSERT INTO media_refs(group_openid, filename, room_id, event_id, ts)
@@ -428,7 +434,7 @@ class Store:
 
     def media_target(self, group_openid: str, filename: str) -> tuple[str, str] | None:
         key = filename.strip().lower()
-        if not group_openid or not key:
+        if not group_openid or not key or not _HASH_MEDIA_FILENAME_RE.match(key):
             return None
         row = self.conn.execute(
             "SELECT room_id, event_id FROM media_refs WHERE group_openid = ? AND filename = ?",

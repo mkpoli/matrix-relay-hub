@@ -2007,29 +2007,40 @@ def test_quoted_image_resolves_by_media_filename_and_falls_back_to_uploading_quo
     assert p1["m.relates_to"] == {"m.in_reply_to": {"event_id": "$img_ev"}}
     assert p1["body"] == "大肥鱼，是这张图"
 
-    # 2. Unseen quoted image with a download URL is uploaded to Matrix so bots receive the actual image
+    # Generic non-hash filenames are not indexed to prevent cross-room collisions
+    store.set_media_target("G", "photo.png", "!other:example.org", "$other_ev")
+    assert store.media_target("G", "photo.png") is None
+
+    # 2. Unseen quoted image with a download URL is uploaded even when current message also has an attachment
     uploaded: list[dict] = []
 
     async def fake_send_att(room_id, ghost, att, **kwargs):
         uploaded.append(att)
-        return "$uploaded_quoted_img"
+        return f"$uploaded_{len(uploaded)}"
 
     relay._send_attachment = fake_send_att
-    d2 = qq_group_message("把这张图加进去", msg_id="QI2", own_idx="QIO2")
+    d2 = qq_group_message("对比这两张图", msg_id="QI2", own_idx="QIO2")
     d2["message_type"] = 103
+    d2["attachments"] = [{
+        "filename": "11111111111111111111111111111111.png",
+        "content_type": "image/png",
+        "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=cur",
+    }]
     d2["msg_elements"] = [{
         "msg_idx": "UNSEEN_REF",
         "attachments": [{
-            "filename": "old_unseen.png",
+            "filename": "22222222222222222222222222222222.png",
             "content_type": "image/png",
-            "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc",
+            "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=quoted",
         }],
     }]
     asyncio.run(relay._on_group_message(d2))
-    assert len(uploaded) == 1
-    assert uploaded[0]["filename"] == "old_unseen.png"
-    assert uploaded[0]["trusted_qq_media"] is True
-    assert store.media_target("G", "old_unseen.png") == (ROOM, "$uploaded_quoted_img")
+    assert [a["filename"] for a in uploaded] == [
+        "11111111111111111111111111111111.png",
+        "22222222222222222222222222222222.png",
+    ]
+    assert uploaded[1]["trusted_qq_media"] is True
+    assert store.media_target("G", "22222222222222222222222222222222.png") == (ROOM, "$uploaded_2")
     store.close()
 
 

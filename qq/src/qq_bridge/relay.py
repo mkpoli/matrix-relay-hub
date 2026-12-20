@@ -3128,8 +3128,18 @@ class Relay:
                 else:
                     existing_by_url[key] = item
                     attachments.append(item)
-        if not attachments and unresolved_quoted_atts:
-            attachments.extend(unresolved_quoted_atts)
+        if unresolved_quoted_atts:
+            seen_att_urls = {
+                normalize_media_url_key(str(item.get("url") or ""))
+                for item in attachments
+                if item.get("url")
+            }
+            for item in unresolved_quoted_atts:
+                ukey = normalize_media_url_key(str(item.get("url") or ""))
+                if not ukey or ukey not in seen_att_urls:
+                    attachments.append(item)
+                    if ukey:
+                        seen_att_urls.add(ukey)
 
         face_assets = await self._resolve_faces(content)
         face_images = {fid: asset.mxc for fid, asset in face_assets.items()}

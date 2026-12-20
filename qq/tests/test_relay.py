@@ -1890,6 +1890,62 @@ def test_a_quote_message_prefers_its_element_and_tolerates_empty_fields(tmp_path
     store.close()
 
 
+def test_quote_resolves_later_element_parallel_message_and_message_reference(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    store.add_message("Q_ELEM", "G", ROOM, "$elem_target", "REF_ELEM", "matrix")
+    store.add_message("Q_PAR", "G", ROOM, "$par_target", "REF_PAR", "matrix")
+    store.add_message("Q_REFID", "G", ROOM, "$refid_target", None, "matrix")
+
+    # Non-first msg_elements entry carries the matching msg_idx
+    d1 = qq_group_message("later elem", msg_id="M1", own_idx="O1")
+    d1["message_type"] = 103
+    d1["msg_elements"] = [{"content": "no idx"}, {"msg_idx": "REF_ELEM"}]
+    asyncio.run(relay._on_group_message(d1))
+
+    # parallel_message carries ref_msg_idx
+    d2 = qq_group_message("parallel ref", msg_id="M2", own_idx="O2")
+    d2["message_type"] = 103
+    d2["parallel_message"] = {"ref_msg_idx": "REF_PAR"}
+    asyncio.run(relay._on_group_message(d2))
+
+    # message_reference.message_id resolves via store.qq_target when ref_idx is absent
+    d3 = qq_group_message("msg ref id", msg_id="M3", own_idx="O3")
+    d3["message_type"] = 103
+    d3["message_reference"] = {"message_id": "Q_REFID"}
+    asyncio.run(relay._on_group_message(d3))
+
+    p1, p2, p3 = [content for _, _, content in relay.matrix.sent]
+    assert p1["m.relates_to"] == {"m.in_reply_to": {"event_id": "$elem_target"}}
+    assert p2["m.relates_to"] == {"m.in_reply_to": {"event_id": "$par_target"}}
+    assert p3["m.relates_to"] == {"m.in_reply_to": {"event_id": "$refid_target"}}
+    store.close()
+
+
+def test_unresolved_quote_prepends_fallback_quote_preview(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+
+    # Unresolved text quote prepends > snippet so Matrix users and bots see what was quoted
+    d1 = qq_group_message("你这乱对应", msg_id="U1", own_idx="UO1")
+    d1["message_type"] = 103
+    d1["msg_elements"] = [{"msg_idx": "UNKNOWN", "content": "大肥魚: 群籍玉篇校異圖"}]
+    asyncio.run(relay._on_group_message(d1))
+
+    # Unresolved image quote prepends > [图片]
+    d2 = qq_group_message("不对", msg_id="U2", own_idx="UO2")
+    d2["message_type"] = 103
+    d2["msg_elements"] = [{"msg_idx": "UNKNOWN2", "attachments": [{"content_type": "image/png"}]}]
+    asyncio.run(relay._on_group_message(d2))
+
+    p1, p2 = [content for _, _, content in relay.matrix.sent]
+    assert "m.relates_to" not in p1
+    assert p1["body"].startswith("> 大肥魚: 群籍玉篇校異圖\n\n你这乱对应")
+    assert "m.relates_to" not in p2
+    assert p2["body"].startswith("> [图片]\n\n不对")
+    store.close()
+
+
 def test_qq_reply_routes_to_quoted_configured_room_and_preserves_chain(tmp_path):
     rooms = [
         RoomConfig(alias="#test:example.org", label="test"),

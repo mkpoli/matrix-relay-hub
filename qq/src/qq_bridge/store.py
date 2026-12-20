@@ -388,6 +388,16 @@ class Store:
         ).fetchone()
         return row["event_id"] if row else None
 
+    def qq_target(self, qq_id: str) -> tuple[str | None, str] | None:
+        """Return `(room_id, event_id)` for a stored QQ message ID."""
+        row = self.conn.execute(
+            "SELECT room_id, event_id FROM messages WHERE qq_id = ? AND event_id IS NOT NULL",
+            (qq_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return (row["room_id"] or None, row["event_id"])
+
     def sent_count(self, event_id: str) -> int:
         """QQ messages posted for a Matrix event (a long text posts several)."""
         return self.conn.execute(

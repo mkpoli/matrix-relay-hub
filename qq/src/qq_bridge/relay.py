@@ -3020,20 +3020,55 @@ class Relay:
             log.debug("dropping redelivered QQ message %s", qq_id)
             return
         self._last_sent_event = ""
+        quoted_indexes = self._quoted_indexes(data)
         quoted_target = next(
             (
                 target
-                for quoted in self._quoted_indexes(data)
+                for quoted in quoted_indexes
                 if (target := self.store.ref_target(group, quoted))
                 and target[0]
                 and (target[0] == self._incoming or target[0] in self._labels)
             ),
             None,
         )
+        msg_ref = data.get("message_reference")
+        ref_msg_id = (
+            str(msg_ref.get("message_id") or "").strip()
+            if isinstance(msg_ref, dict)
+            else ""
+        )
+        if quoted_target is None and ref_msg_id:
+            target = self.store.qq_target(ref_msg_id)
+            if target and target[0] and (target[0] == self._incoming or target[0] in self._labels):
+                quoted_target = target
         room_id = self._incoming
         reply_to: str | None = None
+        unresolved_quote = ""
         if quoted_target is not None:
             room_id, reply_to = quoted_target
+        elif data.get("message_type") == 103 or quoted_indexes or ref_msg_id:
+            elems = data.get("msg_elements")
+            elem_keys = (
+                sorted(str(k) for k in elems[0])[:8]
+                if isinstance(elems, list) and elems and isinstance(elems[0], dict)
+                else []
+            )
+            parallel = data.get("parallel_message")
+            parallel_keys = (
+                sorted(str(k) for k in parallel)[:8]
+                if isinstance(parallel, dict)
+                else []
+            )
+            log.info(
+                "unresolved QQ quote group=%s type=%s quoted_indexes=%d has_msg_ref=%s elem_keys=%s parallel_keys=%s",
+                group,
+                data.get("message_type"),
+                len(quoted_indexes),
+                bool(ref_msg_id),
+                elem_keys,
+                parallel_keys,
+            )
+            unresolved_quote = self._unresolved_qq_quote_text(data)
         if room_id is None:
             log.warning(
                 "QQ message for %s cannot be posted: %s is not resolved",
@@ -3150,6 +3185,10 @@ class Relay:
                 mention_targets=mention_targets,
             )
             sticker_fallback = sticker_labels(content)
+        if unresolved_quote and body:
+            body = f"> {unresolved_quote}\n\n{body}"
+            if html_body:
+                html_body = f"<blockquote>{html.escape(unresolved_quote)}</blockquote>{html_body}"
         if ghost_fallback and name:
             if body:
                 body = f"{name}: {body}"
@@ -4508,19 +4547,50 @@ class Relay:
 
     @classmethod
     def _quoted_indexes(cls, data: dict) -> list[str]:
-        """The indexes a QQ reply may quote, best first: for a quote message (type 103) its first
-        element, which holds the quoted message and which the SDK ranks above the scene, then
-        the scene's `ref_msg_idx`."""
+        """The indexes a QQ reply may quote, best first: any `msg_idx`/`ref_msg_idx` on
+        `msg_elements` for quote messages (type 103), then `message_scene.ext` `ref_msg_idx`,
+        then any `msg_idx`/`ref_msg_idx` inside `parallel_message`."""
         found: list[str] = []
+
+        def _add(raw: object) -> None:
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned and cleaned not in found:
+                    found.append(cleaned)
+
         elements = data.get("msg_elements") or []
-        if data.get("message_type") == 103 and elements and isinstance(elements[0], dict):
-            element = str(elements[0].get("msg_idx") or "").strip()
-            if element:
-                found.append(element)
-        scene = cls._scene_index(data, "ref_msg_idx")
-        if scene and scene not in found:
-            found.append(scene)
+        if data.get("message_type") == 103 and isinstance(elements, list):
+            for elem in elements:
+                if isinstance(elem, dict):
+                    _add(elem.get("msg_idx"))
+                    _add(elem.get("ref_msg_idx"))
+        _add(cls._scene_index(data, "ref_msg_idx"))
+        parallel = data.get("parallel_message")
+        if isinstance(parallel, dict):
+            _add(parallel.get("ref_msg_idx"))
+            _add(parallel.get("msg_idx"))
+        elif isinstance(parallel, list):
+            for item in parallel:
+                if isinstance(item, dict):
+                    _add(item.get("ref_msg_idx"))
+                    _add(item.get("msg_idx"))
         return found
+
+    @staticmethod
+    def _unresolved_qq_quote_text(data: dict) -> str:
+        """Best-effort single-line quote preview when a QQ type-103 reply target is not in store."""
+        elements = data.get("msg_elements")
+        if not isinstance(elements, list) or not elements or not isinstance(elements[0], dict):
+            return ""
+        first = elements[0]
+        raw = str(first.get("content") or "").strip()
+        if raw:
+            snippet = " ".join(raw.split())
+            return snippet[:200] + ("…" if len(snippet) > 200 else "")
+        atts = first.get("attachments")
+        if isinstance(atts, list) and atts:
+            return "[图片]"
+        return ""
 
     async def _command(
         self, group: str, content: str, msg_id: str | None = None

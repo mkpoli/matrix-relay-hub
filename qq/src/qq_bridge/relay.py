@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlsplit
 
-from . import og, translate, twitter
+from . import multilingual, og, translate, twitter
 from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
@@ -1333,6 +1333,12 @@ class Relay:
             body = html_body if raw_custom_emojis else plain_body
             if not body.strip():
                 return
+            collapsed_multilingual = False
+            if self.cfg.chinese_only_announcements:
+                collapsed_body = multilingual.collapse_multilingual_to_chinese(body)
+                if collapsed_body != body:
+                    body = collapsed_body
+                    collapsed_multilingual = True
             links = twitter.find(body) if self.cfg.twitter else []
             og_links = (
                 og.find(
@@ -1475,6 +1481,7 @@ class Relay:
                 )
             if (
                 self.cfg.translate.enabled
+                and not collapsed_multilingual
                 and not sticker
                 and text_sent == 0
                 and event_id
@@ -2028,6 +2035,12 @@ class Relay:
             self.store.mark_edit_done(edit_id, target, 0)
             return
         body = raw_body
+        collapsed_multilingual = False
+        if self.cfg.chinese_only_announcements:
+            collapsed_body = multilingual.collapse_multilingual_to_chinese(body)
+            if collapsed_body != body:
+                body = collapsed_body
+                collapsed_multilingual = True
         if self.cfg.twitter and twitter.find(body):
             body = twitter.rewrite(body)
         name = await self._display_name(room_id, sender)
@@ -2052,10 +2065,14 @@ class Relay:
             "raw_body": raw_body,
             "stripped_html": new_stripped_html,
         }
-        if self.cfg.translate.enabled and translate.should_translate(
-            body,
-            sender=sender,
-            skip_senders=self.cfg.translate.skip_senders,
+        if (
+            self.cfg.translate.enabled
+            and not collapsed_multilingual
+            and translate.should_translate(
+                body,
+                sender=sender,
+                skip_senders=self.cfg.translate.skip_senders,
+            )
         ):
             edit_job["translate_job"] = {
                 "group": self.cfg.qq.group,

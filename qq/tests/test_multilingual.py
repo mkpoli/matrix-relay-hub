@@ -196,6 +196,20 @@ def test_collapse_handles_multi_paragraph_per_language_broadcast():
     )
 
 
+def test_collapse_preserves_english_citation_footer():
+    msg = (
+        "字形大圖譜已新增明代刻本切圖。\n\n"
+        "字形大圖譜에 明代 刻本 切圖를 追加했습니다.\n\n"
+        "字形大図譜に明代刻本の切り出しを追加しました。\n\n"
+        "Glyph Atlas has added crops from the Ming woodblock edition.\n\n"
+        "Source: The Example Archive · December 2026 https://example.org/source"
+    )
+    assert multilingual.collapse_multilingual_to_chinese(msg) == (
+        "字形大圖譜已新增明代刻本切圖。\n\n"
+        "Source: The Example Archive · December 2026 https://example.org/source"
+    )
+
+
 def test_collapse_leaves_non_4lang_messages_unchanged():
     # Single-language Chinese
     zh_only = "大家好，今天更新了字形大圖譜的切圖資料。"
@@ -250,6 +264,16 @@ label = "zh"
     with pytest.raises(config.ConfigError, match="chinese_only_announcements must be a boolean"):
         config.load(bad_path)
 
+    # Verify config.example.toml places chinese_only_announcements at root scope.
+    example = Path(__file__).resolve().parents[1] / "deploy" / "config.example.toml"
+    example_text = example.read_text(encoding="utf-8").replace(
+        "# chinese_only_announcements = true",
+        "chinese_only_announcements = false",
+    )
+    example_copy = tmp_path / "example.toml"
+    example_copy.write_text(example_text, encoding="utf-8")
+    assert config.load(example_copy).chinese_only_announcements is False
+
 
 def test_relay_collapses_4lang_announcement_and_skips_translation(tmp_path: Path):
     async def go():
@@ -278,10 +302,10 @@ def test_relay_collapses_4lang_announcement_and_skips_translation(tmp_path: Path
         relay._tagged = True
 
         body = (
-            "字形大圖譜已更新構形整理的編輯邏輯。\n\n"
-            "字形大圖譜의 構形 整理 編輯 方式을 改善했습니다.\n\n"
-            "字形大図譜の構形整理の挙動を更新しました。\n\n"
-            "Glyph Atlas now overwrites prior conflicting placements atomically. ✨"
+            "IDS工坊已上線：リ、ユ、コ、ス 等假名作為部件名時，現在會畫成對應的漢字部件。\n\n"
+            "IDS工坊에 反映했습니다. リ, ユ, コ, ス 같은 假名을 部件名으로 쓰면 該當 漢字 部件으로 그립니다.\n\n"
+            "IDS工坊に反映しました。リ、ユ、コ、スなどの仮名を部品名として使うと、対応する漢字部品で描画されます。\n\n"
+            "Live on IDS Workshop: kana component names like リ, ユ, コ, ス now render as their corresponding Han components. ✨"
         )
         await relay.handle_matrix_event(
             {
@@ -294,8 +318,11 @@ def test_relay_collapses_4lang_announcement_and_skips_translation(tmp_path: Path
         )
         job = relay._queue.get_nowait()
         assert job["group"] == "G_FISH"
-        assert job["text"] == "[atlas] 字形大圖譜已更新構形整理的編輯邏輯。 ✨"
-        # Collapsed text is purely Chinese, so no redundant QQ translation job is queued.
+        assert (
+            job["text"]
+            == "[atlas] IDS工坊已上線：リ、ユ、コ、ス 等假名作為部件名時，現在會畫成對應的漢字部件。 ✨"
+        )
+        # Collapsed announcements skip QQ translation even when Chinese prose quotes kana.
         assert relay._translate.empty()
         store.close()
 

@@ -1,6 +1,9 @@
 # Copy to the QQ data directory as config.toml and edit.
 # The file holds bridge and QQ credentials; keep it mode 600.
 
+# Keep only the Chinese section when relaying 4-language (ZH/KR/JA/EN) announcements to QQ.
+# chinese_only_announcements = true
+
 [matrix]
 homeserver = "http://your-homeserver:8008"
 domain = "example.org"
@@ -56,9 +59,6 @@ enabled = false
 # Matrix user IDs whose messages are never translated (e.g. the translator bot itself).
 # skip_senders = ["@translator:example.org"]
 # timeout = 20.0
-
-# Keep only the Chinese section when relaying 4-language (ZH/KR/JA/EN) announcements to QQ.
-# chinese_only_announcements = true
 
 # Optional dedicated QQ bot account(s) that speak natively for specific Matrix user(s)
 # (with their own QQ avatar, name, passive-reply pool, and 1,000/day proactive quota).

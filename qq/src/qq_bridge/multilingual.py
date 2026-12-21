@@ -187,15 +187,19 @@ def _try_extract(blocks: list[str], full_text: str, *, joiner: str) -> str | Non
                 runs.append((lang, [item]))
         if len(runs) != 4 or frozenset(seen) != _REQUIRED_LANGS:
             return None
+        if any(len(items_for_lang) > 2 for _, items_for_lang in runs):
+            return None
         return dict(runs)
 
     shared_footer: str | None = None
-    grouped = _group_runs(content)
-    if grouped is None and len(content) >= 5 and _is_shared_footer_block(content[-1]):
+    grouped: dict[str, list[str]] | None = None
+    if len(content) >= 5 and _is_shared_footer_block(content[-1]):
         candidate_footer = content[-1].strip()
         grouped = _group_runs(content[:-1])
         if grouped is not None:
             shared_footer = candidate_footer
+    if grouped is None:
+        grouped = _group_runs(content)
 
     if grouped is None:
         return None

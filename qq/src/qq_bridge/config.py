@@ -109,6 +109,7 @@ class Config:
     ignore_notices: bool
     state_path: Path
     relay_reactions: bool = True
+    chinese_only_announcements: bool = True
     twitter: bool = True
     og: OGConfig = OGConfig()
     translate: TranslateConfig = TranslateConfig()
@@ -341,6 +342,10 @@ def load(path: str | Path) -> Config:
             )
         )
 
+    chinese_only_announcements = raw.get("chinese_only_announcements", True)
+    if not isinstance(chinese_only_announcements, bool):
+        raise ConfigError("chinese_only_announcements must be a boolean")
+
     state = raw.get("state")
     state_path = Path(state) if state else path.parent / "state.sqlite3"
 
@@ -352,6 +357,7 @@ def load(path: str | Path) -> Config:
         ignore_notices=bool(raw.get("ignore_notices", True)),
         state_path=state_path,
         relay_reactions=bool(raw.get("relay_reactions", True)),
+        chinese_only_announcements=chinese_only_announcements,
         twitter=twitter_enabled,
         og=og_cfg,
         translate=translate_cfg,

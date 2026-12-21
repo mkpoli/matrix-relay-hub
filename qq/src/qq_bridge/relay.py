@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlsplit
 
-from . import og, translate, twitter
+from . import multilingual, og, translate, twitter
 from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
@@ -1333,6 +1333,8 @@ class Relay:
             body = html_body if raw_custom_emojis else plain_body
             if not body.strip():
                 return
+            if self.cfg.chinese_only_announcements:
+                body = multilingual.collapse_multilingual_to_chinese(body)
             links = twitter.find(body) if self.cfg.twitter else []
             og_links = (
                 og.find(
@@ -2028,6 +2030,8 @@ class Relay:
             self.store.mark_edit_done(edit_id, target, 0)
             return
         body = raw_body
+        if self.cfg.chinese_only_announcements:
+            body = multilingual.collapse_multilingual_to_chinese(body)
         if self.cfg.twitter and twitter.find(body):
             body = twitter.rewrite(body)
         name = await self._display_name(room_id, sender)

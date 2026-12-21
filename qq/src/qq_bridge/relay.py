@@ -647,6 +647,8 @@ class Relay:
                         )
                 elif norm_text:
                     self._recent_persona_msgs.append((group, msg_id, ref_idx, norm_text, now))
+                if matched_primary is None and not author.get("bot"):
+                    self._last_sent_context = None
         if event_type == "GROUP_AT_MESSAGE_CREATE":
             at_text = self._normalize_persona_at_text(str(data.get("content") or ""))
             log.info("persona %s QQ GROUP_AT_MESSAGE_CREATE group=%s len=%d", persona_name, group, len(at_text))
@@ -2611,7 +2613,7 @@ class Relay:
             )
             speaker = f"{prefix} → {reply_name}" if reply_name else prefix
 
-        if (
+        can_coalesce_label = (
             not skip_label
             and not isinstance(result, str)
             and custom_caption is None
@@ -2621,9 +2623,7 @@ class Relay:
             and not reply_name
             and not job.get("reaction")
             and not job.get("reference_event")
-            and self._is_same_speaker_continuation(job)
-        ):
-            skip_label = True
+        )
 
         if skip_label:
             label_parts: list[str] = []
@@ -2830,6 +2830,11 @@ class Relay:
                     mark_media_done()
                 return
         assert file_info is not None
+
+        # Re-check continuation after upload so any QQ message that arrived
+        # during the upload restores attribution.
+        if can_coalesce_label and self._is_same_speaker_continuation(job):
+            label_parts = []
 
         # QQ renders `content` on msg_type=7 below the image; send the label or
         # caption first as text so attribution and quotes always appear above media.
@@ -3994,6 +3999,8 @@ class Relay:
                     await self.qq.send_group_media(
                         group, info, msg_id=reply_id, msg_seq=seq
                     )
+                    self._last_sent_event = ""
+                    self._last_sent_context = None
                 except QQError as exc:
                     if exc.code == QQ_FORMAT_REFUSED and attempt == 0:
                         log.info(
@@ -4198,6 +4205,8 @@ class Relay:
                 await self.qq.send_group_media(
                     group, info, msg_id=img_msg_id, msg_seq=seq
                 )
+                self._last_sent_event = ""
+                self._last_sent_context = None
             except QQError as exc:
                 if (
                     reply_id is None

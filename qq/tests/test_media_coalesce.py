@@ -337,3 +337,78 @@ def test_captioned_or_replied_consecutive_media_still_sends_label(tmp_path: Path
         store.close()
 
     asyncio.run(go())
+
+
+def test_interleaving_during_upload_and_persona_at_message_restore_label(tmp_path: Path):
+    async def go():
+        persona = PersonaConfig(
+            name="fish",
+            matrix_users=("@bigfatfish:example.org",),
+            app_id="p_app",
+            app_secret="p_sec",
+            group="G_FISH",
+            strip_prefix=True,
+        )
+        cfg = _make_cfg(tmp_path, personas=(persona,))
+        store = Store(cfg.state_path)
+        qq = _FakeQQ()
+        fish_qq = _FakeQQ()
+        relay = Relay(cfg, store, _FakeMatrix(), qq, persona_clients={"fish": fish_qq})
+        relay._labels["!zh:example.org"] = "zh"
+        relay._labels["!atlas:example.org"] = "圖譜"
+        relay._incoming = "!zh:example.org"
+        relay._tagged = True
+
+        # First image establishes continuation context.
+        await relay._deliver_media(
+            _img_job(
+                group="G_FISH",
+                room="!atlas:example.org",
+                sender="@bigfatfish:example.org",
+                event_id="$u1",
+                filename="u1.png",
+                persona="fish",
+                strip_prefix=True,
+            ),
+            _prepared("u1.png"),
+        )
+
+        # Simulate a human @-mentioning the persona bot DURING upload of the second image.
+        orig_upload = fish_qq.upload_group_media
+
+        async def upload_with_interleave(group: str, data: bytes, filename: str, file_type: int) -> str:
+            await relay.on_persona_qq_event(
+                "fish",
+                "GROUP_AT_MESSAGE_CREATE",
+                {
+                    "id": "QQ_HUMAN_1",
+                    "group_openid": "G_FISH",
+                    "content": "問個問題",
+                    "author": {"member_openid": "U_HUMAN", "username": "千千結"},
+                },
+            )
+            return await orig_upload(group, data, filename, file_type)
+
+        fish_qq.upload_group_media = upload_with_interleave  # type: ignore[method-assign]
+        await relay._deliver_media(
+            _img_job(
+                group="G_FISH",
+                room="!atlas:example.org",
+                sender="@bigfatfish:example.org",
+                event_id="$u2",
+                filename="u2.png",
+                persona="fish",
+                strip_prefix=True,
+            ),
+            _prepared("u2.png"),
+        )
+
+        assert fish_qq.events == [
+            ("text", "G_FISH", "[圖譜]"),
+            ("media", "G_FISH", "file:u1.png"),
+            ("text", "G_FISH", "[圖譜]"),
+            ("media", "G_FISH", "file:u2.png"),
+        ]
+        store.close()
+
+    asyncio.run(go())

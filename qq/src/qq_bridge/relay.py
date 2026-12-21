@@ -72,6 +72,7 @@ log = logging.getLogger(__name__)
 MAX_MEDIA_DOWNLOAD = 120 * 1024 * 1024
 MAX_ANIMATED_CONVERT_BYTES = 16 * 1024 * 1024
 _MAX_DECLARED_SIZE_BYTES = 10**18
+CONSECUTIVE_MEDIA_LABEL_WINDOW = 120.0
 
 
 def _attachment_size_bytes(attachment: dict) -> int | None:
@@ -501,6 +502,7 @@ class Relay:
         self._avatar_backoff: dict[tuple[str, str], float] = {}
         self._last_edit_state: dict[str, tuple[str, str]] = {}
         self._last_sent_event: str | None = None
+        self._last_sent_context: tuple[str, str, str, float] | None = None
         self._joined: set[tuple[str, str]] = set()
         self._names: dict[tuple[str, str], tuple[str, float]] = {}
         self._room_members: dict[str, tuple[dict[str, str], float]] = {}
@@ -645,6 +647,8 @@ class Relay:
                         )
                 elif norm_text:
                     self._recent_persona_msgs.append((group, msg_id, ref_idx, norm_text, now))
+                if matched_primary is None and not author.get("bot"):
+                    self._last_sent_context = None
         if event_type == "GROUP_AT_MESSAGE_CREATE":
             at_text = self._normalize_persona_at_text(str(data.get("content") or ""))
             log.info("persona %s QQ GROUP_AT_MESSAGE_CREATE group=%s len=%d", persona_name, group, len(at_text))
@@ -1411,6 +1415,7 @@ class Relay:
                         "group": target_group,
                         "persona": persona_name,
                         "room": room_id,
+                        "sender": sender,
                         "event_id": event_id,
                         "text": part,
                         "reference": reference if index == 0 else None,
@@ -2353,8 +2358,25 @@ class Relay:
                                 )
                 if event_id and not event_id.startswith("command-"):
                     self._last_sent_event = event_id
+                    job_sender = job.get("sender")
+                    job_room = job.get("room")
+                    if (
+                        isinstance(job_sender, str)
+                        and job_sender
+                        and isinstance(job_room, str)
+                        and job_room
+                    ):
+                        self._last_sent_context = (
+                            send_group,
+                            job_room,
+                            job_sender,
+                            time.monotonic(),
+                        )
+                    else:
+                        self._last_sent_context = None
                 else:
                     self._last_sent_event = ""
+                    self._last_sent_context = None
                 log.info("sent to QQ group %s: %s", send_group, response.get("id"))
                 return True
 
@@ -2481,6 +2503,21 @@ class Relay:
         last = self.store.last_group_message(group)
         return last is not None and (last[0] != "matrix" or last[1] != event_id)
 
+    def _is_same_speaker_continuation(self, job: dict) -> bool:
+        """Return True when the immediately preceding QQ message was from the same
+        (group, room, sender) within CONSECUTIVE_MEDIA_LABEL_WINDOW seconds."""
+        ctx = self._last_sent_context
+        if ctx is None:
+            return False
+        prev_group, prev_room, prev_sender, prev_ts = ctx
+        if time.monotonic() - prev_ts > CONSECUTIVE_MEDIA_LABEL_WINDOW:
+            return False
+        return (
+            prev_group == job.get("group")
+            and prev_room == job.get("room")
+            and prev_sender == job.get("sender")
+        )
+
     async def _deliver_media(self, job: dict, result: Prepared | str) -> None:
         event_id = job.get("event_id") or ""
         media_index = int(job.get("media_index") or 0)
@@ -2565,6 +2602,7 @@ class Relay:
         room_tag = ""
         strip_prefix = bool(job.get("strip_prefix"))
         speaker = ""
+        reply_name = ""
         if not skip_label and custom_caption is None and not strip_prefix:
             prefix = await self._sender_prefix(job["room"], job["sender"])
             reply_name = await self._reply_target_name(
@@ -2574,6 +2612,18 @@ class Relay:
                 sticker=bool(job.get("sticker")),
             )
             speaker = f"{prefix} → {reply_name}" if reply_name else prefix
+
+        can_coalesce_label = (
+            not skip_label
+            and not isinstance(result, str)
+            and custom_caption is None
+            and not media_caption
+            and reference is None
+            and reply_to is None
+            and not reply_name
+            and not job.get("reaction")
+            and not job.get("reference_event")
+        )
 
         if skip_label:
             label_parts: list[str] = []
@@ -2781,6 +2831,11 @@ class Relay:
                 return
         assert file_info is not None
 
+        # Re-check continuation after upload so any QQ message that arrived
+        # during the upload restores attribution.
+        if can_coalesce_label and self._is_same_speaker_continuation(job):
+            label_parts = []
+
         # QQ renders `content` on msg_type=7 below the image; send the label or
         # caption first as text so attribution and quotes always appear above media.
         for idx, part in enumerate(label_parts):
@@ -2914,6 +2969,23 @@ class Relay:
         if job.get("persona") and job.get("room") and job.get("event_id"):
             self._record_persona_sent("", str(job["room"]), str(job["event_id"]))
         self._last_sent_event = event_id or ""
+        job_sender = job.get("sender")
+        job_room = job.get("room")
+        if (
+            not job.get("reaction")
+            and isinstance(job_sender, str)
+            and job_sender
+            and isinstance(job_room, str)
+            and job_room
+        ):
+            self._last_sent_context = (
+                job["group"],
+                job_room,
+                job_sender,
+                time.monotonic(),
+            )
+        else:
+            self._last_sent_context = None
         mark_media_done()
         log.info("sent media to QQ group %s: %s", job["group"], response.get("id"))
 
@@ -3030,6 +3102,7 @@ class Relay:
         command_text = strip_leading_mentions(content)
         if command_text.startswith("!qq"):
             self._last_sent_event = ""
+            self._last_sent_context = None
             await self._command(group, command_text, str(data.get("id") or "") or None)
             return
         qq_id = str(data.get("id") or "")
@@ -3037,6 +3110,7 @@ class Relay:
             log.debug("dropping redelivered QQ message %s", qq_id)
             return
         self._last_sent_event = ""
+        self._last_sent_context = None
         quoted_indexes = self._quoted_indexes(data)
         quoted_target = next(
             (
@@ -3875,6 +3949,7 @@ class Relay:
                 return delivered
             delivered = True
             self._last_sent_event = ""
+            self._last_sent_context = None
         if not delivered:
             return False
         log.info("expanded tweet %s for %s", post.link.status, group)
@@ -3924,6 +3999,8 @@ class Relay:
                     await self.qq.send_group_media(
                         group, info, msg_id=reply_id, msg_seq=seq
                     )
+                    self._last_sent_event = ""
+                    self._last_sent_context = None
                 except QQError as exc:
                     if exc.code == QQ_FORMAT_REFUSED and attempt == 0:
                         log.info(
@@ -4089,6 +4166,7 @@ class Relay:
                 return delivered
             delivered = True
             self._last_sent_event = ""
+            self._last_sent_context = None
         if not delivered:
             return False
         log.info("sent OG preview for %s to %s", _redact_url_for_log(card.url), group)
@@ -4127,6 +4205,8 @@ class Relay:
                 await self.qq.send_group_media(
                     group, info, msg_id=img_msg_id, msg_seq=seq
                 )
+                self._last_sent_event = ""
+                self._last_sent_context = None
             except QQError as exc:
                 if (
                     reply_id is None

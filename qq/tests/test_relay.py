@@ -4767,6 +4767,7 @@ def test_media_caption_and_sticker_mentions_quote_qq_member(tmp_path):
             prepared,
         )
         # 2. Uncaptioned image whose filename happens to start with `@渚` must NOT match.
+        relay._last_sent_context = None
         await relay._deliver_media(
             {
                 "kind": "media",

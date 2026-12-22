@@ -447,6 +447,16 @@ def _summarize_qq_payload(data: object) -> str:
     return text if len(text) <= 400 else text[:400] + "..."
 
 
+DIGEST_CONTENT_KEY = "org.glyphatlas.digest"
+
+
+def _is_digest_event(content: dict) -> bool:
+    if bool(content.get(DIGEST_CONTENT_KEY)):
+        return True
+    new_content = content.get("m.new_content")
+    return isinstance(new_content, dict) and bool(new_content.get(DIGEST_CONTENT_KEY))
+
+
 class Relay:
     def __init__(
         self,
@@ -1112,6 +1122,13 @@ class Relay:
             await self._handle_reaction(event, room_id, sender, label)
             return
         content = event.get("content") or {}
+        if (
+            self.cfg.skip_non_incoming_digests
+            and _is_digest_event(content)
+            and room_id != self._incoming
+        ):
+            log.debug("skipping non-incoming digest in %s (%s)", room_id, label)
+            return
         sticker = event_type == "m.sticker"
         if sticker:
             # A sticker has no msgtype; send it as the image or video it holds,

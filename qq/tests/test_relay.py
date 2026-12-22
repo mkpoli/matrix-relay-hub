@@ -8639,3 +8639,131 @@ def test_ghost_join_403_falls_back_to_bot_mxid_with_sender_prefix(tmp_path) -> N
     assert relay.matrix.sent[0][2]["body"].startswith("Roysama: ")
     assert "@person" in relay.matrix.sent[0][2]["body"]
     store.close()
+
+
+def test_skips_non_incoming_digests_but_keeps_incoming_digest_and_regular_chat(tmp_path):
+    relay, store = make_relay(
+        tmp_path,
+        FakeQQ(),
+        rooms=(
+            RoomConfig(alias="#in:example.org", label="中文"),
+            RoomConfig(alias="#ja:example.org", label="日本語"),
+        ),
+    )
+    relay._incoming = ROOM
+
+    # Non-incoming room digest (e.g. #ja, #ko, #vi, #en) is skipped.
+    ja_digest = {
+        "room_id": OTHER,
+        "sender": "@bigfatfish:example.org",
+        "type": "m.room.message",
+        "event_id": "$ja_digest",
+        "content": {
+            "msgtype": "m.text",
+            "body": "みなさん、こんにちは！大肥魚です",
+            "org.glyphatlas.digest": True,
+        },
+    }
+    asyncio.run(relay.handle_matrix_event(ja_digest))
+    assert relay._queue.empty()
+
+    # Edit to a non-incoming digest is also skipped.
+    ja_digest_edit = {
+        "room_id": OTHER,
+        "sender": "@bigfatfish:example.org",
+        "type": "m.room.message",
+        "event_id": "$ja_digest_edit",
+        "content": {
+            "msgtype": "m.text",
+            "body": "* updated",
+            "m.new_content": {
+                "msgtype": "m.text",
+                "body": "updated",
+                "org.glyphatlas.digest": True,
+            },
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$ja_digest"},
+        },
+    }
+    asyncio.run(relay.handle_matrix_event(ja_digest_edit))
+    assert relay._queue.empty()
+
+    # Regular chat in the non-incoming room is still relayed.
+    ja_chat = {
+        "room_id": OTHER,
+        "sender": "@alice:example.org",
+        "type": "m.room.message",
+        "event_id": "$ja_chat",
+        "content": {"msgtype": "m.text", "body": "こんにちは"},
+    }
+    asyncio.run(relay.handle_matrix_event(ja_chat))
+    job = relay._queue.get_nowait()
+    assert job["event_id"] == "$ja_chat"
+
+    # Incoming room (#zh) digest is still relayed.
+    zh_digest = {
+        "room_id": ROOM,
+        "sender": "@bigfatfish:example.org",
+        "type": "m.room.message",
+        "event_id": "$zh_digest",
+        "content": {
+            "msgtype": "m.text",
+            "body": "各位老師早安，大肥魚來報到啦",
+            "org.glyphatlas.digest": True,
+        },
+    }
+    asyncio.run(relay.handle_matrix_event(zh_digest))
+    job = relay._queue.get_nowait()
+    assert job["event_id"] == "$zh_digest"
+    store.close()
+
+
+def test_skip_non_incoming_digests_can_be_disabled(tmp_path):
+    from dataclasses import replace
+
+    relay, store = make_relay(
+        tmp_path,
+        FakeQQ(),
+        rooms=(
+            RoomConfig(alias="#in:example.org", label="中文"),
+            RoomConfig(alias="#ko:example.org", label="한국어"),
+        ),
+    )
+    relay.cfg = replace(relay.cfg, skip_non_incoming_digests=False)
+    relay._incoming = ROOM
+
+    ko_digest = {
+        "room_id": OTHER,
+        "sender": "@bigfatfish:example.org",
+        "type": "m.room.message",
+        "event_id": "$ko_digest",
+        "content": {
+            "msgtype": "m.text",
+            "body": "안녕하세요",
+            "org.glyphatlas.digest": True,
+        },
+    }
+    asyncio.run(relay.handle_matrix_event(ko_digest))
+    job = relay._queue.get_nowait()
+    assert job["event_id"] == "$ko_digest"
+    store.close()
+
+
+def test_config_loads_skip_non_incoming_digests(tmp_path):
+    from qq_bridge.config import ConfigError, load
+
+    base = (
+        '[matrix]\nhomeserver = "http://hs"\ndomain = "example.org"\n'
+        'as_token = "a"\nhs_token = "h"\nbot_mxid = "@qqbot:example.org"\n'
+        '[qq]\napp_id = "1"\napp_secret = "s"\ngroup = "G"\nincoming = "#zh:example.org"\n'
+        '[[room]]\nalias = "#zh:example.org"\nlabel = "中文"\n'
+    )
+    p = tmp_path / "config.toml"
+    p.write_text(base, encoding="utf-8")
+    assert load(p).skip_non_incoming_digests is True
+
+    p.write_text("skip_non_incoming_digests = false\n" + base, encoding="utf-8")
+    assert load(p).skip_non_incoming_digests is False
+
+    p.write_text('skip_non_incoming_digests = "yes"\n' + base, encoding="utf-8")
+    with pytest.raises(ConfigError, match="skip_non_incoming_digests"):
+        load(p)

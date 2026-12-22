@@ -110,6 +110,7 @@ class Config:
     state_path: Path
     relay_reactions: bool = True
     chinese_only_announcements: bool = True
+    skip_non_incoming_digests: bool = True
     twitter: bool = True
     og: OGConfig = OGConfig()
     translate: TranslateConfig = TranslateConfig()
@@ -346,6 +347,10 @@ def load(path: str | Path) -> Config:
     if not isinstance(chinese_only_announcements, bool):
         raise ConfigError("chinese_only_announcements must be a boolean")
 
+    skip_non_incoming_digests = raw.get("skip_non_incoming_digests", True)
+    if not isinstance(skip_non_incoming_digests, bool):
+        raise ConfigError("skip_non_incoming_digests must be a boolean")
+
     state = raw.get("state")
     state_path = Path(state) if state else path.parent / "state.sqlite3"
 
@@ -358,6 +363,7 @@ def load(path: str | Path) -> Config:
         state_path=state_path,
         relay_reactions=bool(raw.get("relay_reactions", True)),
         chinese_only_announcements=chinese_only_announcements,
+        skip_non_incoming_digests=skip_non_incoming_digests,
         twitter=twitter_enabled,
         og=og_cfg,
         translate=translate_cfg,

@@ -1125,6 +1125,7 @@ class Relay:
         if (
             self.cfg.skip_non_incoming_digests
             and _is_digest_event(content)
+            and self._incoming is not None
             and room_id != self._incoming
         ):
             log.debug("skipping non-incoming digest in %s (%s)", room_id, label)

@@ -21,7 +21,7 @@ from .formatting import chunk, strip_reply_fallback
 from .matrix import MatrixClient, MatrixError
 from .qq import QQClient, QQError
 from .ratelimit import RateLimiter
-from .relay import is_edit
+from .relay import _is_digest_event, is_edit
 from .sources import source_tag
 from .store import Store
 
@@ -92,6 +92,8 @@ async def _item_for(
     store: Store,
     names: Names,
     cutoff: int,
+    *,
+    is_incoming: bool = True,
 ) -> Item | None:
     """Turn one room event into a digest line, or None when it is not replayed."""
     if event.get("type") != "m.room.message":
@@ -106,6 +108,8 @@ async def _item_for(
     if any(re.fullmatch(pattern, sender) for pattern in cfg.ignore_senders):
         return None
     content = event.get("content") or {}
+    if cfg.skip_non_incoming_digests and not is_incoming and _is_digest_event(content):
+        return None
     if is_edit(content):
         return None
     msgtype = content.get("msgtype")
@@ -149,8 +153,18 @@ async def collect(cfg: Config, store: Store, matrix: MatrixClient) -> list[Item]
             log.warning("cannot read %s: %s", room.alias, exc)
             continue
         found = 0
+        is_incoming = room.alias == cfg.qq.incoming
         async for event in matrix.iter_history(room_id, cfg.matrix.bot_mxid):
-            item = await _item_for(event, room_id, room.label, cfg, store, names, cutoff)
+            item = await _item_for(
+                event,
+                room_id,
+                room.label,
+                cfg,
+                store,
+                names,
+                cutoff,
+                is_incoming=is_incoming,
+            )
             if item is not None:
                 items.append(item)
                 found += 1

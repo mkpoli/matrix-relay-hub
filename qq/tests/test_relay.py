@@ -8667,7 +8667,9 @@ def test_skips_non_incoming_digests_but_keeps_incoming_digest_and_regular_chat(t
     asyncio.run(relay.handle_matrix_event(ja_digest))
     assert relay._queue.empty()
 
-    # Edit to a non-incoming digest is also skipped.
+    # Edit to a non-incoming digest is also skipped (even when the original is eligible).
+    relay.matrix.authors["$ja_digest"] = "@bigfatfish:example.org"
+    store.add_message("Q_JA", "G", OTHER, "$ja_digest", "REF_JA", "matrix")
     ja_digest_edit = {
         "room_id": OTHER,
         "sender": "@bigfatfish:example.org",
@@ -8686,6 +8688,15 @@ def test_skips_non_incoming_digests_but_keeps_incoming_digest_and_regular_chat(t
     }
     asyncio.run(relay.handle_matrix_event(ja_digest_edit))
     assert relay._queue.empty()
+
+    # The same edit queues when digest filtering is disabled.
+    from dataclasses import replace
+
+    relay.cfg = replace(relay.cfg, skip_non_incoming_digests=False)
+    asyncio.run(relay.handle_matrix_event(ja_digest_edit))
+    edit_job = relay._queue.get_nowait()
+    assert edit_job["edit_id"] == "$ja_digest_edit"
+    relay.cfg = replace(relay.cfg, skip_non_incoming_digests=True)
 
     # Regular chat in the non-incoming room is still relayed.
     ja_chat = {
@@ -8767,3 +8778,52 @@ def test_config_loads_skip_non_incoming_digests(tmp_path):
     p.write_text('skip_non_incoming_digests = "yes"\n' + base, encoding="utf-8")
     with pytest.raises(ConfigError, match="skip_non_incoming_digests"):
         load(p)
+
+
+def test_backfill_skips_non_incoming_digests(tmp_path):
+    from dataclasses import replace
+
+    from qq_bridge.backfill import Names, _item_for
+
+    relay, store = make_relay(
+        tmp_path,
+        FakeQQ(),
+        rooms=(
+            RoomConfig(alias="#in:example.org", label="中文"),
+            RoomConfig(alias="#ja:example.org", label="日本語"),
+        ),
+    )
+    names = Names(relay.matrix)
+    digest_ev = {
+        "type": "m.room.message",
+        "event_id": "$bf_digest",
+        "origin_server_ts": 1_700_000_000_000,
+        "sender": "@bigfatfish:example.org",
+        "content": {
+            "msgtype": "m.text",
+            "body": "日文日報",
+            "org.glyphatlas.digest": True,
+        },
+    }
+    cutoff = 1_800_000_000_000
+
+    assert (
+        asyncio.run(
+            _item_for(digest_ev, OTHER, "日本語", relay.cfg, store, names, cutoff, is_incoming=False)
+        )
+        is None
+    )
+    assert (
+        asyncio.run(
+            _item_for(digest_ev, ROOM, "中文", relay.cfg, store, names, cutoff, is_incoming=True)
+        )
+        is not None
+    )
+    cfg_off = replace(relay.cfg, skip_non_incoming_digests=False)
+    assert (
+        asyncio.run(
+            _item_for(digest_ev, OTHER, "日本語", cfg_off, store, names, cutoff, is_incoming=False)
+        )
+        is not None
+    )
+    store.close()

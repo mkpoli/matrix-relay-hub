@@ -2,7 +2,7 @@
 
 Each profile runs one bridge on an existing Docker network shared with an external Matrix homeserver. The homeserver must support application services, and its administrator must register each bridge. The scaffold publishes no ports and does not manage the homeserver or network. The IRC image is amd64-only.
 
-Discord, Telegram and IRC use pinned images. QQ and WeCom use small images built from the repository through optional overlays; a further overlay rebuilds the Discord bridge with download links for oversized files.
+Discord, Telegram and IRC use pinned images. QQ and WeCom use small images built from the repository through optional overlays; further overlays rebuild the Discord bridge with download links for oversized files and the Telegram bridge with APNG and animated sticker conversion.
 
 ## Prepare
 
@@ -67,6 +67,19 @@ docker build -f deploy/discord/Dockerfile --target static --output type=local,de
 ```
 
 When the pinned upstream commit changes, update `MAUTRIX_DISCORD_COMMIT` and the final `FROM` digest in `deploy/discord/Dockerfile` together with `deploy/compose.yaml`, and re-export the patch if it no longer applies.
+
+### Telegram animated stickers and APNG
+
+Stock `mautrix-telegram` rejects `image/apng`, `application/json` (Discord Lottie stickers), and `image/gif` sticker events with `unsupported media type`. `deploy/telegram/animated-stickers.patch` accepts those types and converts APNG and Lottie JSON animations to animated GIF using the image's bundled `ffmpeg` and `lottieconverter`, falling back to a still PNG or WebP frame when animation conversion fails.
+
+Build the patched image from the repository root and add the overlay to every Telegram command:
+
+```sh
+docker build -f deploy/telegram/Dockerfile -t matrix-relay-hub/telegram-bridge:local .
+docker compose -f deploy/compose.yaml -f deploy/compose.telegram.yaml --profile telegram up -d
+```
+
+When the pinned upstream release changes, update `MAUTRIX_TELEGRAM_COMMIT` and the final `FROM` digest in `deploy/telegram/Dockerfile` together with `deploy/compose.yaml`, and re-export the patch if it no longer applies.
 
 ### QQ (official bot)
 
@@ -134,6 +147,7 @@ From the repository root, after configuration and registration, select any combi
 docker compose -f deploy/compose.yaml --profile discord up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.discord.yaml --profile discord up -d
 docker compose -f deploy/compose.yaml --profile telegram --profile irc up -d
+docker compose -f deploy/compose.yaml -f deploy/compose.telegram.yaml --profile telegram up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.qq.yaml --profile qq up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.wecom.yaml --profile wecom up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.parenbot.yaml --profile parenbot up -d

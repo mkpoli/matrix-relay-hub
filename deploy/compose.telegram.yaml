@@ -1,0 +1,6 @@
+services:
+  telegram:
+    image: ${TELEGRAM_BRIDGE_IMAGE:-matrix-relay-hub/telegram-bridge:local}
+    build:
+      context: ..
+      dockerfile: deploy/telegram/Dockerfile

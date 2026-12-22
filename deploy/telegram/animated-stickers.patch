@@ -1,0 +1,903 @@
+diff --git a/pkg/connector/animated_media.go b/pkg/connector/animated_media.go
+new file mode 100644
+index 00000000..99a17b00
+--- /dev/null
++++ b/pkg/connector/animated_media.go
+@@ -0,0 +1,420 @@
++package connector
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"image"
++	_ "image/gif"
++	"image/png"
++	"io"
++	"math"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/util/ffmpeg"
++	"go.mau.fi/util/lottie"
++	"go.mau.fi/webp"
++	"maunium.net/go/mautrix/event"
++)
++
++const (
++	maxLottieJSONBytes    = 10 * 1024 * 1024
++	defaultLottieSize     = 256
++	maxLottieRenderSize   = 512
++	defaultLottieFPS      = 25
++	maxLottieRenderFPS    = 30
++	apngPaletteFilter     = "split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse=alpha_threshold=128"
++	telegramMaxPhotoBytes = 10 * 1024 * 1024
++)
++
++type lottieHeader struct {
++	Version string            `json:"v"`
++	FR      float64           `json:"fr"`
++	IP      float64           `json:"ip"`
++	OP      float64           `json:"op"`
++	W       int               `json:"w"`
++	H       int               `json:"h"`
++	Layers  []json.RawMessage `json:"layers"`
++}
++
++type preparedAnimatedMedia struct {
++	handled       bool
++	uploadPath    string
++	cleanupPath   string
++	filename      string
++	mimeType      string
++	sticker       bool
++	forceDocument bool
++	animated      bool
++	width         int
++	height        int
++}
++
++func parseLottieHeader(data []byte) (lottieHeader, bool) {
++	var hdr lottieHeader
++	if err := json.Unmarshal(data, &hdr); err != nil {
++		return lottieHeader{}, false
++	}
++	if len(hdr.Layers) == 0 || hdr.W <= 0 || hdr.H <= 0 {
++		return lottieHeader{}, false
++	}
++	return hdr, true
++}
++
++func resolveLottieRenderParams(hdr lottieHeader, cfgWidth, cfgHeight, cfgFPS int) (width, height, fps int) {
++	if cfgWidth > 0 && cfgHeight > 0 {
++		width, height = cfgWidth, cfgHeight
++	} else if hdr.W > 0 && hdr.H > 0 {
++		width, height = hdr.W, hdr.H
++		if width > maxLottieRenderSize || height > maxLottieRenderSize {
++			scale := float64(maxLottieRenderSize) / float64(max(width, height))
++			width = max(1, int(math.Round(float64(width)*scale)))
++			height = max(1, int(math.Round(float64(height)*scale)))
++		}
++	} else {
++		width, height = defaultLottieSize, defaultLottieSize
++	}
++
++	if cfgFPS > 0 {
++		fps = cfgFPS
++	} else if hdr.FR >= 1 {
++		fps = min(int(math.Round(hdr.FR)), maxLottieRenderFPS)
++	} else {
++		fps = defaultLottieFPS
++	}
++	return width, height, fps
++}
++
++var replaceableMediaExts = map[string]struct{}{
++	".apng":   {},
++	".png":    {},
++	".json":   {},
++	".tgs":    {},
++	".lottie": {},
++	".gif":    {},
++	".webp":   {},
++	".jpg":    {},
++	".jpeg":   {},
++}
++
++func replaceMediaExtension(filename, newExt, fallbackBase string) string {
++	filename = strings.TrimSpace(filename)
++	if filename == "" {
++		return fallbackBase + newExt
++	}
++	ext := strings.ToLower(filepath.Ext(filename))
++	if _, ok := replaceableMediaExts[ext]; ok {
++		base := filename[:len(filename)-len(ext)]
++		if base == "" {
++			base = fallbackBase
++		}
++		return base + newExt
++	}
++	return filename + newExt
++}
++
++func isNonEmptyFile(path string) bool {
++	st, err := os.Stat(path)
++	return err == nil && st.Size() > 0
++}
++
++func probeImageDimensions(path string) (int, int) {
++	f, err := os.Open(path)
++	if err != nil {
++		return 0, 0
++	}
++	defer f.Close()
++	cfg, _, err := image.DecodeConfig(f)
++	if err != nil {
++		return 0, 0
++	}
++	return cfg.Width, cfg.Height
++}
++
++func shouldForceStillImageDocument(cfg image.Config, size int64, imageAsFilePixels int) bool {
++	if cfg.Width <= 0 || cfg.Height <= 0 {
++		return true
++	}
++	aspectRatio := float64(max(cfg.Height, cfg.Width)) / float64(min(cfg.Height, cfg.Width))
++	overPixels := imageAsFilePixels > 0 && cfg.Height*cfg.Width > imageAsFilePixels
++	return overPixels ||
++		size > telegramMaxPhotoBytes ||
++		aspectRatio > 20 ||
++		cfg.Height+cfg.Width > 10000
++}
++
++func convertAPNGToGIF(ctx context.Context, srcPath string) (string, error) {
++	if !ffmpeg.Supported() {
++		return "", errors.New("ffmpeg is not available")
++	}
++	tmpFile, err := os.CreateTemp("", "telegram-apng-*.gif")
++	if err != nil {
++		return "", fmt.Errorf("failed to create temp gif file: %w", err)
++	}
++	dstPath := tmpFile.Name()
++	_ = tmpFile.Close()
++
++	err = ffmpeg.ConvertPathWithDestination(
++		ctx,
++		srcPath,
++		dstPath,
++		[]string{"-y", "-f", "apng"},
++		[]string{"-vf", apngPaletteFilter},
++		false,
++	)
++	if err != nil {
++		_ = os.Remove(dstPath)
++		return "", err
++	}
++	if !isNonEmptyFile(dstPath) {
++		_ = os.Remove(dstPath)
++		return "", errors.New("ffmpeg produced an empty gif")
++	}
++	return dstPath, nil
++}
++
++func convertImageFileToStill(src *os.File, asWebP bool) (string, image.Config, int64, error) {
++	if _, err := src.Seek(0, io.SeekStart); err != nil {
++		return "", image.Config{}, 0, err
++	}
++	img, _, err := image.Decode(src)
++	if err != nil {
++		return "", image.Config{}, 0, fmt.Errorf("failed to decode still frame: %w", err)
++	}
++	pattern := "telegram-still-*.png"
++	if asWebP {
++		pattern = "telegram-sticker-*.webp"
++	}
++	tmpFile, err := os.CreateTemp("", pattern)
++	if err != nil {
++		return "", image.Config{}, 0, err
++	}
++	dstPath := tmpFile.Name()
++	if asWebP {
++		err = webp.Encode(tmpFile, img, nil)
++	} else {
++		err = png.Encode(tmpFile, img)
++	}
++	closeErr := tmpFile.Close()
++	if err != nil {
++		_ = os.Remove(dstPath)
++		return "", image.Config{}, 0, err
++	}
++	if closeErr != nil {
++		_ = os.Remove(dstPath)
++		return "", image.Config{}, 0, closeErr
++	}
++	st, err := os.Stat(dstPath)
++	if err != nil {
++		_ = os.Remove(dstPath)
++		return "", image.Config{}, 0, err
++	}
++	bounds := img.Bounds()
++	cfg := image.Config{Width: bounds.Dx(), Height: bounds.Dy()}
++	return dstPath, cfg, st.Size(), nil
++}
++
++func convertLottieToFormat(ctx context.Context, data []byte, format string, width, height, fps int) (string, error) {
++	if !lottie.Supported() {
++		return "", errors.New("lottieconverter is not available")
++	}
++	tmpFile, err := os.CreateTemp("", "telegram-lottie-*."+format)
++	if err != nil {
++		return "", fmt.Errorf("failed to create temp %s file: %w", format, err)
++	}
++	dstPath := tmpFile.Name()
++	_ = tmpFile.Close()
++
++	extraArg := strconv.Itoa(fps)
++	if format == "png" {
++		extraArg = "1"
++	}
++	if err := lottie.Convert(ctx, bytes.NewReader(data), dstPath, nil, format, width, height, extraArg); err != nil {
++		_ = os.Remove(dstPath)
++		return "", err
++	}
++	if !isNonEmptyFile(dstPath) {
++		_ = os.Remove(dstPath)
++		return "", fmt.Errorf("lottieconverter produced an empty %s", format)
++	}
++	return dstPath, nil
++}
++
++func (tc *TelegramClient) prepareAnimatedMedia(
++	ctx context.Context,
++	src *os.File,
++	info *event.FileInfo,
++	filename string,
++	sticker bool,
++	forceDocument bool,
++) (preparedAnimatedMedia, error) {
++	switch info.MimeType {
++	case "image/apng":
++		gifPath, err := convertAPNGToGIF(ctx, src.Name())
++		if err == nil {
++			w, h := info.Width, info.Height
++			if w == 0 || h == 0 {
++				w, h = probeImageDimensions(gifPath)
++			}
++			return preparedAnimatedMedia{
++				handled:       true,
++				uploadPath:    gifPath,
++				cleanupPath:   gifPath,
++				filename:      replaceMediaExtension(filename, ".gif", "sticker"),
++				mimeType:      "image/gif",
++				sticker:       false,
++				forceDocument: true,
++				animated:      true,
++				width:         w,
++				height:        h,
++			}, nil
++		}
++		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to convert APNG to GIF, falling back to still frame")
++		stillPath, cfg, size, fallbackErr := convertImageFileToStill(src, sticker)
++		if fallbackErr != nil {
++			return preparedAnimatedMedia{}, fmt.Errorf("failed to convert APNG (%v) and still fallback failed: %w", err, fallbackErr)
++		}
++		if sticker {
++			return preparedAnimatedMedia{
++				handled:       true,
++				uploadPath:    stillPath,
++				cleanupPath:   stillPath,
++				filename:      replaceMediaExtension(filename, ".webp", "sticker"),
++				mimeType:      "image/webp",
++				sticker:       true,
++				forceDocument: true,
++				width:         cfg.Width,
++				height:        cfg.Height,
++			}, nil
++		}
++		imageAsFilePixels := 0
++		if tc != nil && tc.main != nil {
++			imageAsFilePixels = tc.main.Config.ImageAsFilePixels
++		}
++		return preparedAnimatedMedia{
++			handled:       true,
++			uploadPath:    stillPath,
++			cleanupPath:   stillPath,
++			filename:      replaceMediaExtension(filename, ".png", "image"),
++			mimeType:      "image/png",
++			sticker:       false,
++			forceDocument: forceDocument || shouldForceStillImageDocument(cfg, size, imageAsFilePixels),
++			width:         cfg.Width,
++			height:        cfg.Height,
++		}, nil
++
++	case "application/json", "video/lottie+json":
++		// Keep upstream's native gzipped .tgs path for Matrix sticker events already typed as video/lottie+json.
++		if sticker && info.MimeType == "video/lottie+json" {
++			return preparedAnimatedMedia{}, nil
++		}
++		if _, err := src.Seek(0, io.SeekStart); err != nil {
++			return preparedAnimatedMedia{}, err
++		}
++		data, err := io.ReadAll(io.LimitReader(src, maxLottieJSONBytes+1))
++		if err != nil {
++			return preparedAnimatedMedia{}, fmt.Errorf("failed to read lottie json: %w", err)
++		}
++		if len(data) > maxLottieJSONBytes {
++			return preparedAnimatedMedia{}, fmt.Errorf("lottie json exceeds %d bytes", maxLottieJSONBytes)
++		}
++		hdr, ok := parseLottieHeader(data)
++		if !ok {
++			return preparedAnimatedMedia{}, fmt.Errorf("unsupported %s media: not a Lottie animation", info.MimeType)
++		}
++
++		var cfgW, cfgH, cfgFPS, imageAsFilePixels int
++		if tc != nil && tc.main != nil {
++			cfgW = tc.main.Config.AnimatedSticker.Args.Width
++			cfgH = tc.main.Config.AnimatedSticker.Args.Height
++			cfgFPS = tc.main.Config.AnimatedSticker.Args.FPS
++			imageAsFilePixels = tc.main.Config.ImageAsFilePixels
++		}
++		w, h, fps := resolveLottieRenderParams(hdr, cfgW, cfgH, cfgFPS)
++
++		gifPath, gifErr := convertLottieToFormat(ctx, data, "gif", w, h, fps)
++		if gifErr == nil {
++			return preparedAnimatedMedia{
++				handled:       true,
++				uploadPath:    gifPath,
++				cleanupPath:   gifPath,
++				filename:      replaceMediaExtension(filename, ".gif", "sticker"),
++				mimeType:      "image/gif",
++				sticker:       false,
++				forceDocument: true,
++				animated:      true,
++				width:         w,
++				height:        h,
++			}, nil
++		}
++		zerolog.Ctx(ctx).Warn().Err(gifErr).Msg("Failed to convert Lottie animation to GIF, falling back to still PNG")
++		pngPath, pngErr := convertLottieToFormat(ctx, data, "png", w, h, 1)
++		if pngErr != nil {
++			return preparedAnimatedMedia{}, fmt.Errorf("failed to convert Lottie animation to GIF (%v) or PNG: %w", gifErr, pngErr)
++		}
++		if sticker {
++			pngFile, openErr := os.Open(pngPath)
++			if openErr == nil {
++				webpPath, cfg, _, webpErr := convertImageFileToStill(pngFile, true)
++				_ = pngFile.Close()
++				if webpErr == nil {
++					_ = os.Remove(pngPath)
++					return preparedAnimatedMedia{
++						handled:       true,
++						uploadPath:    webpPath,
++						cleanupPath:   webpPath,
++						filename:      replaceMediaExtension(filename, ".webp", "sticker"),
++						mimeType:      "image/webp",
++						sticker:       true,
++						forceDocument: true,
++						width:         cfg.Width,
++						height:        cfg.Height,
++					}, nil
++				}
++			}
++		}
++		st, statErr := os.Stat(pngPath)
++		var size int64
++		if statErr == nil {
++			size = st.Size()
++		}
++		return preparedAnimatedMedia{
++			handled:       true,
++			uploadPath:    pngPath,
++			cleanupPath:   pngPath,
++			filename:      replaceMediaExtension(filename, ".png", "sticker"),
++			mimeType:      "image/png",
++			sticker:       false,
++			forceDocument: forceDocument || shouldForceStillImageDocument(image.Config{Width: w, Height: h}, size, imageAsFilePixels),
++			width:         w,
++			height:        h,
++		}, nil
++
++	case "image/gif":
++		if !sticker {
++			return preparedAnimatedMedia{}, nil
++		}
++		w, h := info.Width, info.Height
++		if w == 0 || h == 0 {
++			w, h = probeImageDimensions(src.Name())
++		}
++		return preparedAnimatedMedia{
++			handled:       true,
++			uploadPath:    src.Name(),
++			filename:      replaceMediaExtension(filename, ".gif", "sticker"),
++			mimeType:      "image/gif",
++			sticker:       false,
++			forceDocument: true,
++			animated:      true,
++			width:         w,
++			height:        h,
++		}, nil
++	}
++	return preparedAnimatedMedia{}, nil
++}
+diff --git a/pkg/connector/animated_media_test.go b/pkg/connector/animated_media_test.go
+new file mode 100644
+index 00000000..88763a5a
+--- /dev/null
++++ b/pkg/connector/animated_media_test.go
+@@ -0,0 +1,359 @@
++package connector
++
++import (
++	"bytes"
++	"compress/zlib"
++	"context"
++	"encoding/binary"
++	"hash/crc32"
++	"image"
++	"image/color"
++	"image/gif"
++	"image/png"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"go.mau.fi/util/ffmpeg"
++	"go.mau.fi/util/lottie"
++	"maunium.net/go/mautrix/event"
++)
++
++func pngChunk(chunkType string, data []byte) []byte {
++	var buf bytes.Buffer
++	_ = binary.Write(&buf, binary.BigEndian, uint32(len(data)))
++	buf.WriteString(chunkType)
++	buf.Write(data)
++	crc := crc32.NewIEEE()
++	crc.Write([]byte(chunkType))
++	crc.Write(data)
++	_ = binary.Write(&buf, binary.BigEndian, crc.Sum32())
++	return buf.Bytes()
++}
++
++func zlibCompress(raw []byte) []byte {
++	var buf bytes.Buffer
++	w := zlib.NewWriter(&buf)
++	_, _ = w.Write(raw)
++	_ = w.Close()
++	return buf.Bytes()
++}
++
++func makeTestStaticPNG(t *testing.T, w, h int) []byte {
++	t.Helper()
++	img := image.NewNRGBA(image.Rect(0, 0, w, h))
++	for y := range h {
++		for x := range w {
++			img.SetNRGBA(x, y, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
++		}
++	}
++	var buf bytes.Buffer
++	if err := png.Encode(&buf, img); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++func makeTestAPNG(t *testing.T) []byte {
++	t.Helper()
++	var ihdr bytes.Buffer
++	_ = binary.Write(&ihdr, binary.BigEndian, uint32(2))
++	_ = binary.Write(&ihdr, binary.BigEndian, uint32(2))
++	ihdr.Write([]byte{8, 6, 0, 0, 0})
++
++	var actl bytes.Buffer
++	_ = binary.Write(&actl, binary.BigEndian, uint32(2))
++	_ = binary.Write(&actl, binary.BigEndian, uint32(0))
++
++	makeRaw := func(r, g, b, a byte) []byte {
++		var raw bytes.Buffer
++		for range 2 {
++			raw.WriteByte(0)
++			for range 2 {
++				raw.Write([]byte{r, g, b, a})
++			}
++		}
++		return raw.Bytes()
++	}
++
++	makeFCTL := func(seq uint32) []byte {
++		var fctl bytes.Buffer
++		_ = binary.Write(&fctl, binary.BigEndian, seq)
++		_ = binary.Write(&fctl, binary.BigEndian, uint32(2))
++		_ = binary.Write(&fctl, binary.BigEndian, uint32(2))
++		_ = binary.Write(&fctl, binary.BigEndian, uint32(0))
++		_ = binary.Write(&fctl, binary.BigEndian, uint32(0))
++		_ = binary.Write(&fctl, binary.BigEndian, uint16(1))
++		_ = binary.Write(&fctl, binary.BigEndian, uint16(10))
++		fctl.Write([]byte{0, 0})
++		return fctl.Bytes()
++	}
++
++	var fdat bytes.Buffer
++	_ = binary.Write(&fdat, binary.BigEndian, uint32(2))
++	fdat.Write(zlibCompress(makeRaw(0, 0, 255, 255)))
++
++	var out bytes.Buffer
++	out.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
++	out.Write(pngChunk("IHDR", ihdr.Bytes()))
++	out.Write(pngChunk("acTL", actl.Bytes()))
++	out.Write(pngChunk("fcTL", makeFCTL(0)))
++	out.Write(pngChunk("IDAT", zlibCompress(makeRaw(255, 0, 0, 255))))
++	out.Write(pngChunk("fcTL", makeFCTL(1)))
++	out.Write(pngChunk("fdAT", fdat.Bytes()))
++	out.Write(pngChunk("IEND", nil))
++	return out.Bytes()
++}
++
++func makeTestGIF(t *testing.T) []byte {
++	t.Helper()
++	pal := color.Palette{color.RGBA{R: 255, A: 255}, color.RGBA{B: 255, A: 255}}
++	f1 := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
++	f2 := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
++	for i := range f2.Pix {
++		f2.Pix[i] = 1
++	}
++	var buf bytes.Buffer
++	if err := gif.EncodeAll(&buf, &gif.GIF{
++		Image: []*image.Paletted{f1, f2},
++		Delay: []int{10, 10},
++	}); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++const minimalTestLottieJSON = `{"v":"5.7.4","fr":30,"ip":0,"op":10,"w":120,"h":120,"nm":"test","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":1,"nm":"solid","sr":1,"ks":{"o":{"a":0,"k":100},"r":{"a":0,"k":0},"p":{"a":0,"k":[60,60,0]},"a":{"a":0,"k":[60,60,0]},"s":{"a":0,"k":[100,100,100]}},"ao":0,"sw":120,"sh":120,"sc":"#ff0000","ip":0,"op":10,"st":0,"bm":0}]}`
++
++func writeTempInput(t *testing.T, name string, data []byte) *os.File {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), name)
++	if err := os.WriteFile(path, data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = f.Close() })
++	return f
++}
++
++func TestFileCapsAcceptAnimatedStickersAndAPNG(t *testing.T) {
++	for _, mime := range []string{"image/apng", "application/json", "video/lottie+json"} {
++		if fileCaps[event.MsgImage].MimeTypes[mime] == event.CapLevelUnsupported {
++			t.Errorf("MsgImage capabilities should accept %s", mime)
++		}
++		if premiumFileCaps[event.MsgImage].MimeTypes[mime] == event.CapLevelUnsupported {
++			t.Errorf("premium MsgImage capabilities should accept %s", mime)
++		}
++	}
++	if fileCaps[event.CapMsgGIF].MimeTypes["image/apng"] == event.CapLevelUnsupported {
++		t.Errorf("CapMsgGIF capabilities should accept image/apng")
++	}
++	for _, mime := range []string{"image/apng", "image/gif", "application/json"} {
++		if fileCaps[event.CapMsgSticker].MimeTypes[mime] == event.CapLevelUnsupported {
++			t.Errorf("CapMsgSticker capabilities should accept %s", mime)
++		}
++	}
++}
++
++func TestParseLottieHeader(t *testing.T) {
++	hdr, ok := parseLottieHeader([]byte(minimalTestLottieJSON))
++	if !ok {
++		t.Fatal("expected minimal Lottie JSON to be recognized")
++	}
++	if hdr.W != 120 || hdr.H != 120 || hdr.FR != 30 {
++		t.Fatalf("unexpected header: %+v", hdr)
++	}
++
++	for _, bad := range []string{`{}`, `{"hello":"world"}`, `[]`, `{"w":100,"h":100,"layers":[]}`, `not json`} {
++		if _, ok := parseLottieHeader([]byte(bad)); ok {
++			t.Errorf("expected %s to be rejected as non-Lottie", bad)
++		}
++	}
++}
++
++func TestResolveLottieRenderParams(t *testing.T) {
++	hdr := lottieHeader{W: 320, H: 160, FR: 60}
++	w, h, fps := resolveLottieRenderParams(hdr, 256, 256, 25)
++	if w != 256 || h != 256 || fps != 25 {
++		t.Errorf("expected config override (256,256,25), got (%d,%d,%d)", w, h, fps)
++	}
++
++	w, h, fps = resolveLottieRenderParams(hdr, 0, 0, 0)
++	if w != 320 || h != 160 || fps != 30 {
++		t.Errorf("expected header dimensions with capped fps (320,160,30), got (%d,%d,%d)", w, h, fps)
++	}
++
++	w, h, fps = resolveLottieRenderParams(lottieHeader{W: 1024, H: 512, FR: 0}, 0, 0, 0)
++	if w != 512 || h != 256 || fps != defaultLottieFPS {
++		t.Errorf("expected clamped (512,256,%d), got (%d,%d,%d)", defaultLottieFPS, w, h, fps)
++	}
++}
++
++func TestReplaceMediaExtension(t *testing.T) {
++	cases := []struct {
++		in, ext, fb, want string
++	}{
++		{"party.apng", ".gif", "sticker", "party.gif"},
++		{"anim.json", ".gif", "sticker", "anim.gif"},
++		{"happy_cat", ".gif", "sticker", "happy_cat.gif"},
++		{"my.cool.sticker", ".gif", "sticker", "my.cool.sticker.gif"},
++		{"", ".gif", "sticker", "sticker.gif"},
++		{".apng", ".png", "image", "image.png"},
++	}
++	for _, tc := range cases {
++		if got := replaceMediaExtension(tc.in, tc.ext, tc.fb); got != tc.want {
++			t.Errorf("replaceMediaExtension(%q, %q, %q) = %q, want %q", tc.in, tc.ext, tc.fb, got, tc.want)
++		}
++	}
++}
++
++func TestPrepareAnimatedMediaAPNGToGIF(t *testing.T) {
++	if !ffmpeg.Supported() {
++		t.Skip("ffmpeg not available")
++	}
++	tc := &TelegramClient{main: &TelegramConnector{}}
++	f := writeTempInput(t, "apng_noext", makeTestAPNG(t))
++	info := &event.FileInfo{MimeType: "image/apng"}
++
++	got, err := tc.prepareAnimatedMedia(context.Background(), f, info, "wave.apng", false, false)
++	if err != nil {
++		t.Fatalf("prepareAnimatedMedia failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(got.cleanupPath) })
++
++	if !got.handled || got.mimeType != "image/gif" || !got.animated || !got.forceDocument || got.sticker {
++		t.Fatalf("unexpected prepared result: %+v", got)
++	}
++	if got.filename != "wave.gif" {
++		t.Errorf("unexpected filename %q", got.filename)
++	}
++	if got.width != 2 || got.height != 2 {
++		t.Errorf("expected dimensions 2x2, got %dx%d", got.width, got.height)
++	}
++	data, err := os.ReadFile(got.uploadPath)
++	if err != nil || !bytes.HasPrefix(data, []byte("GIF89a")) {
++		t.Fatalf("expected GIF89a output, err=%v prefix=%q", err, data[:min(len(data), 6)])
++	}
++
++	// APNG sent as m.sticker also converts to animated GIF (without sticker attribute).
++	f2 := writeTempInput(t, "apng_sticker", makeTestAPNG(t))
++	gotSticker, err := tc.prepareAnimatedMedia(context.Background(), f2, &event.FileInfo{MimeType: "image/apng"}, "party", true, true)
++	if err != nil {
++		t.Fatalf("prepareAnimatedMedia APNG sticker failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(gotSticker.cleanupPath) })
++	if !gotSticker.handled || gotSticker.mimeType != "image/gif" || !gotSticker.animated || gotSticker.sticker || !gotSticker.forceDocument {
++		t.Fatalf("unexpected APNG sticker result: %+v", gotSticker)
++	}
++	if gotSticker.filename != "party.gif" {
++		t.Errorf("unexpected APNG sticker filename %q", gotSticker.filename)
++	}
++}
++
++func TestPrepareAnimatedMediaAPNGFallbackToStill(t *testing.T) {
++	tc := &TelegramClient{main: &TelegramConnector{}}
++
++	// Static PNG labeled as image/apng fails ffmpeg -f apng and falls back to still PNG for m.image.
++	f := writeTempInput(t, "static_apng", makeTestStaticPNG(t, 4, 4))
++	got, err := tc.prepareAnimatedMedia(context.Background(), f, &event.FileInfo{MimeType: "image/apng"}, "still.apng", false, false)
++	if err != nil {
++		t.Fatalf("expected still PNG fallback, got err: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(got.cleanupPath) })
++	if !got.handled || got.mimeType != "image/png" || got.animated || got.sticker || got.forceDocument {
++		t.Fatalf("unexpected image fallback result: %+v", got)
++	}
++	if got.filename != "still.png" || got.width != 4 || got.height != 4 {
++		t.Errorf("unexpected fallback metadata: %+v", got)
++	}
++
++	// Same input as m.sticker falls back to static WebP sticker.
++	f2 := writeTempInput(t, "static_apng_sticker", makeTestStaticPNG(t, 4, 4))
++	gotSticker, err := tc.prepareAnimatedMedia(context.Background(), f2, &event.FileInfo{MimeType: "image/apng"}, "still.apng", true, true)
++	if err != nil {
++		t.Fatalf("expected still WebP sticker fallback, got err: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(gotSticker.cleanupPath) })
++	if !gotSticker.handled || gotSticker.mimeType != "image/webp" || !gotSticker.sticker || gotSticker.animated {
++		t.Fatalf("unexpected sticker fallback result: %+v", gotSticker)
++	}
++}
++
++func TestPrepareAnimatedMediaLottieJSON(t *testing.T) {
++	tc := &TelegramClient{main: &TelegramConnector{}}
++	tc.main.Config.AnimatedSticker.Args.Width = 64
++	tc.main.Config.AnimatedSticker.Args.Height = 64
++	tc.main.Config.AnimatedSticker.Args.FPS = 10
++
++	// Non-Lottie JSON is rejected cleanly.
++	badFile := writeTempInput(t, "not_lottie.json", []byte(`{"status":"ok"}`))
++	if _, err := tc.prepareAnimatedMedia(context.Background(), badFile, &event.FileInfo{MimeType: "application/json"}, "data.json", false, false); err == nil || !strings.Contains(err.Error(), "not a Lottie animation") {
++		t.Fatalf("expected non-Lottie JSON error, got %v", err)
++	}
++
++	// Native m.sticker with video/lottie+json is left for upstream's gzip .tgs path.
++	lottieStickerFile := writeTempInput(t, "native_lottie.json", []byte(minimalTestLottieJSON))
++	passthrough, err := tc.prepareAnimatedMedia(context.Background(), lottieStickerFile, &event.FileInfo{MimeType: "video/lottie+json"}, "sticker.json", true, true)
++	if err != nil || passthrough.handled {
++		t.Fatalf("expected native video/lottie+json sticker passthrough, got handled=%v err=%v", passthrough.handled, err)
++	}
++
++	if !lottie.Supported() {
++		t.Skip("lottieconverter not available")
++	}
++
++	f := writeTempInput(t, "discord_lottie.json", []byte(minimalTestLottieJSON))
++	got, err := tc.prepareAnimatedMedia(context.Background(), f, &event.FileInfo{MimeType: "application/json"}, "wave.json", false, false)
++	if err != nil {
++		t.Fatalf("prepareAnimatedMedia Lottie failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(got.cleanupPath) })
++	if !got.handled || got.mimeType != "image/gif" || !got.animated || !got.forceDocument || got.sticker {
++		t.Fatalf("unexpected Lottie result: %+v", got)
++	}
++	if got.filename != "wave.gif" || got.width != 64 || got.height != 64 {
++		t.Errorf("unexpected Lottie metadata: %+v", got)
++	}
++	data, err := os.ReadFile(got.uploadPath)
++	if err != nil || !bytes.HasPrefix(data, []byte("GIF89a")) {
++		t.Fatalf("expected GIF89a output from Lottie, err=%v prefix=%q", err, data[:min(len(data), 6)])
++	}
++
++	// video/lottie+json sent as m.image (non-sticker) also converts to animated GIF.
++	f2 := writeTempInput(t, "lottie_image.json", []byte(minimalTestLottieJSON))
++	gotImg, err := tc.prepareAnimatedMedia(context.Background(), f2, &event.FileInfo{MimeType: "video/lottie+json"}, "anim.tgs", false, false)
++	if err != nil {
++		t.Fatalf("prepareAnimatedMedia video/lottie+json in m.image failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(gotImg.cleanupPath) })
++	if !gotImg.handled || gotImg.mimeType != "image/gif" || !gotImg.animated || gotImg.sticker || gotImg.filename != "anim.gif" {
++		t.Fatalf("unexpected video/lottie+json image result: %+v", gotImg)
++	}
++}
++
++func TestPrepareAnimatedMediaGIFSticker(t *testing.T) {
++	tc := &TelegramClient{main: &TelegramConnector{}}
++	f := writeTempInput(t, "sticker.gif", makeTestGIF(t))
++
++	got, err := tc.prepareAnimatedMedia(context.Background(), f, &event.FileInfo{MimeType: "image/gif"}, "dance", true, true)
++	if err != nil {
++		t.Fatalf("prepareAnimatedMedia GIF sticker failed: %v", err)
++	}
++	if !got.handled || got.mimeType != "image/gif" || !got.animated || got.sticker || !got.forceDocument {
++		t.Fatalf("unexpected GIF sticker result: %+v", got)
++	}
++	if got.filename != "dance.gif" || got.width != 4 || got.height != 4 {
++		t.Errorf("unexpected GIF sticker metadata: %+v", got)
++	}
++
++	// Non-sticker image/gif stays on upstream path.
++	f2 := writeTempInput(t, "plain.gif", makeTestGIF(t))
++	passthrough, err := tc.prepareAnimatedMedia(context.Background(), f2, &event.FileInfo{MimeType: "image/gif"}, "plain.gif", false, false)
++	if err != nil || passthrough.handled {
++		t.Fatalf("expected non-sticker GIF passthrough, got handled=%v err=%v", passthrough.handled, err)
++	}
++}
+diff --git a/pkg/connector/capabilities.go b/pkg/connector/capabilities.go
+index ae83f91f..275aa52e 100644
+--- a/pkg/connector/capabilities.go
++++ b/pkg/connector/capabilities.go
+@@ -98,10 +98,13 @@ var formattingCaps = event.FormattingFeatureMap{
+ var fileCaps = event.FileFeatureMap{
+ 	event.MsgImage: {
+ 		MimeTypes: map[string]event.CapabilitySupportLevel{
+-			"image/jpeg": event.CapLevelFullySupported,
+-			"image/webp": event.CapLevelPartialSupport,
+-			"image/png":  event.CapLevelPartialSupport,
+-			"image/gif":  event.CapLevelPartialSupport,
++			"image/jpeg":        event.CapLevelFullySupported,
++			"image/webp":        event.CapLevelPartialSupport,
++			"image/png":         event.CapLevelPartialSupport,
++			"image/gif":         event.CapLevelPartialSupport,
++			"image/apng":        event.CapLevelPartialSupport,
++			"application/json":  event.CapLevelPartialSupport,
++			"video/lottie+json": event.CapLevelPartialSupport,
+ 		},
+ 		Caption:          event.CapLevelFullySupported,
+ 		MaxCaptionLength: MaxCaptionLength,
+@@ -135,8 +138,9 @@ var fileCaps = event.FileFeatureMap{
+ 	},
+ 	event.CapMsgGIF: {
+ 		MimeTypes: map[string]event.CapabilitySupportLevel{
+-			"image/gif": event.CapLevelPartialSupport,
+-			"video/mp4": event.CapLevelFullySupported,
++			"image/gif":  event.CapLevelPartialSupport,
++			"image/apng": event.CapLevelPartialSupport,
++			"video/mp4":  event.CapLevelFullySupported,
+ 		},
+ 		Caption:          event.CapLevelFullySupported,
+ 		MaxCaptionLength: MaxCaptionLength,
+@@ -147,9 +151,12 @@ var fileCaps = event.FileFeatureMap{
+ 			"image/webp":        event.CapLevelFullySupported,
+ 			"video/lottie+json": event.CapLevelFullySupported,
+ 			"video/webm":        event.CapLevelFullySupported,
+-			// These are converted to webp
+-			"image/jpeg": event.CapLevelPartialSupport,
+-			"image/png":  event.CapLevelPartialSupport,
++			// These are converted to webp or gif
++			"image/jpeg":       event.CapLevelPartialSupport,
++			"image/png":        event.CapLevelPartialSupport,
++			"image/gif":        event.CapLevelPartialSupport,
++			"image/apng":       event.CapLevelPartialSupport,
++			"application/json": event.CapLevelPartialSupport,
+ 		},
+ 	},
+ 	event.CapMsgVoice: {
+@@ -227,7 +234,7 @@ func viewLimitedFileCaps(base event.FileFeatureMap) event.FileFeatureMap {
+ var telegramTimers = makeTimerList()
+ 
+ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
+-	baseID := "fi.mau.telegram.capabilities.2026_10_11"
++	baseID := "fi.mau.telegram.capabilities.2026_10_11+animated_stickers"
+ 	feat := &event.RoomFeatures{
+ 		Formatting:          formattingCaps,
+ 		File:                fileCaps,
+diff --git a/pkg/connector/handlematrix.go b/pkg/connector/handlematrix.go
+index 31bdfb91..834d202c 100644
+--- a/pkg/connector/handlematrix.go
++++ b/pkg/connector/handlematrix.go
+@@ -242,7 +242,27 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
+ 	filename := content.GetFileName()
+ 	err := tc.main.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, false, func(f *os.File) (err error) {
+ 		uploadFilename := f.Name()
+-		if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
++		prepared, err := tc.prepareAnimatedMedia(ctx, f, info, filename, sticker, forceDocument)
++		if err != nil {
++			return err
++		}
++		if prepared.handled {
++			if prepared.cleanupPath != "" {
++				defer os.Remove(prepared.cleanupPath)
++			}
++			uploadFilename = prepared.uploadPath
++			filename = prepared.filename
++			info.MimeType = prepared.mimeType
++			sticker = prepared.sticker
++			forceDocument = prepared.forceDocument
++			if prepared.animated {
++				info.MauGIF = true
++			}
++			if prepared.width > 0 && prepared.height > 0 {
++				info.Width = prepared.width
++				info.Height = prepared.height
++			}
++		} else if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
+ 			tempFile, err := os.CreateTemp("", "telegram-sticker-*.webp")
+ 			if err != nil {
+ 				return err
+@@ -320,8 +340,8 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
+ 		}
+ 		if sticker {
+ 			filename = "sticker" + exmime.ExtensionFromMimetype(info.MimeType)
+-		} else if !forceDocument && content.MsgType == event.MsgImage {
+-			expectedExtension := exmime.ExtensionFromMimetype(content.Info.MimeType)
++		} else if !prepared.handled && !forceDocument && content.MsgType == event.MsgImage {
++			expectedExtension := exmime.ExtensionFromMimetype(info.MimeType)
+ 			if !strings.HasSuffix(filename, expectedExtension) {
+ 				filename += expectedExtension
+ 			}
+@@ -344,7 +364,7 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
+ 	var attributes []tg.DocumentAttributeClass
+ 	attributes = append(attributes, &tg.DocumentAttributeFilename{FileName: filename})
+ 
+-	if info.Width != 0 && info.Height != 0 && content.MsgType == event.MsgImage {
++	if info.Width != 0 && info.Height != 0 && (content.MsgType == event.MsgImage || info.MimeType == "image/gif") {
+ 		attributes = append(attributes, &tg.DocumentAttributeImageSize{W: info.Width, H: info.Height})
+ 	}
+ 

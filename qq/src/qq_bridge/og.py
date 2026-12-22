@@ -481,7 +481,7 @@ def _rewrite_fetch_url(url: str) -> str:
 
 
 _LOCALE_ROOT_RE = re.compile(
-    r"(?:en|ja|ko|vi|zh(?:-(?:hans|hant|cn|tw|hk))?)", re.IGNORECASE
+    r"(?:en|ja|ko(?:-kore)?|vi(?:-hani)?|zh(?:-(?:hans|hant|cn|tw|hk))?)", re.IGNORECASE
 )
 
 
@@ -501,8 +501,18 @@ _DEFAULT_OG_IMAGE_RE = re.compile(
     r"^(?:(?:"
     + _LOCALE_ROOT_RE.pattern
     + r")/)?(?:(?:assets|images|img|static|og|card)/)?"
-    r"(?:og(?:[-_](?:image|default|home|card|banner))?|default(?:[-_]og)?|home)"
+    r"(?:og(?:[-_](?:image|default|home|card|banner))?|default(?:[-_]og)?|home|social(?:[-_]card)?)"
     r"\.(?:png|jpe?g|webp|gif|svg)$",
+    re.IGNORECASE,
+)
+
+_STATIC_SECTION_OG_IMAGE_RE = re.compile(
+    r"^(?:(?:og|card)/"
+    + _LOCALE_ROOT_RE.pattern
+    + r"|"
+    + _LOCALE_ROOT_RE.pattern
+    + r"/(?:og|card))/"
+    r"[a-z][a-z0-9_-]*\.(?:png|jpe?g|webp|gif|svg)$",
     re.IGNORECASE,
 )
 
@@ -516,15 +526,21 @@ def is_homepage_url(url: str) -> bool:
     return not seg or bool(_LOCALE_ROOT_RE.fullmatch(seg))
 
 
-def is_default_og_image_url(url: str) -> bool:
-    """Return True when an og:image URL points to a generic site-wide or homepage default image."""
+def is_static_og_image_url(url: str) -> bool:
+    """Return True when an og:image URL points to a static site-wide or section card."""
     parts = urllib.parse.urlsplit(url)
     if parts.query:
         params = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
         if any(k.lower() not in ("v", "ver", "version", "t", "cb", "hash") for k, _ in params):
             return False
     seg = parts.path.strip("/")
-    return bool(seg and _DEFAULT_OG_IMAGE_RE.fullmatch(seg))
+    return bool(
+        seg
+        and (
+            _DEFAULT_OG_IMAGE_RE.fullmatch(seg)
+            or _STATIC_SECTION_OG_IMAGE_RE.fullmatch(seg)
+        )
+    )
 
 
 async def fetch(
@@ -596,7 +612,7 @@ async def fetch(
                         and (
                             is_homepage_url(card.url)
                             or is_homepage_url(url)
-                            or is_default_og_image_url(card.image)
+                            or is_static_og_image_url(card.image)
                         )
                     ):
                         return Card(

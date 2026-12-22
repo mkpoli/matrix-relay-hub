@@ -373,6 +373,8 @@ def test_is_homepage_url_matches_roots_and_locales_only():
     assert og.is_homepage_url("https://glyphatlas.org")
     assert og.is_homepage_url("https://glyphatlas.org/zh-Hant")
     assert og.is_homepage_url("https://rare.glyphatlas.org/zh-Hans/")
+    assert og.is_homepage_url("https://glyphatlas.org/ko-Kore")
+    assert og.is_homepage_url("https://glyphatlas.org/vi-Hani/")
     assert og.is_homepage_url("https://ids.mkpo.li/en")
     assert not og.is_homepage_url("https://glyphatlas.org/zh-Hant/crop/123")
     assert not og.is_homepage_url("https://glyphatlas.org/zh-Hant/roadmap")
@@ -380,23 +382,31 @@ def test_is_homepage_url_matches_roots_and_locales_only():
     assert not og.is_homepage_url("https://glyphatlas.org/?q=test")
 
 
-def test_is_default_og_image_url_matches_generic_homepage_cards_only():
-    assert og.is_default_og_image_url("https://glyphatlas.org/og-image.png")
-    assert og.is_default_og_image_url("https://glyphatlas.org/og-default.png")
-    assert og.is_default_og_image_url("https://glyphatlas.org/og-image.png?v=2")
-    assert og.is_default_og_image_url("https://han.mkpo.li/og.png")
-    assert og.is_default_og_image_url("https://ids.mkpo.li/og/default.png")
-    assert og.is_default_og_image_url("https://rare.glyphatlas.org/en/card/home.png")
-    assert og.is_default_og_image_url("https://rare.glyphatlas.org/zh-Hant/card/home.png")
-    assert not og.is_default_og_image_url(
+def test_is_static_og_image_url_matches_static_cards_only():
+    assert og.is_static_og_image_url("https://glyphatlas.org/og-image.png")
+    assert og.is_static_og_image_url("https://glyphatlas.org/og-default.png")
+    assert og.is_static_og_image_url("https://glyphatlas.org/og-image.png?v=2")
+    assert og.is_static_og_image_url("https://han.mkpo.li/og.png")
+    assert og.is_static_og_image_url("https://ids.mkpo.li/og/default.png")
+    assert og.is_static_og_image_url("https://rare.glyphatlas.org/social-card.png")
+    assert og.is_static_og_image_url("https://rare.glyphatlas.org/en/card/home.png")
+    assert og.is_static_og_image_url("https://rare.glyphatlas.org/zh-Hant/card/home.png")
+    assert og.is_static_og_image_url("https://rare.glyphatlas.org/zh-Hant/card/sources.png")
+    assert og.is_static_og_image_url("https://glyphatlas.org/og/zh-Hant/roadmap.jpg")
+    assert og.is_static_og_image_url("https://glyphatlas.org/og/ko-Kore/about.jpg")
+    assert og.is_static_og_image_url("https://glyphatlas.org/og/vi-Hani/timeline.jpg?v=2")
+    assert not og.is_static_og_image_url(
         "https://rare.glyphatlas.org/en/R+19F6/card.png?v=2026-12-15T04%3A57%3A57.584Z"
     )
-    assert not og.is_default_og_image_url("https://glyphatlas.org/zh-Hant/crop/42/card.png")
-    assert not og.is_default_og_image_url("https://ids.mkpo.li/og/%E2%BF%B0%E6%9C%A8%E5%8A%9F.png")
-    assert not og.is_default_og_image_url("https://glyphatlas.org/og.png?char=%E9%BE%8D")
+    assert not og.is_static_og_image_url("https://rare.glyphatlas.org/en/source/12/card.png?v=1")
+    assert not og.is_static_og_image_url("https://glyphatlas.org/zh-Hant/crop/42/card.png")
+    assert not og.is_static_og_image_url("https://glyphatlas.org/atlas/media/example.webp")
+    assert not og.is_static_og_image_url("https://ids.mkpo.li/og/%E2%BF%B0%E6%9C%A8%E5%8A%9F.png")
+    assert not og.is_static_og_image_url("https://glyphatlas.org/og.png?char=%E9%BE%8D")
+    assert not og.is_static_og_image_url("https://glyphatlas.org/og/zh-Hant/roadmap.jpg?item=42")
 
 
-def test_fetch_skips_homepage_and_default_images_for_configured_domains(monkeypatch):
+def test_fetch_skips_homepage_and_static_images_for_configured_domains(monkeypatch):
     pages = {
         "https://glyphatlas.org/zh-Hant": (
             '<html><head>'
@@ -410,6 +420,13 @@ def test_fetch_skips_homepage_and_default_images_for_configured_domains(monkeypa
             '<meta property="og:title" content="History">'
             '<meta property="og:description" content="Historical character crops">'
             '<meta property="og:image" content="https://glyphatlas.org/og-image.png">'
+            '</head></html>'
+        ).encode(),
+        "https://glyphatlas.org/zh-Hant/roadmap": (
+            '<html><head>'
+            '<meta property="og:title" content="收錄計畫">'
+            '<meta property="og:description" content="Historical character crops">'
+            '<meta property="og:image" content="https://glyphatlas.org/og/zh-Hant/roadmap.jpg">'
             '</head></html>'
         ).encode(),
         "https://rare.glyphatlas.org/en/R+19F6": (
@@ -473,6 +490,18 @@ def test_fetch_skips_homepage_and_default_images_for_configured_domains(monkeypa
     assert history_card is not None
     assert history_card.title == "History"
     assert history_card.image is None
+
+    # Subpage with a static section OG card also skips the image
+    roadmap_card = asyncio.run(
+        og.fetch(
+            FakeSession(),
+            "https://glyphatlas.org/zh-Hant/roadmap",
+            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+        )
+    )
+    assert roadmap_card is not None
+    assert roadmap_card.title == "收錄計畫"
+    assert roadmap_card.image is None
 
     # Subpage with a unique per-item OG card still keeps its image
     item_card = asyncio.run(

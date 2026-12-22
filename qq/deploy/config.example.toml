@@ -3,6 +3,8 @@
 
 # Keep only the Chinese section when relaying 4-language (ZH/KR/JA/EN) announcements to QQ.
 # chinese_only_announcements = true
+# Skip daily digests (org.glyphatlas.digest) from rooms other than qq.incoming.
+# skip_non_incoming_digests = true
 
 [matrix]
 homeserver = "http://your-homeserver:8008"

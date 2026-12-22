@@ -40,24 +40,28 @@ index 0c1ab13..3d27627 100644
  
 diff --git a/filelink.go b/filelink.go
 new file mode 100644
-index 0000000..071a149
+index 0000000..ee2a02e
 --- /dev/null
 +++ b/filelink.go
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,263 @@
 +package main
 +
 +import (
++	"context"
 +	"crypto/hmac"
 +	"crypto/sha256"
 +	"encoding/base64"
++	"errors"
 +	"fmt"
 +	"io"
 +	"mime"
++	"net"
 +	"net/http"
 +	"net/url"
 +	"regexp"
 +	"strings"
 +
++	"github.com/bwmarrin/discordgo"
 +	"github.com/gorilla/mux"
 +	"maunium.net/go/mautrix"
 +	"maunium.net/go/mautrix/event"
@@ -198,11 +202,10 @@ index 0000000..071a149
 +	}
 +}
 +
-+// oversizedFileLink returns the Discord message line that stands in for an attachment above the
-+// configured size, or an empty string when the attachment should be uploaded as usual.
-+func (portal *Portal) oversizedFileLink(content *event.MessageEventContent, filename string, size int, spoiler bool) string {
-+	limit := portal.bridge.Config.Bridge.LinkAttachmentsAboveMB * 1024 * 1024
-+	if limit <= 0 || size <= limit || content.File != nil {
++// fileProxyLink returns the Discord download-link line for an unencrypted attachment when a
++// public file-proxy URL can be constructed, or an empty string otherwise.
++func (portal *Portal) fileProxyLink(content *event.MessageEventContent, filename string, size int, spoiler bool) string {
++	if content.File != nil {
 +		return ""
 +	}
 +	mxc, err := content.URL.Parse()
@@ -213,27 +216,116 @@ index 0000000..071a149
 +	if link == "" {
 +		return ""
 +	}
-+	line := fmt.Sprintf("📎 %s ([⬇ %s](%s))", escapeDiscordMarkdown(filename), formatFileSize(size), link)
++	label := "⬇"
++	if size > 0 {
++		label = "⬇ " + formatFileSize(size)
++	}
++	line := fmt.Sprintf("📎 %s ([%s](%s))", escapeDiscordMarkdown(filename), label, link)
 +	if spoiler {
 +		line = "||" + line + "||"
 +	}
 +	return line
 +}
++
++// oversizedFileLink returns the Discord message line that stands in for an attachment above the
++// configured size, or an empty string when the attachment should be uploaded as usual or cannot be linked.
++func (portal *Portal) oversizedFileLink(content *event.MessageEventContent, filename string, size int, spoiler bool) string {
++	limit := portal.bridge.Config.Bridge.LinkAttachmentsAboveMB * 1024 * 1024
++	if limit <= 0 || size <= limit {
++		return ""
++	}
++	return portal.fileProxyLink(content, filename, size, spoiler)
++}
++
++// oversizedFileNotice returns a plain-text notice when a large attachment cannot be uploaded or linked.
++func oversizedFileNotice(filename string, size int, spoiler bool) string {
++	var line string
++	if size > 0 {
++		line = fmt.Sprintf("📎 %s (%s — 附件过大，未转发)", escapeDiscordMarkdown(filename), formatFileSize(size))
++	} else {
++		line = fmt.Sprintf("📎 %s (附件过大，未转发)", escapeDiscordMarkdown(filename))
++	}
++	if spoiler {
++		line = "||" + line + "||"
++	}
++	return line
++}
++
++// oversizedFileFallback returns either a download link or a plain oversize notice when an attachment
++// exceeds link_attachments_above_mb, avoiding an upload that would time out or fail with HTTP 413.
++func (portal *Portal) oversizedFileFallback(content *event.MessageEventContent, filename string, size int, spoiler bool) string {
++	limit := portal.bridge.Config.Bridge.LinkAttachmentsAboveMB * 1024 * 1024
++	if limit <= 0 || size <= limit {
++		return ""
++	}
++	if link := portal.fileProxyLink(content, filename, size, spoiler); link != "" {
++		return link
++	}
++	return oversizedFileNotice(filename, size, spoiler)
++}
++
++// attachmentUploadFallback returns the fallback line after a Discord upload fails due to timeout or 413.
++func (portal *Portal) attachmentUploadFallback(content *event.MessageEventContent, filename string, size int, spoiler bool) string {
++	if link := portal.fileProxyLink(content, filename, size, spoiler); link != "" {
++		return link
++	}
++	return oversizedFileNotice(filename, size, spoiler)
++}
++
++// isAttachmentUploadFailure reports whether an error from Discord indicates an upload timeout or
++// a payload rejected as too large (HTTP 413 / Discord error 40005).
++func isAttachmentUploadFailure(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		return true
++	}
++	var netErr net.Error
++	if errors.As(err, &netErr) && netErr.Timeout() {
++		return true
++	}
++	var restErr *discordgo.RESTError
++	if errors.As(err, &restErr) {
++		if restErr.Response != nil && restErr.Response.StatusCode == http.StatusRequestEntityTooLarge {
++			return true
++		}
++		if restErr.Message != nil && restErr.Message.Code == discordgo.ErrCodeRequestEntityTooLarge {
++			return true
++		}
++	}
++	return strings.Contains(err.Error(), "Client.Timeout exceeded")
++}
++
++func appendAttachmentFallback(sendReq *discordgo.MessageSend, fallback string, isWebhookSend bool) {
++	sendReq.Files = nil
++	if sendReq.Content != "" {
++		sendReq.Content += "\n"
++	}
++	sendReq.Content += fallback
++	if isWebhookSend && sendReq.AllowedMentions == nil {
++		sendReq.AllowedMentions = &discordgo.MessageAllowedMentions{}
++	}
++}
 diff --git a/filelink_test.go b/filelink_test.go
 new file mode 100644
-index 0000000..d4a2899
+index 0000000..789d785
 --- /dev/null
 +++ b/filelink_test.go
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,269 @@
 +package main
 +
 +import (
++	"context"
++	"errors"
 +	"io"
 +	"net/http"
 +	"net/http/httptest"
++	"net/url"
 +	"strings"
 +	"testing"
 +
++	"github.com/bwmarrin/discordgo"
 +	"github.com/gorilla/mux"
 +	"github.com/rs/zerolog"
 +	"maunium.net/go/mautrix"
@@ -388,6 +480,108 @@ index 0000000..d4a2899
 +		t.Errorf("forged media ID should be refused, got %d", resp.StatusCode)
 +	}
 +}
++
++type fakeTimeoutError struct{}
++
++func (fakeTimeoutError) Error() string   { return "i/o timeout" }
++func (fakeTimeoutError) Timeout() bool   { return true }
++func (fakeTimeoutError) Temporary() bool { return true }
++
++func TestOversizedFileFallback(t *testing.T) {
++	portal := &Portal{bridge: newFileLinkBridge(t, "")}
++	content := &event.MessageEventContent{
++		MsgType: event.MsgFile,
++		URL:     "mxc://example.org/abc123",
++	}
++	const mib = 1024 * 1024
++
++	if got := portal.oversizedFileFallback(content, "small.pdf", 10*mib, false); got != "" {
++		t.Errorf("file at limit should upload, got %q", got)
++	}
++	if got := portal.oversizedFileFallback(content, "字汇补1.pdf", 115*mib, false); !strings.Contains(got, "https://bridge.example.org/mautrix-discord/file/") {
++		t.Errorf("expected download link when public address is set, got %q", got)
++	}
++
++	portal.bridge.Config.Bridge.PublicAddress = ""
++	if got := portal.oversizedFileFallback(content, "字汇补1_a.pdf", 115*mib+mib/2, false); got != `📎 字汇补1\_a.pdf (115.5 MB — 附件过大，未转发)` {
++		t.Errorf("expected oversize notice without public address, got %q", got)
++	}
++	if got := portal.oversizedFileFallback(content, "big.pdf", 115*mib, true); got != "||📎 big.pdf (115.0 MB — 附件过大，未转发)||" {
++		t.Errorf("expected spoiler-wrapped notice, got %q", got)
++	}
++
++	portal.bridge.Config.Bridge.PublicAddress = "https://bridge.example.org"
++	encrypted := &event.MessageEventContent{MsgType: event.MsgFile, File: &event.EncryptedFileInfo{URL: "mxc://example.org/abc123"}}
++	if got := portal.oversizedFileFallback(encrypted, "secret.pdf", 115*mib, false); got != "📎 secret.pdf (115.0 MB — 附件过大，未转发)" {
++		t.Errorf("expected oversize notice for encrypted file, got %q", got)
++	}
++
++	portal.bridge.Config.Bridge.LinkAttachmentsAboveMB = 0
++	if got := portal.oversizedFileFallback(content, "big.pdf", 115*mib, false); got != "" {
++		t.Errorf("disabled threshold should not trigger pre-upload fallback, got %q", got)
++	}
++}
++
++func TestAttachmentUploadFallback(t *testing.T) {
++	portal := &Portal{bridge: newFileLinkBridge(t, "")}
++	content := &event.MessageEventContent{
++		MsgType: event.MsgFile,
++		URL:     "mxc://example.org/abc123",
++	}
++	const mib = 1024 * 1024
++
++	// Even below link_attachments_above_mb, an upload timeout falls back to a download link.
++	got := portal.attachmentUploadFallback(content, "medium.pdf", 5*mib, false)
++	if !strings.HasPrefix(got, "📎 medium.pdf ([⬇ 5.0 MB](https://bridge.example.org/mautrix-discord/file/example.org/abc123/") {
++		t.Errorf("expected download link on timeout fallback, got %q", got)
++	}
++
++	portal.bridge.Config.Bridge.PublicAddress = ""
++	if got := portal.attachmentUploadFallback(content, "medium.pdf", 0, false); got != "📎 medium.pdf (附件过大，未转发)" {
++		t.Errorf("expected plain notice when size is unknown and public address is empty, got %q", got)
++	}
++}
++
++func TestIsAttachmentUploadFailure(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++		want bool
++	}{
++		{"nil", nil, false},
++		{"deadline exceeded", context.DeadlineExceeded, true},
++		{"wrapped url timeout", &url.Error{Op: "Post", URL: "https://discord.com/api/v9/webhooks/1/2", Err: context.DeadlineExceeded}, true},
++		{"net timeout", fakeTimeoutError{}, true},
++		{"client timeout string", errors.New(`Post "https://discord.com/api/v9/webhooks/1/2": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`), true},
++		{"http 413", &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusRequestEntityTooLarge}}, true},
++		{"discord 40005", &discordgo.RESTError{Message: &discordgo.APIErrorMessage{Code: discordgo.ErrCodeRequestEntityTooLarge}}, true},
++		{"http 403", &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}, false},
++		{"http 500", &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}}, false},
++		{"generic error", errors.New("connection reset by peer"), false},
++	}
++	for _, tc := range cases {
++		if got := isAttachmentUploadFailure(tc.err); got != tc.want {
++			t.Errorf("%s: isAttachmentUploadFailure(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
++		}
++	}
++}
++
++func TestAppendAttachmentFallback(t *testing.T) {
++	req := &discordgo.MessageSend{
++		Content: "caption",
++		Files:   []*discordgo.File{{Name: "big.pdf"}},
++	}
++	appendAttachmentFallback(req, "📎 big.pdf (附件过大，未转发)", true)
++	if len(req.Files) != 0 {
++		t.Errorf("expected Files to be cleared, got %d", len(req.Files))
++	}
++	if req.Content != "caption\n📎 big.pdf (附件过大，未转发)" {
++		t.Errorf("unexpected content %q", req.Content)
++	}
++	if req.AllowedMentions == nil {
++		t.Errorf("expected AllowedMentions to be initialized for webhook send")
++	}
++}
 diff --git a/main.go b/main.go
 index 2792443..d3b21b0 100644
 --- a/main.go
@@ -401,10 +595,23 @@ index 2792443..d3b21b0 100644
  	br.DMA = newDirectMediaAPI(br)
  	br.WaitWebsocketConnected()
 diff --git a/portal.go b/portal.go
-index 5af22af..5d65d89 100644
+index 5af22af..1a93344 100644
 --- a/portal.go
 +++ b/portal.go
-@@ -1658,18 +1658,43 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+@@ -1651,6 +1651,12 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+ 			}
+ 		}
+ 	}
++	var (
++		canLinkAttachment  bool
++		attachmentFilename string
++		attachmentSize     int
++		attachmentSpoiler  bool
++	)
+ 	switch content.MsgType {
+ 	case event.MsgText, event.MsgEmote, event.MsgNotice:
+ 		sendReq.Content, sendReq.AllowedMentions = portal.parseMatrixHTML(content, parseAllowedLinkPreviews(evt.Content.Raw))
+@@ -1658,18 +1664,39 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
  			sendReq.Content = fmt.Sprintf("_%s_", sendReq.Content)
  		}
  	case event.MsgAudio, event.MsgFile, event.MsgImage, event.MsgVideo:
@@ -421,12 +628,13 @@ index 5af22af..5d65d89 100644
  
 -		if evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true {
 +		// Relayed and bot sends are bound by the guild's upload limit, which a logged-in user can exceed.
-+		canLink := isWebhookSend || !sess.IsUser
++		canLinkAttachment = isWebhookSend || !sess.IsUser
++		attachmentFilename = filename
++		attachmentSpoiler = evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true
 +		var data []byte
 +		var fileLink string
-+		spoiler := evt.Content.Raw["page.codeberg.everypizza.msc4193.spoiler"] == true
-+		if canLink && content.Info != nil {
-+			fileLink = portal.oversizedFileLink(content, filename, content.Info.Size, spoiler)
++		if canLinkAttachment && content.Info != nil && content.Info.Size > 0 {
++			fileLink = portal.oversizedFileFallback(content, filename, content.Info.Size, attachmentSpoiler)
 +		}
 +		if fileLink == "" {
 +			var err error
@@ -435,22 +643,51 @@ index 5af22af..5d65d89 100644
 +				go portal.sendMessageMetrics(evt, err, "Error downloading media in")
 +				return
 +			}
-+			if canLink {
-+				fileLink = portal.oversizedFileLink(content, filename, len(data), spoiler)
++			attachmentSize = len(data)
++			if canLinkAttachment {
++				fileLink = portal.oversizedFileFallback(content, filename, len(data), attachmentSpoiler)
 +			}
 +		}
 +		if fileLink != "" {
-+			if sendReq.Content != "" {
-+				sendReq.Content += "\n"
-+			}
-+			sendReq.Content += fileLink
-+			if sendReq.AllowedMentions == nil {
-+				sendReq.AllowedMentions = &discordgo.MessageAllowedMentions{}
-+			}
++			appendAttachmentFallback(&sendReq, fileLink, isWebhookSend)
 +			break
 +		}
 +
-+		if spoiler {
++		if attachmentSpoiler {
  			filename = "SPOILER_" + filename
  		}
  
+@@ -1743,11 +1770,12 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+ 	sendReq.Nonce = generateNonce()
+ 	var msg *discordgo.Message
+ 	var err error
+-	if !isWebhookSend {
+-		msg, err = sess.ChannelMessageSendComplex(channelID, &sendReq, portal.RefererOptIfUser(sess, threadID)...)
+-	} else {
++	sendToDiscord := func() (*discordgo.Message, error) {
++		if !isWebhookSend {
++			return sess.ChannelMessageSendComplex(channelID, &sendReq, portal.RefererOptIfUser(sess, threadID)...)
++		}
+ 		username, avatarURL := portal.getRelayUserMeta(sender)
+-		msg, err = relayClient.WebhookThreadExecute(portal.RelayWebhookID, portal.RelayWebhookSecret, true, threadID, &discordgo.WebhookParams{
++		return relayClient.WebhookThreadExecute(portal.RelayWebhookID, portal.RelayWebhookSecret, true, threadID, &discordgo.WebhookParams{
+ 			Content:         sendReq.Content,
+ 			Username:        username,
+ 			AvatarURL:       avatarURL,
+@@ -1757,6 +1785,16 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+ 			AllowedMentions: sendReq.AllowedMentions,
+ 		})
+ 	}
++	msg, err = sendToDiscord()
++	if err != nil && len(sendReq.Files) > 0 && canLinkAttachment && isAttachmentUploadFailure(err) {
++		portal.log.Warn().Err(err).
++			Str("filename", attachmentFilename).
++			Int("size", attachmentSize).
++			Msg("Discord attachment upload timed out or exceeded size limit; retrying with fallback")
++		fallback := portal.attachmentUploadFallback(content, attachmentFilename, attachmentSize, attachmentSpoiler)
++		appendAttachmentFallback(&sendReq, fallback, isWebhookSend)
++		msg, err = sendToDiscord()
++	}
+ 	sender.handlePossible40002(err)
+ 	go portal.sendMessageMetrics(evt, err, "Error sending")
+ 	if msg != nil {

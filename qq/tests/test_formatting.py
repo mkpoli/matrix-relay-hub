@@ -919,3 +919,61 @@ def test_extract_bracketed_qq_faces_mixed_and_unknown_safe():
     assert extract_bracketed_qq_faces("[斜眼笑") == ([], False)
     assert extract_bracketed_qq_faces("[]") == ([], False)
     assert extract_bracketed_qq_faces("[ 斜眼笑 ]") == ([], False)
+
+
+def test_format_discord_forward_reformats_mautrix_discord_blockquotes():
+    from qq_bridge.formatting import format_discord_forward
+
+    plain = (
+        "> ↷ Forwarded\n"
+        ">\n"
+        "> 感覺成化內府本是有想過正字，但無奈力不從心\n"
+        ">\n"
+        "> https://matrix.to/#/!p6_lnZVhtbE6MQBaiOiuhmjRffza6M-b0s6khTG5Qog/$DIsgim9_bBBXKFQTEe6BUXFDVgfHO1gLC9lQ4JuKzYM"
+    )
+    assert format_discord_forward(plain) == (
+        "↷ 转发\n▎ 感覺成化內府本是有想過正字，但無奈力不從心"
+    )
+
+    room_link_footer = (
+        "> ↷ Forwarded\n"
+        "> \n"
+        "> line one\n"
+        "> \n"
+        "> line two\n"
+        "> \n"
+        "> https://matrix.to/#/!room:example.org • 2026-12-23 01:15 UTC"
+    )
+    assert format_discord_forward(room_link_footer) == (
+        "↷ 转发\n▎ line one\n▎\n▎ line two"
+    )
+
+    unknown_channel = (
+        "> ↷ Forwarded\n"
+        ">\n"
+        "> hello\n"
+        ">\n"
+        "> unknown channel • 2026-12-23 01:15 UTC"
+    )
+    assert format_discord_forward(unknown_channel) == "↷ 转发\n▎ hello"
+
+    html_extracted = (
+        "↷ Forwarded\n"
+        "hello :wave:\n"
+        "#中文 • 2026-12-23 01:15 UTC (https://matrix.to/#/!room/$ev)"
+    )
+    formatted_html = (
+        "<blockquote><p>↷ Forwarded</p><p>hello <img data-mx-emoticon src='mxc://a/b' alt=':wave:'></p>"
+        '<p><a href="https://matrix.to/#/!room/$ev">#中文 • 2026-12-23 01:15 UTC</a></p></blockquote>'
+    )
+    assert format_discord_forward(html_extracted, formatted_html) == (
+        "↷ 转发\n▎ hello :wave:"
+    )
+
+    # Normal quotes and plain messages stay untouched
+    assert format_discord_forward("> regular quote\n> second line") == (
+        "> regular quote\n> second line"
+    )
+    assert format_discord_forward("plain text mentioning ↷ Forwarded") == (
+        "plain text mentioning ↷ Forwarded"
+    )

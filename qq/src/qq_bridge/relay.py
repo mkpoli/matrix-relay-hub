@@ -40,6 +40,7 @@ from .formatting import (
     extract_face_ids,
     extract_forwarded_attachments,
     extract_qq_faces,
+    format_discord_forward,
     format_reaction_key,
     has_plain_at_mention,
     is_trusted_qq_avatar_url,
@@ -1367,6 +1368,13 @@ class Relay:
                         )
                 return
             body = html_body if raw_custom_emojis else plain_body
+            formatted_html = (
+                content.get("formatted_body")
+                if content.get("format") == "org.matrix.custom.html"
+                and isinstance(content.get("formatted_body"), str)
+                else ""
+            )
+            body = format_discord_forward(body, formatted_html)
             if not body.strip():
                 return
             collapsed_multilingual = False
@@ -2075,7 +2083,13 @@ class Relay:
             log.debug("ignoring no-op or embed-only edit %s of %s", edit_id, target)
             self.store.mark_edit_done(edit_id, target, 0)
             return
-        body = raw_body
+        body = format_discord_forward(
+            raw_body,
+            new.get("formatted_body")
+            if new.get("format") == "org.matrix.custom.html"
+            and isinstance(new.get("formatted_body"), str)
+            else "",
+        )
         collapsed_multilingual = False
         if self.cfg.chinese_only_announcements:
             collapsed_body = multilingual.collapse_multilingual_to_chinese(body)

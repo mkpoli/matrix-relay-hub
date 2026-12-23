@@ -79,6 +79,8 @@ NON_HTML_SUFFIXES = frozenset(
 )
 BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 BLOCKED_HOSTS = frozenset({"localhost"})
+# Client-side fragment redirectors whose HTML head only serves a generic landing card.
+SKIPPED_OG_DOMAINS = ("matrix.to",)
 
 
 @dataclass(frozen=True)
@@ -164,6 +166,8 @@ def find(
         if not _is_public_host_syntax(host):
             continue
         if skip_twitter and twitter.find(raw):
+            continue
+        if host_matches(host, SKIPPED_OG_DOMAINS):
             continue
         if allow_domains and not host_matches(host, allow_domains):
             continue
@@ -567,6 +571,8 @@ async def fetch(
                     return None
                 host = (urllib.parse.urlsplit(current).hostname or "").lower().rstrip(".")
                 if skip_twitter and twitter.find(current):
+                    return None
+                if host_matches(host, SKIPPED_OG_DOMAINS):
                     return None
                 if allow_domains and not host_matches(host, allow_domains):
                     return None

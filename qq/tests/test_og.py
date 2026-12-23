@@ -513,3 +513,25 @@ def test_fetch_skips_homepage_and_static_images_for_configured_domains(monkeypat
     )
     assert item_card is not None
     assert item_card.image == "https://rare.glyphatlas.org/en/R+19F6/card.png?v=1"
+
+
+def test_find_and_fetch_skip_matrix_to_permalinks(monkeypatch):
+    _allow_public_dns(monkeypatch)
+    text = (
+        "see https://matrix.to/#/!room:example.org/$event1 "
+        "and https://www.matrix.to/#/@alice:example.org "
+        "and https://mkpo.li/posts/hello"
+    )
+    assert og.find(text) == ["https://mkpo.li/posts/hello"]
+
+    session = _FakeSession(
+        {
+            "https://example.org/jump": _FakeResponse(
+                302, headers={"location": "https://matrix.to/#/!room/$ev"}
+            )
+        }
+    )
+    assert asyncio.run(og.fetch(session, "https://matrix.to/#/!room/$ev")) is None
+    assert session.calls == []
+    assert asyncio.run(og.fetch(session, "https://example.org/jump")) is None
+    assert session.calls == ["https://example.org/jump"]

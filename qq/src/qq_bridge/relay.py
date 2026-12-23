@@ -1105,6 +1105,12 @@ class Relay:
             state_key = event.get("state_key")
             if isinstance(state_key, str) and state_key:
                 self._names.pop((room_id, state_key), None)
+                membership = (event.get("content") or {}).get("membership")
+                if membership and membership != "join":
+                    self._joined.discard((state_key, room_id))
+                    for k, v in list(self._ghost_overrides.items()):
+                        if k[1] == room_id and (k[0] == state_key or v == state_key):
+                            self._ghost_overrides.pop(k, None)
             return
         if event_type not in ("m.room.message", "m.sticker", "m.reaction"):
             return
@@ -4469,9 +4475,11 @@ class Relay:
                 if force_avatar and self._avatars.get(mxid) != mxc:
                     try:
                         await self.matrix.set_avatar(mxid, mxc)
+                        self._avatars[mxid] = mxc
                     except Exception as exc:
                         log.debug("cannot set avatar for %s: %s", mxid, exc)
-                self._avatars[mxid] = mxc
+                else:
+                    self._avatars[mxid] = mxc
                 applied = True
             elif self._avatars.get(mxid) == mxc:
                 self.store.set_member_avatar(str(member_id), avatar_key, mxc, digest)
@@ -4493,9 +4501,11 @@ class Relay:
                 if force_avatar and self._avatars.get(mxid) != cached[1]:
                     try:
                         await self.matrix.set_avatar(mxid, cached[1])
+                        self._avatars[mxid] = cached[1]
                     except Exception as exc:
                         log.debug("cannot set cached avatar for %s: %s", mxid, exc)
-                self._avatars[mxid] = cached[1]
+                else:
+                    self._avatars[mxid] = cached[1]
             elif self._avatar and mxid not in self._avatars:
                 try:
                     await self.matrix.set_avatar(mxid, self._avatar)
@@ -4550,6 +4560,14 @@ class Relay:
                         except MatrixError as alt_exc:
                             if self._is_corrupt_membership_403(alt_exc):
                                 continue
+                            break
+                        except (aiohttp.ClientError, TimeoutError) as alt_exc:
+                            log.warning(
+                                "cannot join alternate ghost %s to %s: %s",
+                                alt_mxid,
+                                room_id,
+                                alt_exc,
+                            )
                             break
                         self._joined.add((alt_mxid, room_id))
                         self._ghost_overrides[(base_mxid, room_id)] = alt_mxid

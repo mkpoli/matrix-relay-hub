@@ -992,15 +992,22 @@ class Relay:
         log.info("mirroring %s (%s) as [%s]", room.alias, room_id, room.label)
 
     async def _retry_rooms(self) -> None:
+        delay = 2.0
         while True:
-            await asyncio.sleep(60)
-            for room in self.cfg.rooms:
-                if room.alias in self._rooms:
-                    continue
+            unresolved = [r for r in self.cfg.rooms if r.alias not in self._rooms]
+            if not unresolved:
+                delay = 60.0
+                await asyncio.sleep(60)
+                continue
+            await asyncio.sleep(delay)
+            resolved_any = False
+            for room in unresolved:
                 try:
                     await self._resolve_room(room)
+                    resolved_any = True
                 except Exception:
                     pass
+            delay = 2.0 if resolved_any else min(delay * 2, 60.0)
 
     # -- Matrix -> QQ -----------------------------------------------------
 

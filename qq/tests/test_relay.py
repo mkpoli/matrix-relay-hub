@@ -8701,6 +8701,39 @@ def test_corrupt_membership_403_recovers_with_alternate_ghost_and_caches(tmp_pat
     store.close()
 
 
+def test_retry_rooms_uses_fast_backoff_until_rooms_resolve(tmp_path, monkeypatch) -> None:
+    relay, store = make_relay(tmp_path, FakeQQ())
+    sleeps: list[float] = []
+    attempts = 0
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) >= 4:
+            raise asyncio.CancelledError
+
+    async def flaky_resolve(alias: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError("homeserver still starting")
+        return ROOM
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    relay.matrix.resolve_alias = flaky_resolve
+
+    async def go() -> None:
+        try:
+            await relay._retry_rooms()
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(go())
+    # Backoff starts at 2s -> 4s -> 8s (resolves on 3rd attempt) -> 60s steady state.
+    assert sleeps == [2.0, 4.0, 8.0, 60]
+    assert relay._incoming == ROOM
+    store.close()
+
+
 def test_skips_non_incoming_digests_but_keeps_incoming_digest_and_regular_chat(tmp_path):
     relay, store = make_relay(
         tmp_path,

@@ -1444,3 +1444,72 @@ def strip_discord_embed_html(formatted_body: str) -> str:
     parser.feed(formatted_body)
     parser.close()
     return "".join(parser.parts).strip()
+
+
+_DISCORD_FORWARD_HTML_RE = re.compile(
+    r"^\s*(?:<mx-reply>.*?</mx-reply>\s*)?"
+    r"<blockquote\b[^>]*>\s*<p>↷ Forwarded</p>.*</blockquote>\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_DISCORD_FORWARD_MATRIX_FOOTER_RE = re.compile(
+    r"^(?:https://matrix\.to/#/\S+|.+\(https://matrix\.to/#/\S+\))"
+    r"(?:\s+•\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+\S+)?$"
+)
+_DISCORD_FORWARD_CHANNEL_FOOTER_RE = re.compile(
+    r"^.+?\s+•\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+\S+$"
+)
+
+
+def format_discord_forward(body: str, formatted_body: str = "") -> str:
+    """Reformat mautrix-discord's `> ↷ Forwarded` blockquote for compact display on QQ.
+
+    Strips raw Markdown quote markers and the trailing `matrix.to` permalink / UTC
+    timestamp footer so QQ users see a clean quote block instead of raw `>` lines
+    and an unusable Matrix URI.
+    """
+    if not body or "↷ Forwarded" not in body:
+        return body
+    raw_lines = body.replace("\r\n", "\n").split("\n")
+    non_empty = [line for line in raw_lines if line.strip()]
+    if not non_empty:
+        return body
+
+    if all(line.lstrip().startswith(">") for line in non_empty):
+        inner: list[str] = []
+        for line in raw_lines:
+            stripped = line.lstrip()
+            if not stripped:
+                inner.append("")
+                continue
+            after = stripped[1:]
+            inner.append(after[1:] if after.startswith(" ") else after)
+    elif (
+        non_empty[0].strip() == "↷ Forwarded"
+        and _DISCORD_FORWARD_HTML_RE.match(formatted_body)
+    ):
+        inner = list(raw_lines)
+    else:
+        return body
+
+    while inner and not inner[0].strip():
+        inner.pop(0)
+    if not inner or inner[0].strip() != "↷ Forwarded":
+        return body
+    inner.pop(0)
+    while inner and not inner[0].strip():
+        inner.pop(0)
+    while inner and not inner[-1].strip():
+        inner.pop()
+    if inner:
+        last = inner[-1].strip()
+        if (
+            _DISCORD_FORWARD_MATRIX_FOOTER_RE.match(last)
+            or _DISCORD_FORWARD_CHANNEL_FOOTER_RE.match(last)
+        ):
+            inner.pop()
+            while inner and not inner[-1].strip():
+                inner.pop()
+    if not inner:
+        return "↷ 转发"
+    quoted = [f"▎ {line}" if line.strip() else "▎" for line in inner]
+    return "↷ 转发\n" + "\n".join(quoted)

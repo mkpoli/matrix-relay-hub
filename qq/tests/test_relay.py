@@ -8920,3 +8920,104 @@ def test_backfill_skips_non_incoming_digests(tmp_path):
         is not None
     )
     store.close()
+
+
+def test_discord_forward_reformats_for_qq_and_skips_matrix_to_og(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    forwarded_body = (
+        "> ↷ Forwarded\n"
+        "> \n"
+        "> 感覺成化內府本是有想過正字，但無奈力不從心\n"
+        "> \n"
+        "> https://matrix.to/#/!p6_lnZVhtbE6MQBaiOiuhmjRffza6M-b0s6khTG5Qog/$DIsgim9_bBBXKFQTEe6BUXFDVgfHO1gLC9lQ4JuKzYM"
+    )
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$fwd1",
+                sender="@discord_444:example.org",
+                body=forwarded_body,
+            )
+        )
+    )
+    job = relay._queue.get_nowait()
+    assert job["text"] == (
+        "[D] Alice: ↷ 转发\n▎ 感覺成化內府本是有想過正字，但無奈力不從心"
+    )
+    assert relay._og.empty()
+
+    # A forwarded message containing a real URL still queues OG for that URL only
+    forwarded_with_link = (
+        "> ↷ Forwarded\n"
+        "> \n"
+        "> read https://proj.example.org/post\n"
+        "> \n"
+        "> https://matrix.to/#/!room/$orig"
+    )
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$fwd2",
+                sender="@discord_444:example.org",
+                body=forwarded_with_link,
+            )
+        )
+    )
+    job2 = relay._queue.get_nowait()
+    assert job2["text"] == (
+        "[D] Alice: ↷ 转发\n▎ read https://proj.example.org/post"
+    )
+    og_job = relay._og.get_nowait()
+    assert og_job["url"] == "https://proj.example.org/post"
+    assert relay._og.empty()
+
+    # Standalone matrix.to links never queue OG previews either
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$mt1",
+                body="jump to https://matrix.to/#/!room/$ev",
+            )
+        )
+    )
+    assert relay._og.empty()
+    store.close()
+
+
+def test_discord_forward_translation_excludes_localized_label(tmp_path):
+    from dataclasses import replace
+
+    from qq_bridge.config import TranslateConfig
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay.cfg = replace(
+        relay.cfg,
+        translate=TranslateConfig(
+            enabled=True,
+            url="http://127.0.0.1:29340/translate",
+            token="tok",
+        ),
+    )
+    forwarded_en = (
+        "> ↷ Forwarded\n"
+        "> \n"
+        "> Hello world\n"
+        "> \n"
+        "> https://matrix.to/#/!room/$orig"
+    )
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$fwd_en",
+                sender="@discord_444:example.org",
+                body=forwarded_en,
+            )
+        )
+    )
+    job = relay._queue.get_nowait()
+    assert job["text"] == "[D] Alice: ↷ 转发\n▎ Hello world"
+    tjob = relay._translate.get_nowait()
+    assert tjob["text"] == "Hello world"
+    store.close()

@@ -4519,7 +4519,11 @@ class Relay:
         if override is not None:
             override_localpart = override[1:].split(":", 1)[0]
             await self._prepare_ghost(
-                override_localpart, member_id, name, avatar_url=avatar_url
+                override_localpart,
+                member_id,
+                name,
+                avatar_url=avatar_url,
+                force_avatar=True,
             )
             return override
         mxid = await self._prepare_ghost(

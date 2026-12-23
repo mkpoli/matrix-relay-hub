@@ -8570,10 +8570,10 @@ def test_ghost_join_403_falls_back_to_bot_mxid_with_sender_prefix(tmp_path) -> N
     orig_join = relay.matrix.join
 
     async def broken_ghost_join(room_id: str, user_id: str) -> None:
-        if user_id == "@qq_a503:example.org":
+        if user_id.startswith("@qq_a503"):
             raise MatrixError(
                 403,
-                '{"errcode":"M_FORBIDDEN","error":"Auth check failed: missing field `membership`"}',
+                '{"errcode":"M_FORBIDDEN","error":"You are not invited to this room."}',
             )
         await orig_join(room_id, user_id)
 
@@ -8638,6 +8638,66 @@ def test_ghost_join_403_falls_back_to_bot_mxid_with_sender_prefix(tmp_path) -> N
     assert relay.matrix.sent[0][1] == relay.bot_mxid
     assert relay.matrix.sent[0][2]["body"].startswith("Roysama: ")
     assert "@person" in relay.matrix.sent[0][2]["body"]
+    store.close()
+
+
+def test_corrupt_membership_403_recovers_with_alternate_ghost_and_caches(tmp_path) -> None:
+    from qq_bridge.matrix import MatrixError
+
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay._incoming = ROOM
+    orig_join = relay.matrix.join
+    join_calls: list[str] = []
+
+    async def corrupt_ghost_join(room_id: str, user_id: str) -> None:
+        join_calls.append(user_id)
+        if user_id == "@qq_a503:example.org":
+            raise MatrixError(
+                403,
+                '{"errcode":"M_FORBIDDEN","error":"Auth check failed: SerdeJson(Error(\\"missing field `membership`\\", line: 1, column: 218))"}',
+            )
+        await orig_join(room_id, user_id)
+
+    relay.matrix.join = corrupt_ghost_join
+
+    async def go() -> None:
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-CORRUPT-1",
+                "group_openid": "G",
+                "author": {"member_openid": "A503", "username": "Roysama"},
+                "content": "大肥鱼，请问这个字怎么写",
+                "message_scene": {"ext": ["msg_idx=REF_A503"]},
+            },
+        )
+        await relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "QQ-CORRUPT-2",
+                "group_openid": "G",
+                "author": {"member_openid": "A503", "username": "Roysama"},
+                "content": "第二条消息",
+            },
+        )
+
+    asyncio.run(go())
+    assert len(relay.matrix.sent) == 2
+    assert relay.matrix.sent[0][1] == "@qq_a503_2:example.org"
+    assert relay.matrix.sent[0][2]["body"] == "大肥鱼，请问这个字怎么写"
+    assert relay.matrix.sent[1][1] == "@qq_a503_2:example.org"
+    assert relay.matrix.sent[1][2]["body"] == "第二条消息"
+    # Second message reuses the cached alternate ghost without retrying the broken MXID.
+    assert join_calls == ["@qq_a503:example.org", "@qq_a503_2:example.org"]
+    # Mentioning the alternate ghost MXID still resolves to the member's last QQ message ref.
+    assert (
+        relay._mention_reference(
+            "G",
+            {"m.mentions": {"user_ids": ["@qq_a503_2:example.org"]}},
+            "hello",
+        )
+        == "QQ-CORRUPT-2"
+    )
     store.close()
 
 

@@ -507,6 +507,7 @@ class Relay:
         # room needs no prefix.
         self._tagged = len(cfg.rooms) > 1
         self._ghosts: dict[str, str] = {}
+        self._ghost_overrides: dict[tuple[str, str], str] = {}
         self._avatar: str | None = None
         self._avatars: dict[str, str] = {}
         self._avatar_backoff: dict[tuple[str, str], float] = {}
@@ -1104,6 +1105,12 @@ class Relay:
             state_key = event.get("state_key")
             if isinstance(state_key, str) and state_key:
                 self._names.pop((room_id, state_key), None)
+                membership = (event.get("content") or {}).get("membership")
+                if membership and membership != "join":
+                    self._joined.discard((state_key, room_id))
+                    for k, v in list(self._ghost_overrides.items()):
+                        if k[1] == room_id and (k[0] == state_key or v == state_key):
+                            self._ghost_overrides.pop(k, None)
             return
         if event_type not in ("m.room.message", "m.sticker", "m.reaction"):
             return
@@ -1756,6 +1763,10 @@ class Relay:
                     openid = lower[len(prefix) : -len(suffix)]
                     if openid:
                         ref = self.store.member_last_ref(group, openid)
+                        if not ref:
+                            base_openid = re.sub(r"_\d+$", "", openid)
+                            if base_openid and base_openid != openid:
+                                ref = self.store.member_last_ref(group, base_openid)
                         if ref:
                             return ref
         if not body or ("@" not in body and "＠" not in body):
@@ -4421,16 +4432,19 @@ class Relay:
         self._avatar_backoff.pop(backoff_key, None)
         return avatar_key, mxc, digest, True
 
-    async def _ghost(
+    @staticmethod
+    def _is_corrupt_membership_403(exc: MatrixError) -> bool:
+        return exc.status == 403 and "membership" in str(exc).lower()
+
+    async def _prepare_ghost(
         self,
-        group: str,
-        room_id: str,
+        localpart: str,
         member_id: str,
         name: str,
         *,
         avatar_url: str | None = None,
+        force_avatar: bool = False,
     ) -> str:
-        localpart = f"qq_{str(member_id).lower()}"
         mxid = f"@{localpart}:{self.domain}"
         known = self._ghosts.get(mxid)
         if known is None:
@@ -4458,7 +4472,14 @@ class Relay:
         if fetched:
             avatar_key, mxc, digest, fresh = fetched
             if not fresh:
-                self._avatars[mxid] = mxc
+                if force_avatar and self._avatars.get(mxid) != mxc:
+                    try:
+                        await self.matrix.set_avatar(mxid, mxc)
+                        self._avatars[mxid] = mxc
+                    except Exception as exc:
+                        log.debug("cannot set avatar for %s: %s", mxid, exc)
+                else:
+                    self._avatars[mxid] = mxc
                 applied = True
             elif self._avatars.get(mxid) == mxc:
                 self.store.set_member_avatar(str(member_id), avatar_key, mxc, digest)
@@ -4477,19 +4498,87 @@ class Relay:
         if not applied:
             cached = self.store.member_avatar(str(member_id))
             if cached:
-                self._avatars[mxid] = cached[1]
+                if force_avatar and self._avatars.get(mxid) != cached[1]:
+                    try:
+                        await self.matrix.set_avatar(mxid, cached[1])
+                        self._avatars[mxid] = cached[1]
+                    except Exception as exc:
+                        log.debug("cannot set cached avatar for %s: %s", mxid, exc)
+                else:
+                    self._avatars[mxid] = cached[1]
             elif self._avatar and mxid not in self._avatars:
                 try:
                     await self.matrix.set_avatar(mxid, self._avatar)
                     self._avatars[mxid] = self._avatar
                 except Exception as exc:
                     log.debug("cannot set avatar for %s: %s", mxid, exc)
+        return mxid
+
+    async def _ghost(
+        self,
+        group: str,
+        room_id: str,
+        member_id: str,
+        name: str,
+        *,
+        avatar_url: str | None = None,
+    ) -> str:
+        base_localpart = f"qq_{str(member_id).lower()}"
+        base_mxid = f"@{base_localpart}:{self.domain}"
+        override = self._ghost_overrides.get((base_mxid, room_id))
+        if override is not None:
+            override_localpart = override[1:].split(":", 1)[0]
+            await self._prepare_ghost(
+                override_localpart,
+                member_id,
+                name,
+                avatar_url=avatar_url,
+                force_avatar=True,
+            )
+            return override
+        mxid = await self._prepare_ghost(
+            base_localpart, member_id, name, avatar_url=avatar_url
+        )
         key = (mxid, room_id)
         if key not in self._joined:
             try:
                 await self.matrix.join(room_id, mxid)
                 self._joined.add(key)
             except MatrixError as exc:
+                if self._is_corrupt_membership_403(exc):
+                    for suffix in range(2, 5):
+                        alt_localpart = f"{base_localpart}_{suffix}"
+                        alt_mxid = await self._prepare_ghost(
+                            alt_localpart,
+                            member_id,
+                            name,
+                            avatar_url=avatar_url,
+                            force_avatar=True,
+                        )
+                        try:
+                            await self.matrix.join(room_id, alt_mxid)
+                        except MatrixError as alt_exc:
+                            if self._is_corrupt_membership_403(alt_exc):
+                                continue
+                            break
+                        except (aiohttp.ClientError, TimeoutError) as alt_exc:
+                            log.warning(
+                                "cannot join alternate ghost %s to %s: %s",
+                                alt_mxid,
+                                room_id,
+                                alt_exc,
+                            )
+                            break
+                        self._joined.add((alt_mxid, room_id))
+                        self._ghost_overrides[(base_mxid, room_id)] = alt_mxid
+                        log.warning(
+                            "cannot join %s to %s due to corrupted membership state; using alternate ghost %s: %s",
+                            mxid,
+                            room_id,
+                            alt_mxid,
+                            exc,
+                        )
+                        return alt_mxid
                 if exc.status == 403:
                     log.warning(
                         "cannot join %s to %s (falling back to %s): %s",

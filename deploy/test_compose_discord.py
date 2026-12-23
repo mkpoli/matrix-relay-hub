@@ -16,6 +16,7 @@ DATA_DIR = "/tmp/matrix-relay-hub-offline-test/discord"
 IMAGE = "matrix-relay-hub/discord-bridge:offline-test"
 DOCKERFILE = ROOT / "deploy/discord/Dockerfile"
 PATCH = ROOT / "deploy/discord/file-links.patch"
+FORWARD_PATCH = ROOT / "deploy/discord/forward-attachments.patch"
 
 
 def compose_env():
@@ -99,6 +100,11 @@ class DiscordOverlayTests(unittest.TestCase):
     def test_patch_adds_the_link_fallback(self):
         patch = PATCH.read_text()
         for needle in ("+++ b/filelink.go", "+++ b/filelink_test.go", "link_attachments_above_mb", "/mautrix-discord/file/"):
+            self.assertIn(needle, patch)
+
+    def test_patch_forwards_snapshot_media(self):
+        patch = FORWARD_PATCH.read_text()
+        for needle in ("+++ b/portal_convert.go", "+++ b/forward_attachments_test.go", "discordMessageMediaSources", "MessageSnapshots"):
             self.assertIn(needle, patch)
 
 

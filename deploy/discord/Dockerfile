@@ -17,7 +17,9 @@ RUN git init -q . \
     && git fetch -q --depth 1 origin "$MAUTRIX_DISCORD_COMMIT" \
     && git checkout -q FETCH_HEAD
 COPY deploy/discord/file-links.patch /tmp/file-links.patch
+COPY deploy/discord/forward-attachments.patch /tmp/forward-attachments.patch
 RUN git apply /tmp/file-links.patch \
+    && git apply /tmp/forward-attachments.patch \
     && go test . \
     && CGO_LDFLAGS="-lstdc++" go build \
         -ldflags "-s -w -linkmode external -extldflags -static -X main.Commit=${MAUTRIX_DISCORD_COMMIT} -X main.BuildTime=file-links" \

@@ -977,3 +977,10 @@ def test_format_discord_forward_reformats_mautrix_discord_blockquotes():
     assert format_discord_forward("plain text mentioning ↷ Forwarded") == (
         "plain text mentioning ↷ Forwarded"
     )
+    # Unrelated blockquote later in HTML must not trigger forward stripping
+    unrelated = "↷ Forwarded\n> ordinary quote\nhttps://example.org/post • 2026-12-23 01:15 UTC"
+    unrelated_html = (
+        "<p>↷ Forwarded</p><blockquote><p>ordinary quote</p></blockquote>"
+        "<p>https://example.org/post • 2026-12-23 01:15 UTC</p>"
+    )
+    assert format_discord_forward(unrelated, unrelated_html) == unrelated

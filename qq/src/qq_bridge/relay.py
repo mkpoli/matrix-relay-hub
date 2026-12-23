@@ -1374,7 +1374,15 @@ class Relay:
                 and isinstance(content.get("formatted_body"), str)
                 else ""
             )
-            body = format_discord_forward(body, formatted_html)
+            reformatted_forward = format_discord_forward(body, formatted_html)
+            if reformatted_forward != body:
+                body = reformatted_forward
+                translate_body = "\n".join(
+                    line[2:] if line.startswith("▎ ") else ("" if line == "▎" else line)
+                    for line in body.splitlines()[1:]
+                ).strip()
+            else:
+                translate_body = body
             if not body.strip():
                 return
             collapsed_multilingual = False
@@ -1382,6 +1390,7 @@ class Relay:
                 collapsed_body = multilingual.collapse_multilingual_to_chinese(body)
                 if collapsed_body != body:
                     body = collapsed_body
+                    translate_body = body
                     collapsed_multilingual = True
             links = twitter.find(body) if self.cfg.twitter else []
             og_links = (
@@ -1531,7 +1540,7 @@ class Relay:
                 and text_sent == 0
                 and event_id
                 and translate.should_translate(
-                    body,
+                    translate_body,
                     sender=sender,
                     skip_senders=self.cfg.translate.skip_senders,
                 )
@@ -1544,7 +1553,7 @@ class Relay:
                         "event_id": event_id,
                         "sender": sender,
                         "sender_name": name,
-                        "text": body,
+                        "text": translate_body,
                     }
                 )
         elif msgtype in QQ_FILE_TYPES:
@@ -2083,18 +2092,28 @@ class Relay:
             log.debug("ignoring no-op or embed-only edit %s of %s", edit_id, target)
             self.store.mark_edit_done(edit_id, target, 0)
             return
-        body = format_discord_forward(
+        reformatted_edit = format_discord_forward(
             raw_body,
             new.get("formatted_body")
             if new.get("format") == "org.matrix.custom.html"
             and isinstance(new.get("formatted_body"), str)
             else "",
         )
+        if reformatted_edit != raw_body:
+            body = reformatted_edit
+            translate_body = "\n".join(
+                line[2:] if line.startswith("▎ ") else ("" if line == "▎" else line)
+                for line in body.splitlines()[1:]
+            ).strip()
+        else:
+            body = raw_body
+            translate_body = body
         collapsed_multilingual = False
         if self.cfg.chinese_only_announcements:
             collapsed_body = multilingual.collapse_multilingual_to_chinese(body)
             if collapsed_body != body:
                 body = collapsed_body
+                translate_body = body
                 collapsed_multilingual = True
         if self.cfg.twitter and twitter.find(body):
             body = twitter.rewrite(body)
@@ -2124,7 +2143,7 @@ class Relay:
             self.cfg.translate.enabled
             and not collapsed_multilingual
             and translate.should_translate(
-                body,
+                translate_body,
                 sender=sender,
                 skip_senders=self.cfg.translate.skip_senders,
             )
@@ -2136,7 +2155,7 @@ class Relay:
                 "event_id": target,
                 "sender": sender,
                 "sender_name": name,
-                "text": body,
+                "text": translate_body,
                 "edit_ts": sent_ts,
             }
         self._put(edit_job)

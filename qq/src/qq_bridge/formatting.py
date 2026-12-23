@@ -1446,6 +1446,11 @@ def strip_discord_embed_html(formatted_body: str) -> str:
     return "".join(parser.parts).strip()
 
 
+_DISCORD_FORWARD_HTML_RE = re.compile(
+    r"^\s*(?:<mx-reply>.*?</mx-reply>\s*)?"
+    r"<blockquote\b[^>]*>\s*<p>↷ Forwarded</p>.*</blockquote>\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
 _DISCORD_FORWARD_MATRIX_FOOTER_RE = re.compile(
     r"^(?:https://matrix\.to/#/\S+|.+\(https://matrix\.to/#/\S+\))"
     r"(?:\s+•\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+\S+)?$"
@@ -1480,8 +1485,7 @@ def format_discord_forward(body: str, formatted_body: str = "") -> str:
             inner.append(after[1:] if after.startswith(" ") else after)
     elif (
         non_empty[0].strip() == "↷ Forwarded"
-        and "<blockquote" in formatted_body.lower()
-        and "↷ Forwarded" in formatted_body
+        and _DISCORD_FORWARD_HTML_RE.match(formatted_body)
     ):
         inner = list(raw_lines)
     else:

@@ -8983,3 +8983,41 @@ def test_discord_forward_reformats_for_qq_and_skips_matrix_to_og(tmp_path):
     )
     assert relay._og.empty()
     store.close()
+
+
+def test_discord_forward_translation_excludes_localized_label(tmp_path):
+    from dataclasses import replace
+
+    from qq_bridge.config import TranslateConfig
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay.cfg = replace(
+        relay.cfg,
+        translate=TranslateConfig(
+            enabled=True,
+            url="http://127.0.0.1:29340/translate",
+            token="tok",
+        ),
+    )
+    forwarded_en = (
+        "> ↷ Forwarded\n"
+        "> \n"
+        "> Hello world\n"
+        "> \n"
+        "> https://matrix.to/#/!room/$orig"
+    )
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$fwd_en",
+                sender="@discord_444:example.org",
+                body=forwarded_en,
+            )
+        )
+    )
+    job = relay._queue.get_nowait()
+    assert job["text"] == "[D] Alice: ↷ 转发\n▎ Hello world"
+    tjob = relay._translate.get_nowait()
+    assert tjob["text"] == "Hello world"
+    store.close()

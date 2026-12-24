@@ -554,7 +554,7 @@ async def fetch(
     skip_twitter: bool = True,
     allow_domains: tuple[str, ...] = (),
     deny_domains: tuple[str, ...] = (),
-    skip_homepage_image_domains: tuple[str, ...] = (),
+    dynamic_image_only_domains: tuple[str, ...] = (),
 ) -> Card | None:
     """Fetch a public HTML page and return its parsed OG card, or None."""
     headers = {
@@ -612,22 +612,15 @@ async def fetch(
                     card = parse(html_text, current)
                     if (
                         card is not None
-                        and card.image
-                        and skip_homepage_image_domains
-                        and host_matches(host, skip_homepage_image_domains)
+                        and host_matches(host, dynamic_image_only_domains)
                         and (
-                            is_homepage_url(card.url)
+                            not card.image
+                            or is_homepage_url(card.url)
                             or is_homepage_url(url)
                             or is_static_og_image_url(card.image)
                         )
                     ):
-                        return Card(
-                            url=card.url,
-                            title=card.title,
-                            description=card.description,
-                            site_name=card.site_name,
-                            image=None,
-                        )
+                        return None
                     return card
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
         log.debug("cannot fetch OG metadata for %s: %s", url, exc)

@@ -42,8 +42,9 @@ enabled = true
 # Optional domain filters (match exact host or subdomains).
 # allow_domains = ["example.org"]
 # deny_domains = ["internal.example.org"]
-# Skip sending og:image for homepages and static site-wide or section cards on these domains (dynamic per-item cards still send images).
-# skip_homepage_image_domains = ["example.org"]
+# Preview pages on these domains only when they have their own rendered og:image; homepages and
+# pages with no image or a static site-wide or section card get no preview.
+# dynamic_image_only_domains = ["example.org"]
 
 # Bridges to other networks drop files above their own upload limit. A QQ file larger than this is
 # still relayed, followed by a text line with its name, size and link for the network that misses it.

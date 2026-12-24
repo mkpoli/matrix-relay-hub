@@ -406,7 +406,7 @@ def test_is_static_og_image_url_matches_static_cards_only():
     assert not og.is_static_og_image_url("https://glyphatlas.org/og/zh-Hant/roadmap.jpg?item=42")
 
 
-def test_fetch_skips_homepage_and_static_images_for_configured_domains(monkeypatch):
+def test_fetch_previews_only_dynamic_images_for_configured_domains(monkeypatch):
     pages = {
         "https://glyphatlas.org/zh-Hant": (
             '<html><head>'
@@ -427,6 +427,12 @@ def test_fetch_skips_homepage_and_static_images_for_configured_domains(monkeypat
             '<meta property="og:title" content="收錄計畫">'
             '<meta property="og:description" content="Historical character crops">'
             '<meta property="og:image" content="https://glyphatlas.org/og/zh-Hant/roadmap.jpg">'
+            '</head></html>'
+        ).encode(),
+        "https://glyphatlas.org/en/plain": (
+            '<html><head>'
+            '<meta property="og:title" content="Plain">'
+            '<meta property="og:description" content="No image">'
             '</head></html>'
         ).encode(),
         "https://rare.glyphatlas.org/en/R+19F6": (
@@ -472,43 +478,47 @@ def test_fetch_skips_homepage_and_static_images_for_configured_domains(monkeypat
         og.fetch(
             FakeSession(),
             "https://glyphatlas.org/zh-Hant",
-            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+            dynamic_image_only_domains=("glyphatlas.org", "mkpo.li"),
         )
     )
-    assert home_card is not None
-    assert home_card.title == "Glyph Atlas"
-    assert home_card.image is None
+    assert home_card is None
 
-    # Subpage that only falls back to the generic project default OG image also skips the image
+    # Subpage that only falls back to the generic project default OG image gets no preview
     history_card = asyncio.run(
         og.fetch(
             FakeSession(),
             "https://glyphatlas.org/zh-Hant/history",
-            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+            dynamic_image_only_domains=("glyphatlas.org", "mkpo.li"),
         )
     )
-    assert history_card is not None
-    assert history_card.title == "History"
-    assert history_card.image is None
+    assert history_card is None
 
-    # Subpage with a static section OG card also skips the image
+    # Subpage with a static section OG card gets no preview
     roadmap_card = asyncio.run(
         og.fetch(
             FakeSession(),
             "https://glyphatlas.org/zh-Hant/roadmap",
-            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+            dynamic_image_only_domains=("glyphatlas.org", "mkpo.li"),
         )
     )
-    assert roadmap_card is not None
-    assert roadmap_card.title == "收錄計畫"
-    assert roadmap_card.image is None
+    assert roadmap_card is None
 
-    # Subpage with a unique per-item OG card still keeps its image
+    # Subpage without an OG image gets no preview
+    plain_card = asyncio.run(
+        og.fetch(
+            FakeSession(),
+            "https://glyphatlas.org/en/plain",
+            dynamic_image_only_domains=("glyphatlas.org", "mkpo.li"),
+        )
+    )
+    assert plain_card is None
+
+    # Subpage with a unique per-item OG card is previewed
     item_card = asyncio.run(
         og.fetch(
             FakeSession(),
             "https://rare.glyphatlas.org/en/R+19F6",
-            skip_homepage_image_domains=("glyphatlas.org", "mkpo.li"),
+            dynamic_image_only_domains=("glyphatlas.org", "mkpo.li"),
         )
     )
     assert item_card is not None

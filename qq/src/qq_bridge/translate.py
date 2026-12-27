@@ -14,6 +14,12 @@ log = logging.getLogger(__name__)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_BRACKETS_RE = re.compile(r"（[^（）\n]*）|\([^()\n]*\)|「[^「」\n]*」|『[^『』\n]*』|《[^《》\n]*》|@[^\s，。！？、]{1,20}")
+# A web address ends where Chinese text follows it without a space.
+_ASCII_URL_RE = re.compile(r"https?://[!-~]+", re.IGNORECASE)
+# Sentences, clauses and the signs between two languages on one line. 「、」 is left out, since
+# it would cut Japanese lists into parts without kana.
+_PART_RE = re.compile("[\n。！？!?，；;·／\U0001f300-\U0001faff\u2600-\u27bf]+| / ")
 
 
 def _is_han(ch: str) -> bool:
@@ -43,6 +49,33 @@ def _is_hangul(ch: str) -> bool:
         or 0x3130 <= code <= 0x318F
         or 0xAC00 <= code <= 0xD7AF
     )
+
+
+def has_chinese_version(text: str) -> bool:
+    """Return True when Chinese prose stands beside the other languages of a text, so a translation
+    would repeat it. A Chinese title or a short quotation inside a text in another language is not enough."""
+    cleaned = _ASCII_URL_RE.sub(" ", _CODE_FENCE_RE.sub(" ", text))
+    # Readings in brackets and quoted words, as in 「拏乙晏（나을안）」, do not decide a sentence's language.
+    cleaned = _BRACKETS_RE.sub(" ", _INLINE_CODE_RE.sub(" ", cleaned))
+
+    def weigh(part: str) -> tuple[int, int, float]:
+        han = sum(map(_is_han, part))
+        other = sum(1 for ch in part if _is_hangul(ch) or (_is_kana(ch) and ch not in "の・ー"))
+        # About three and a half letters of an alphabet say as much as one Han character.
+        letters = sum(1 for ch in part if ch.isalpha() and not (_is_han(ch) or _is_kana(ch) or _is_hangul(ch))) / 3.5
+        return han, other, letters
+
+    chinese = 0.0
+    everything = 0.0
+    for part in _PART_RE.split(cleaned):
+        han, other, letters = weigh(part)
+        everything += han + other + letters
+        if han >= 2 and other == 0 and han >= letters:
+            chinese += han
+    # A post that opens with a Chinese paragraph needs a smaller share, as the others follow it.
+    han, other, letters = weigh(next((line for line in cleaned.splitlines() if line.strip()), ""))
+    opens = han >= 10 and other == 0 and han >= letters
+    return chinese > 0 and chinese >= (0.08 if opens else 0.15) * everything
 
 
 def should_translate(

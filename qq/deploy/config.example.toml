@@ -61,6 +61,9 @@ enabled = false
 # target_language = "zh-Hant"
 # Matrix user IDs whose messages are never translated (e.g. the translator bot itself).
 # skip_senders = ["@translator:example.org"]
+# The community's own bots. Their posts are translated too, except in qq.incoming, when marked as
+# scheduled (org.glyphatlas.digest or org.glyphatlas.scheduled), or when a Chinese version is in the post.
+# bot_senders = ["@fish:example.org"]
 # timeout = 20.0
 
 # Optional dedicated QQ bot account(s) that speak natively for specific Matrix user(s)

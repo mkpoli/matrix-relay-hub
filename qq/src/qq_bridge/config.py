@@ -70,6 +70,9 @@ class TranslateConfig:
     label: str = "譯"
     target_language: str = "zh-Hant"
     skip_senders: tuple[str, ...] = ()
+    # The community's own bots: translated outside qq.incoming, except scheduled posts and posts
+    # that already hold a Chinese version.
+    bot_senders: tuple[str, ...] = ()
     timeout: float = 20.0
 
 
@@ -277,6 +280,11 @@ def load(path: str | Path) -> Config:
         isinstance(x, str) for x in translate_skip_raw
     ):
         raise ConfigError("translate.skip_senders must be a list of strings")
+    translate_bots_raw = translate_raw.get("bot_senders", [])
+    if not isinstance(translate_bots_raw, list) or not all(
+        isinstance(x, str) for x in translate_bots_raw
+    ):
+        raise ConfigError("translate.bot_senders must be a list of strings")
     translate_timeout = translate_raw.get("timeout", 20.0)
     if (
         isinstance(translate_timeout, bool)
@@ -291,6 +299,7 @@ def load(path: str | Path) -> Config:
         label=translate_label.strip(),
         target_language=translate_target.strip(),
         skip_senders=tuple(cleaned for x in translate_skip_raw if (cleaned := x.strip())),
+        bot_senders=tuple(cleaned for x in translate_bots_raw if (cleaned := x.strip())),
         timeout=float(translate_timeout),
     )
 

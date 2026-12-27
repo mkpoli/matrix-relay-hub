@@ -206,6 +206,7 @@ token = "secret"
 label = "大肥魚譯"
 target_language = "zh-Hant"
 skip_senders = ["@translator:example.org"]
+bot_senders = ["@fish:example.org"]
 timeout = 15
 """,
         encoding="utf-8",
@@ -218,6 +219,7 @@ timeout = 15
         label="大肥魚譯",
         target_language="zh-Hant",
         skip_senders=("@translator:example.org",),
+        bot_senders=("@fish:example.org",),
         timeout=15.0,
     )
 
@@ -418,5 +420,133 @@ def test_relay_translates_media_caption(tmp_path: Path, monkeypatch):
         assert await relay._send_text(followup_job) is False
         assert relay._inflight_waiters.get("$img1") == [followup_job]
         store.close()
+
+    asyncio.run(go())
+
+
+VIETNAMESE = "Giao diện Hán-Nôm đang có một bản đề xuất, chưa đưa lên trang. Chữ được chọn theo 大南國音字彙."
+
+
+def test_has_chinese_version_tells_a_version_from_a_quotation():
+    for text in (
+        "歡迎 Kwi 老師！這裡大家常聊漢字，有什麼想問的都可以直接說 🐳 환영합니다, Kwi 님! 여기서는 한자 이야기를 나눠요.",
+        "按朝鮮漢字音逐個比對了一遍，音上比較像的：拏乙晏（나을안）→ 納闌，耶邏多（야라다）→ 移剌荅。",
+        "👍 可以 / 贊成 / はい / yes？ 👎 不要 / 反對 / だめ / no？ 🐳",
+        "對照表（https://example.org/taboo）新增字形篩選，並補上碼位檢索支援。\n\n對照表(https://example.org/taboo)에 字形 選擇器를 추가했습니다.",
+        "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions",
+        "契丹文網站現在有三十五個詞顯示了錯誤的字，可以改正嗎？\n\n契丹文字 사이트의 낱말을 고쳐도 될까요?\n\n契丹文字サイトの単語を直してもいいですか？\n\nMay we correct these words on the site?",
+    ):
+        assert translate.has_chinese_version(text), text
+    for text in (
+        VIETNAMESE,
+        "字形大圖譜は今日も更新されました。【路線圖】廣韻、集韻、玉篇の版本を追加しています。",
+        "글리프 아틀라스: 로드맵에 『六書索隱』부터 醫學·農學·天文曆法 고전들이 추가됐어요.",
+        "Welcome Kwi! Ask anything you like, and feel free to call me 大肥魚 🐳",
+        "",
+    ):
+        assert not translate.has_chinese_version(text), text
+
+
+def _bot_relay(tmp_path: Path, **changes) -> Relay:
+    t_cfg = TranslateConfig(
+        enabled=True,
+        url="http://127.0.0.1:29340/translate",
+        token="tok",
+        bot_senders=("@fish:example.org",),
+        **changes,
+    )
+    cfg = _make_cfg(tmp_path, t_cfg)
+    relay = Relay(cfg, Store(cfg.state_path), _FakeMatrix(), _FakeQQ())
+    relay._labels.update({"!vi:example.org": "vi", "!zh:example.org": "zh"})
+    relay._incoming = "!zh:example.org"
+    return relay
+
+
+def _fish(event_id: str, body: str, *, room: str = "!vi:example.org", sender: str = "@fish:example.org", **extra) -> dict:
+    return {
+        "type": "m.room.message",
+        "room_id": room,
+        "event_id": event_id,
+        "sender": sender,
+        "content": {"msgtype": "m.text", "body": body, **extra},
+    }
+
+
+def test_bot_posts_are_translated_outside_the_incoming_room(tmp_path: Path):
+    async def go():
+        relay = _bot_relay(tmp_path)
+
+        async def queued(event: dict) -> bool:
+            await relay.handle_matrix_event(event)
+            found = not relay._translate.empty()
+            while not relay._translate.empty():
+                relay._translate.get_nowait()
+            return found
+
+        assert await queued(_fish("$post", VIETNAMESE))
+        assert await queued(
+            _fish("$pic", VIETNAMESE, msgtype="m.image", filename="a.png", url="mxc://example.org/a")
+        )
+        # The Chinese room, posts that come by timer, and posts with a Chinese version stay as they are.
+        assert not await queued(_fish("$zh", VIETNAMESE, room="!zh:example.org"))
+        assert not await queued(_fish("$digest", VIETNAMESE, **{"org.glyphatlas.digest": True}))
+        assert not await queued(_fish("$timer", VIETNAMESE, **{"org.glyphatlas.scheduled": True}))
+        assert not await queued(_fish("$both", "這一題已經上線，大家可以試試看。\n\n" + VIETNAMESE))
+        assert not await queued(_fish("$han", "這一題已經上線，大家可以試試看。"))
+        # Members' messages keep the rule they had.
+        assert await queued(_fish("$member", VIETNAMESE, room="!zh:example.org", sender="@a:example.org"))
+        relay.store.close()
+
+    asyncio.run(go())
+
+
+def test_edit_of_a_scheduled_bot_post_is_not_translated(tmp_path: Path):
+    async def go():
+        for number, (mark, expected) in enumerate(((None, 1), ("org.glyphatlas.scheduled", 0))):
+            folder = tmp_path / str(number)
+            folder.mkdir()
+            relay = _bot_relay(folder)
+            original = _fish("$post", VIETNAMESE, **({mark: True} if mark else {}))
+            original["origin_server_ts"] = 1_000
+
+            async def event(_room, _event, _user, original=original):
+                return original
+
+            relay.matrix.event = event
+            relay.store.add_message("QQ_0", "G1", "!vi:example.org", "$post", "REF_0", "matrix")
+            edit = _fish("$edit", "* " + VIETNAMESE)
+            edit["origin_server_ts"] = 2_000
+            edit["content"].update(
+                {
+                    "m.new_content": {"msgtype": "m.text", "body": VIETNAMESE + " Xin góp ý."},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$post"},
+                }
+            )
+            await relay.handle_matrix_event(edit)
+            jobs = [relay._queue.get_nowait() for _ in range(relay._queue.qsize())]
+            assert [job["kind"] for job in jobs] == ["edit"]
+            assert sum("translate_job" in job for job in jobs) == expected
+            relay.store.close()
+
+    asyncio.run(go())
+
+
+def test_translation_of_a_persona_post_quotes_the_id_this_account_knows(tmp_path: Path, monkeypatch):
+    async def fake_request(_session, **_kwargs):
+        return "翻譯"
+
+    monkeypatch.setattr(translate, "request_translation", fake_request)
+
+    async def go():
+        relay = _bot_relay(tmp_path)
+        job = {"group": "G1", "room": "!vi:example.org", "event_id": "$post", "text": VIETNAMESE}
+        relay.store.add_message("QQ_P", "PERSONA", "!vi:example.org", "$post", "REF_P", "matrix")
+        assert await relay._run_translate(job)
+        assert await relay._send_text(relay._queue.get_nowait())
+        relay.store.add_message("QQ_E", "G1", "!vi:example.org", "$post", "REF_E", "matrix")
+        assert await relay._run_translate(job)
+        assert await relay._send_text(relay._queue.get_nowait())
+        assert [reference for _, _, reference in relay.qq.sent] == [None, "REF_E"]
+        relay.store.close()
 
     asyncio.run(go())

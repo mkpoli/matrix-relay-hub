@@ -458,6 +458,19 @@ def _is_digest_event(content: dict) -> bool:
     return isinstance(new_content, dict) and bool(new_content.get(DIGEST_CONTENT_KEY))
 
 
+SCHEDULED_CONTENT_KEY = "org.glyphatlas.scheduled"
+
+
+def _is_scheduled_event(content: dict) -> bool:
+    """Whether the sender marked a post as one that comes by timer, as a digest does."""
+    new_content = content.get("m.new_content")
+    return _is_digest_event(content) or any(
+        bool(part.get(SCHEDULED_CONTENT_KEY))
+        for part in (content, new_content)
+        if isinstance(part, dict)
+    )
+
+
 class Relay:
     def __init__(
         self,
@@ -1053,6 +1066,20 @@ class Relay:
         """Queue an OG preview for QQ; it counts like any other job for the event."""
         self._put(job, self._og)
 
+    def _wants_translation(self, text: str, room_id: str, sender: str, *contents: dict) -> bool:
+        """Whether a Matrix text gets a QQ-only translation. `contents` holds the event's content and,
+        for an edit, the original's, since either may carry the mark of a scheduled post."""
+        cfg = self.cfg.translate
+        if not cfg.enabled:
+            return False
+        if sender in cfg.bot_senders and (
+            room_id == self._incoming
+            or any(_is_scheduled_event(content) for content in contents)
+            or translate.has_chinese_version(text)
+        ):
+            return False
+        return translate.should_translate(text, sender=sender, skip_senders=cfg.skip_senders)
+
     def _queue_translate(self, job: dict) -> None:
         """Queue a best-effort QQ-only translation without blocking relay delivery."""
         try:
@@ -1534,16 +1561,11 @@ class Relay:
                     }
                 )
             if (
-                self.cfg.translate.enabled
-                and not collapsed_multilingual
+                not collapsed_multilingual
                 and not sticker
                 and text_sent == 0
                 and event_id
-                and translate.should_translate(
-                    translate_body,
-                    sender=sender,
-                    skip_senders=self.cfg.translate.skip_senders,
-                )
+                and self._wants_translation(translate_body, room_id, sender, content)
             ):
                 self._queue_translate(
                     {
@@ -1573,13 +1595,9 @@ class Relay:
                     "media_total": 1,
                 }
             )
-            if self.cfg.translate.enabled and not sticker and event_id:
+            if not sticker and event_id:
                 caption = _media_caption(content)
-                if caption and translate.should_translate(
-                    caption,
-                    sender=sender,
-                    skip_senders=self.cfg.translate.skip_senders,
-                ):
+                if caption and self._wants_translation(caption, room_id, sender, content):
                     name = await self._display_name(room_id, sender)
                     self._queue_translate(
                         {
@@ -2139,14 +2157,8 @@ class Relay:
             "raw_body": raw_body,
             "stripped_html": new_stripped_html,
         }
-        if (
-            self.cfg.translate.enabled
-            and not collapsed_multilingual
-            and translate.should_translate(
-                translate_body,
-                sender=sender,
-                skip_senders=self.cfg.translate.skip_senders,
-            )
+        if not collapsed_multilingual and self._wants_translation(
+            translate_body, room_id, sender, content, original.get("content") or {}
         ):
             edit_job["translate_job"] = {
                 "group": self.cfg.qq.group,
@@ -2300,7 +2312,8 @@ class Relay:
                 )
                 return False
             if reference is None and job.get("reply_to"):
-                reference = target_ref
+                # A post a persona sent has an ID of its own there, which this account cannot quote.
+                reference = self._reference_for_event(translation_of, job["group"])
         elif reference is None and job.get("reference_event"):
             reference = self._reference_for_event(job["reference_event"], job["group"])
             if reference is None:

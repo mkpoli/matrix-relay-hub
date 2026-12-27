@@ -19,7 +19,9 @@ _BRACKETS_RE = re.compile(r"（[^（）\n]*）|\([^()\n]*\)|「[^「」\n]*」|�
 _ASCII_URL_RE = re.compile(r"https?://[!-~]+", re.IGNORECASE)
 # Sentences, clauses and the signs between two languages on one line. 「、」 is left out, since
 # it would cut Japanese lists into parts without kana.
-_PART_RE = re.compile("[\n。！？!?，；;·／\U0001f300-\U0001faff\u2600-\u27bf]+| / ")
+_PART_RE = re.compile("[\n。！？!?，；;·／｜|\U0001f300-\U0001faff\u2600-\u27bf]+| / ")
+# Words of Chinese prose that a Japanese heading written without kana does not hold.
+_CHINESE_WORD_RE = re.compile(r"[了這这個个們们嗎吗您你我還还把從从請请就都也沒没呢吧啦囉很讓让給给跟]|可以|不要|(?<!目)的|已[經经上]")
 
 
 def _is_han(ch: str) -> bool:
@@ -58,24 +60,31 @@ def has_chinese_version(text: str) -> bool:
     # Readings in brackets and quoted words, as in 「拏乙晏（나을안）」, do not decide a sentence's language.
     cleaned = _BRACKETS_RE.sub(" ", _INLINE_CODE_RE.sub(" ", cleaned))
 
+    kana = {ch for ch in cleaned if _is_kana(ch) and ch not in "・ー"}
+    # A lone の is decoration in Chinese; beside other kana it is Japanese.
+    japanese = bool(kana - {"の"})
+    korean = any(map(_is_hangul, cleaned))
+
     def weigh(part: str) -> tuple[int, int, float]:
         han = sum(map(_is_han, part))
-        other = sum(1 for ch in part if _is_hangul(ch) or (_is_kana(ch) and ch not in "の・ー"))
+        other = sum(1 for ch in part if _is_hangul(ch) or (japanese and ch in kana))
         # About three and a half letters of an alphabet say as much as one Han character.
         letters = sum(1 for ch in part if ch.isalpha() and not (_is_han(ch) or _is_kana(ch) or _is_hangul(ch))) / 3.5
         return han, other, letters
 
     chinese = 0.0
+    prose = not japanese or korean
     everything = 0.0
     for part in _PART_RE.split(cleaned):
         han, other, letters = weigh(part)
         everything += han + other + letters
         if han >= 2 and other == 0 and han >= letters:
             chinese += han
+            prose = prose or bool(_CHINESE_WORD_RE.search(part))
     # A post that opens with a Chinese paragraph needs a smaller share, as the others follow it.
     han, other, letters = weigh(next((line for line in cleaned.splitlines() if line.strip()), ""))
     opens = han >= 10 and other == 0 and han >= letters
-    return chinese > 0 and chinese >= (0.08 if opens else 0.15) * everything
+    return prose and chinese > 0 and chinese >= (0.08 if opens else 0.15) * everything
 
 
 def should_translate(

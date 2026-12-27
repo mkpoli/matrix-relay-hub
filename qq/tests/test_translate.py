@@ -433,6 +433,9 @@ def test_has_chinese_version_tells_a_version_from_a_quotation():
         "按朝鮮漢字音逐個比對了一遍，音上比較像的：拏乙晏（나을안）→ 納闌，耶邏多（야라다）→ 移剌荅。",
         "👍 可以 / 贊成 / はい / yes？ 👎 不要 / 反對 / だめ / no？ 🐳",
         "對照表（https://example.org/taboo）新增字形篩選，並補上碼位檢索支援。\n\n對照表(https://example.org/taboo)에 字形 選擇器를 추가했습니다.",
+        "歡迎大家加入討論｜Welcome everyone to the discussion.",
+        "這一題已經上線了。\n\nこの項目を公開しました。",
+        "小明的の筆記，大家可以看看。",
         "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions",
         "契丹文網站現在有三十五個詞顯示了錯誤的字，可以改正嗎？\n\n契丹文字 사이트의 낱말을 고쳐도 될까요?\n\n契丹文字サイトの単語を直してもいいですか？\n\nMay we correct these words on the site?",
     ):
@@ -440,6 +443,8 @@ def test_has_chinese_version_tells_a_version_from_a_quotation():
     for text in (
         VIETNAMESE,
         "字形大圖譜は今日も更新されました。【路線圖】廣韻、集韻、玉篇の版本を追加しています。",
+        "今日の予定\n新しいフォントを公開しました。",
+        "更新情報\n新しいフォントを公開しました。",
         "글리프 아틀라스: 로드맵에 『六書索隱』부터 醫學·農學·天文曆法 고전들이 추가됐어요.",
         "Welcome Kwi! Ask anything you like, and feel free to call me 大肥魚 🐳",
         "",

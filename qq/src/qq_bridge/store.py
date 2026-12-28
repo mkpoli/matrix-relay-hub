@@ -96,6 +96,11 @@ CREATE TABLE IF NOT EXISTS superseded (
     ts INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS held (
+    event_id TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS edits (
     edit_id TEXT PRIMARY KEY,
     target TEXT NOT NULL,
@@ -561,6 +566,17 @@ class Store:
             "SELECT kind FROM superseded WHERE event_id = ?", (event_id,)
         ).fetchone()
         return row["kind"] if row else None
+
+    def hold(self, event_id: str) -> None:
+        """Record that an event was left out of QQ on purpose, so that answers to it can be left out too."""
+        self.conn.execute(
+            "INSERT OR IGNORE INTO held(event_id, ts) VALUES(?, ?)", (event_id, int(time.time()))
+        )
+
+    def held(self, event_id: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM held WHERE event_id = ?", (event_id,)
+        ).fetchone() is not None
 
     def edit_done(self, edit_id: str) -> bool:
         return self.conn.execute(

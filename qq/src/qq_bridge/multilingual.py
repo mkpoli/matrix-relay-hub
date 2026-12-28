@@ -1,4 +1,4 @@
-"""Collapse 4-language (ZH/KR/JA/EN) announcements to Chinese only for QQ."""
+"""Collapse announcements in several languages (ZH/KR/JA/EN, with or without VI) to Chinese only for QQ."""
 
 from __future__ import annotations
 
@@ -13,6 +13,11 @@ _EN_FUNCTION_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _REQUIRED_LANGS = frozenset({"zh", "ko", "ja", "en"})
+_VIETNAMESE_RE = re.compile("[ăđơưĂĐƠƯ\u1ea0-\u1ef9]")
+_VIETNAMESE_TONE_RE = re.compile("[ăđơưĂĐƠƯ\u1ea0-\u1ef9àáâãèéêìíòóôõùúý]")
+_SENTENCE_RE = re.compile(r"(?<=[。！？\n])|(?<=[!?])(?![A-Za-z0-9/=&%!?])|(?<=\.)(?=\s)")
+# A part shorter than this is an example or a quotation, no version of the whole post.
+_VERSION_MIN = 20
 _DECORATION_CHARS = frozenset(" \t\r\n·•|/-–—()[]<>")
 # Punctuation / iteration marks inside the Hiragana/Katakana Unicode blocks that
 # frequently appear inside Chinese or Korean Hanja prose (e.g. "略字・簡化字").
@@ -78,7 +83,7 @@ def _extract_trailing_emoji(text: str) -> str:
 
 
 def _classify_block(block: str) -> str | None:
-    """Classify a prose block as 'zh', 'ko', 'ja', 'en', or None."""
+    """Classify a prose block as 'zh', 'ko', 'ja', 'vi', 'en', or None."""
     cleaned = _URL_RE.sub(" ", block)
     cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
     cleaned = _INLINE_CODE_RE.sub(" ", cleaned).strip()
@@ -111,6 +116,9 @@ def _classify_block(block: str) -> str | None:
         return "ko"
     if kana >= 2 and non_no_kana >= 1 and kana > hangul * 2 and kana_ratio >= 0.15:
         return "ja"
+
+    if latin >= 6 and hangul <= 1 and kana_ratio < 0.15 and han < latin and _VIETNAMESE_RE.search(cleaned) and len(_VIETNAMESE_TONE_RE.findall(cleaned)) >= 2:
+        return "vi"
 
     latin_words = len(_LATIN_WORD_RE.findall(cleaned))
     en_function_words = len(_EN_FUNCTION_WORD_RE.findall(cleaned))
@@ -185,7 +193,7 @@ def _try_extract(blocks: list[str], full_text: str, *, joiner: str) -> str | Non
                     return None
                 seen.add(lang)
                 runs.append((lang, [item]))
-        if len(runs) != 4 or frozenset(seen) != _REQUIRED_LANGS:
+        if frozenset(seen) - {"vi"} != _REQUIRED_LANGS:
             return None
         if any(len(items_for_lang) > 2 for _, items_for_lang in runs):
             return None
@@ -234,6 +242,34 @@ def _try_extract(blocks: list[str], full_text: str, *, joiner: str) -> str | Non
         result = f"{result.rstrip()} {tail_emoji}"
 
     return result
+
+
+def languages(text: str) -> list[tuple[str, str]]:
+    """The parts of a text in order, each with its language. What tells no language goes with the part before it."""
+    parts: list[tuple[str, str]] = []
+    for piece in _SENTENCE_RE.split(text):
+        lang = _classify_block(piece) if piece.strip() else None
+        if parts and lang in (None, parts[-1][0]):
+            parts[-1] = (parts[-1][0], parts[-1][1] + piece)
+        elif lang:
+            parts.append((lang, piece))
+    return [(lang, part.strip()) for lang, part in parts]
+
+
+def chinese_of_a_bot_post(text: str) -> str | None:
+    """The Chinese text that opens a bot's post when the same is said after it in two or more languages,
+    each once, also without a line break between them."""
+    parts = languages(text)
+    langs = [lang for lang, _ in parts]
+    versions = len(langs) >= 3 and len(set(langs)) == len(langs) and all(len(part) >= _VERSION_MIN for _, part in parts)
+    return parts[0][1] if versions and langs[0] == "zh" else None
+
+
+def has_no_chinese(text: str) -> bool:
+    """Whether a text is in languages other than Chinese, apart from a name or a greeting."""
+    parts = languages(text)
+    chinese = "".join(part for lang, part in parts if lang == "zh")
+    return bool(parts) and len(chinese) * 5 < len(text) and not re.search("[，。！？]", chinese)
 
 
 def collapse_multilingual_to_chinese(text: str) -> str:

@@ -98,9 +98,9 @@ def extract_qq_faces(
     text = content or ""
     if "<faceType=" not in text:
         return [], False
-    _, bots = _mention_names(mentions)
-    if _parse_forwarded_record(_strip_leading_bot_mentions(text, bots)) is not None:
+    if split_forwarded(text, mentions) is not None:
         return [], False
+    _, bots = _mention_names(mentions)
     faces: list[QQFace] = []
     seen: set[int] = set()
     has_non_face = False
@@ -333,6 +333,7 @@ def _mention_names(mentions: list[dict] | None) -> tuple[dict[str, str], set[str
 
 
 _FORWARD_HEADER_RE = re.compile(r"^\[([^\[\]\n]{1,60}聊天记录)\]$")
+_LEADING_MENTION_RE = re.compile(r"<@[^>\s]+>\s*")
 _FORWARD_ITEM_RE = re.compile(r"^===\s*消息\s*(\d+)\s*===$")
 _FORWARD_FIELD_RE = re.compile(r"^\[(消息内容|发送者|时间|消息类型|卡片消息)\]\s?(.*)$")
 _FORWARD_ATTACHMENT_RE = re.compile(r"^\[附件\d+\]\s*(.+)$")
@@ -368,6 +369,10 @@ class ForwardedAttachment:
     content_type: str
     width: int | None = None
     height: int | None = None
+
+
+# Sender, content, time, attachments and the messages it quotes.
+ForwardedEntry = tuple[str, str, str, tuple[ForwardedAttachment, ...], tuple[str, ...]]
 
 
 def _is_trusted_https_domain(url: str, domains: tuple[str, ...]) -> bool:
@@ -530,10 +535,10 @@ def _peel_forwarded_related(block: list[str]) -> tuple[str, ...] | None:
 
 def _parse_forwarded_record(
     text: str,
-) -> tuple[str, list[tuple[str, str, tuple[ForwardedAttachment, ...], tuple[str, ...]]]] | None:
+) -> tuple[str, list[ForwardedEntry]] | None:
     """Parse QQ Bot API's flattened merged-forward text into `(header, entries)`.
 
-    Each entry is `(sender, content, attachments, related_quotes)`. Returns None
+    Each entry is `(sender, content, time, attachments, related_quotes)`. Returns None
     if `text` does not match QQ's `[...聊天记录]` / `=== 消息 N ===` layout.
     """
     lines = text.replace("\r\n", "\n").strip().split("\n")
@@ -542,7 +547,7 @@ def _parse_forwarded_record(
     header_match = _FORWARD_HEADER_RE.match(lines[0].strip())
     if not header_match:
         return None
-    header = header_match.group(0)
+    header = header_match.group(1)
 
     blocks: list[tuple[int, list[str]]] = []
     current_num: int | None = None
@@ -570,7 +575,7 @@ def _parse_forwarded_record(
     if [num for num, _ in blocks] != list(range(1, len(blocks) + 1)):
         return None
 
-    entries: list[tuple[str, str, str, tuple[ForwardedAttachment, ...], tuple[str, ...]]] = []
+    entries: list[ForwardedEntry] = []
     for _, raw_block in blocks:
         block = list(raw_block)
         while block and not block[-1].strip():
@@ -657,23 +662,47 @@ def _parse_forwarded_record(
         ]
         if keys[:half] == keys[half:]:
             entries = entries[:half]
-    return header, [
-        (sender, content, atts, related) for sender, content, _, atts, related in entries
-    ]
+    return header, entries
+
+
+def split_forwarded(
+    text: str, mentions: list[dict] | None = None, *, certain: bool = False
+) -> tuple[str, str, list[ForwardedEntry] | None, str] | None:
+    """Split a QQ message at a forwarded record: `(own words before it, title, entries, record)`.
+
+    `entries` is None for a record in a shape this parser does not know. Without `certain`, which
+    says that QQ itself calls the message a record, its first line and first item must be there.
+    """
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    for index, line in enumerate(lines):
+        header, own = line.strip(), ""
+        while tag := _LEADING_MENTION_RE.match(header):
+            own, header = f"{own}{tag.group(0)}", header[tag.end():]
+        match = _FORWARD_HEADER_RE.match(header)
+        following = next((rest.strip() for rest in lines[index + 1 :] if rest.strip()), "")
+        if match and (certain or _FORWARD_ITEM_RE.match(following)):
+            record = "\n".join([header, *lines[index + 1 :]])
+            parsed = _parse_forwarded_record(record)
+            return (
+                "\n".join([*lines[:index], own]).strip(),
+                match.group(1),
+                parsed[1] if parsed else None,
+                "\n".join(lines[index + 1 :]).strip(),
+            )
+    return ("", "聊天记录", None, text.strip()) if certain and text.strip() else None
 
 
 def extract_forwarded_attachments(
     content: str, mentions: list[dict] | None = None
 ) -> list[dict]:
     """Extract deduplicated, trusted QQ media attachments from a forwarded chat record."""
-    _, bots = _mention_names(mentions)
-    forwarded = _parse_forwarded_record(_strip_leading_bot_mentions(content or "", bots))
-    if forwarded is None:
+    forwarded = split_forwarded(content, mentions)
+    if forwarded is None or forwarded[2] is None:
         return []
-    _, entries = forwarded
+    entries = forwarded[2]
     result: list[dict] = []
     seen: set[str] = set()
-    for _, _, atts, _ in entries:
+    for _, _, _, atts, _ in entries:
         for att in atts:
             if not is_trusted_qq_media_url(att.url):
                 continue
@@ -929,26 +958,6 @@ def _render_qq_inline(
     return "".join(body).strip(), "".join(markup).strip()
 
 
-def _strip_leading_bot_mentions(text: str, bots: set[str]) -> str:
-    if not bots:
-        return text
-    pos = 0
-    length = len(text)
-    while True:
-        while pos < length and text[pos].isspace():
-            pos += 1
-        if not text.startswith("<@", pos):
-            break
-        end = text.find(">", pos + 2)
-        if end == -1:
-            break
-        openid = text[pos + 2 : end]
-        if openid.lower() not in bots:
-            break
-        pos = end + 1
-    return text[pos:].lstrip()
-
-
 def render_qq_text_with_mentions(
     content: str,
     mentions: list[dict] | None,
@@ -960,97 +969,10 @@ def render_qq_text_with_mentions(
     """Return `(plain_body, html_body, resolved_mxids)` for a QQ message.
 
     In addition to QQ's native `<@openid>` mentions, plain-text `@name` / `＠name`
-    references outside forwarded chat records are matched against `mention_targets`
-    and rendered as Matrix user pills so downstream bridges (e.g. Discord) ping them.
+    references are matched against `mention_targets` and rendered as Matrix user pills so downstream bridges (e.g. Discord) ping them.
     """
     text = content or ""
     names, bots = _mention_names(mentions)
-    forwarded = _parse_forwarded_record(_strip_leading_bot_mentions(text, bots))
-    if forwarded is not None:
-        header, entries = forwarded
-        groups: list[tuple[str, list[tuple[str, str]]]] = []
-        download_seen: set[str] = set()
-        download_count = 0
-        for sender, raw_item, atts, related_quotes in entries:
-            item_plain, item_html = _render_qq_inline(
-                raw_item, names, bots, domain, face_images, sticker_image=sticker_image
-            )
-            inline_labels: list[str] = []
-            for att in atts:
-                if att.url and is_trusted_qq_media_url(att.url):
-                    key = normalize_media_url_key(att.url)
-                    if key in download_seen:
-                        continue
-                    if download_count < MAX_FORWARDED_ATTACHMENTS:
-                        download_seen.add(key)
-                        download_count += 1
-                        continue
-                inline_labels.append(f"[{att.kind}: {att.filename}]")
-            if inline_labels:
-                suffix = " ".join(inline_labels)
-                item_plain = f"{item_plain}\n{suffix}" if item_plain else suffix
-                item_html = (
-                    f"{item_html}<br/>{_escape(suffix)}"
-                    if item_html
-                    else _escape(suffix)
-                )
-            if not item_plain and not item_html:
-                if atts:
-                    kinds = [f"[{att.kind}]" for att in atts]
-                    placeholder = " ".join(kinds)
-                else:
-                    placeholder = "[图片]" if sticker_image else "[消息]"
-                item_plain = placeholder
-                item_html = _escape(placeholder)
-            if related_quotes:
-                quote_plain_lines: list[str] = []
-                quote_html_lines: list[str] = []
-                for q in related_quotes:
-                    q_plain, _ = _render_qq_inline(q, names, bots, domain)
-                    if not q_plain:
-                        continue
-                    snippet = q_plain if len(q_plain) <= 60 else q_plain[:59] + "…"
-                    quote_plain_lines.append(f"↩ {snippet}")
-                    quote_html_lines.append(f"<em>↩ {_escape(snippet)}</em>")
-                if quote_plain_lines:
-                    item_plain = "\n".join(quote_plain_lines) + "\n" + item_plain
-                    item_html = "<br/>".join(quote_html_lines) + "<br/>" + item_html
-            if groups and groups[-1][0] == sender:
-                groups[-1][1].append((item_plain, item_html))
-            else:
-                groups.append((sender, [(item_plain, item_html)]))
-
-        plain_blocks: list[str] = []
-        html_blocks: list[str] = []
-        for sender, items in groups:
-            if len(items) == 1 and "\n" not in items[0][0]:
-                item_plain, item_html = items[0]
-                if sender:
-                    plain_blocks.append(f"> {sender}: {item_plain}")
-                    html_blocks.append(f"<p><strong>{_escape(sender)}</strong>: {item_html}</p>")
-                else:
-                    plain_blocks.append(f"> {item_plain}")
-                    html_blocks.append(f"<p>{item_html}</p>")
-            else:
-                plain_lines: list[str] = []
-                html_lines: list[str] = []
-                if sender:
-                    plain_lines.append(f"> {sender}:")
-                    html_lines.append(f"<strong>{_escape(sender)}</strong>:")
-                for item_plain, item_html in items:
-                    for subline in item_plain.split("\n"):
-                        plain_lines.append(f"> {subline}" if subline else ">")
-                    html_lines.append(item_html)
-                plain_blocks.append("\n".join(plain_lines))
-                html_blocks.append(f"<p>{'<br/>'.join(html_lines)}</p>")
-
-        plain_body = header + "\n" + "\n>\n".join(plain_blocks)
-        html_body = (
-            f"<p>{_escape(header)}</p>"
-            f"<blockquote>{''.join(html_blocks)}</blockquote>"
-        )
-        return plain_body, html_body, []
-
     resolved: list[str] = []
     prepared = _prepare_mention_targets(mention_targets)
     plain_body, html_body = _render_qq_inline(

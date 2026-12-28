@@ -12,6 +12,17 @@ from qq_bridge.formatting import (
 )
 
 
+def record_text(raw, mentions, domain, **options):
+    """The text of a forwarded record, its marks checked and left out, and its HTML."""
+    from qq_bridge.forwarded import read_record, render_part
+
+    record = read_record(raw, mentions, domain, **options)
+    body, markup = render_part(record.lines, record.title, 1, 1)
+    start, *lines, end = body.split("\n")
+    assert (start, end) == (f"轉發的聊天記錄 · {record.title}", "（轉發到此為止）")
+    return "\n".join([f"[{record.title}]", *lines]), markup
+
+
 def test_mention_becomes_pill():
     body, html = render_qq_text(
         "你好 <@7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D>",
@@ -341,7 +352,7 @@ def test_qq_forwarded_chat_record_deduplicates_doubled_messages_and_groups_sende
         "[消息内容] 它的一些字真的只是glyph\n"
         "[发送者] baysoftware\n"
     )
-    body, html = render_qq_text(raw, [], "example.org")
+    body, html = record_text(raw, [], "example.org")
     assert body == (
         "[群聊的聊天记录]\n"
         "> baysoftware:\n"
@@ -349,10 +360,10 @@ def test_qq_forwarded_chat_record_deduplicates_doubled_messages_and_groups_sende
         "> 它的一些字真的只是glyph"
     )
     assert html == (
-        "<p>[群聊的聊天记录]</p>"
+        "<p>轉發的聊天記錄 · 群聊的聊天记录</p>"
         "<blockquote><p><strong>baysoftware</strong>:<br/>"
         "这个的主要问题是今昔文字镜作为一个glyph集<br/>"
-        "它的一些字真的只是glyph</p></blockquote>"
+        "它的一些字真的只是glyph</p></blockquote><p>（轉發到此為止）</p>"
     )
 
 
@@ -366,7 +377,7 @@ def test_qq_forwarded_chat_record_formats_multiple_senders_and_inline_faces():
         '[消息内容] <faceType=1,faceId="0",ext="eyJ0ZXh0IjoiIn0="> 同意\n'
         "[发送者] Bob\n"
     )
-    body, html = render_qq_text(raw, [], "example.org")
+    body, html = record_text(raw, [], "example.org")
     assert body == (
         "[群聊的聊天记录]\n"
         "> Alice:\n"
@@ -390,7 +401,7 @@ def test_qq_forwarded_chat_record_preserves_distinct_messages_and_ignores_plain_
         "[消息内容] 晚安\n"
         "[发送者] Alice\n"
     )
-    body, _ = render_qq_text(distinct, [], "example.org")
+    body, _ = record_text(distinct, [], "example.org")
     assert body == "[群聊的聊天记录]\n> Alice:\n> 早上好\n> 晚安"
 
     not_forward = "[群聊的聊天记录]\n这不是转发结构"
@@ -405,15 +416,15 @@ def test_qq_forwarded_chat_record_edge_cases():
         "=== 消息 1 ===\n[消息内容] hi\n[发送者] Alice\n[时间] 09:00\n\n"
         "=== 消息 2 ===\n[消息内容] hi\n[发送者] Alice\n[时间] 10:00\n"
     )
-    body, _ = render_qq_text(with_times, [], "example.org")
-    assert body == "[群聊的聊天记录]\n> Alice:\n> hi\n> hi"
+    body, _ = record_text(with_times, [], "example.org")
+    assert body == "[群聊的聊天记录]\n> Alice (09:00): hi\n>\n> Alice (10:00): hi"
 
     # Literal [发送者] inside multiline content is preserved.
     literal_tag = (
         "[群聊的聊天记录]\n"
         "=== 消息 1 ===\n[消息内容] first\n[发送者] literal\n[发送者] Alice\n"
     )
-    body, _ = render_qq_text(literal_tag, [], "example.org")
+    body, _ = record_text(literal_tag, [], "example.org")
     assert body == "[群聊的聊天记录]\n> Alice:\n> first\n> [发送者] literal"
 
     # Nested forward / literal `=== 消息 N ===` bails out instead of misattributing.
@@ -421,7 +432,7 @@ def test_qq_forwarded_chat_record_edge_cases():
         "[群聊的聊天记录]\n"
         "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] inner\n[发送者] Bob\n[发送者] Alice\n"
     )
-    body, _ = render_qq_text(nested, [], "example.org")
+    body, _ = record_text(nested, [], "example.org")
     assert "=== 消息 1 ===" in body
 
     # Multiline leading bot mentions are stripped before detecting the forward.
@@ -429,7 +440,7 @@ def test_qq_forwarded_chat_record_edge_cases():
         "<@B1>\n<@B2>\n[群聊的聊天记录]\n"
         "=== 消息 1 ===\n[消息内容] hi\n[发送者] Alice\n"
     )
-    body, _ = render_qq_text(
+    body, _ = record_text(
         bot_prefixed,
         [{"id": "B1", "is_you": True}, {"id": "B2", "bot": True}],
         "example.org",
@@ -441,7 +452,7 @@ def test_qq_forwarded_chat_record_edge_cases():
         "[群聊的聊天记录]\n"
         '=== 消息 1 ===\n[消息内容] <faceType=6,faceId="0",ext="">\n[发送者] Alice\n'
     )
-    body, _ = render_qq_text(sticker_fwd, [], "example.org", sticker_image=True)
+    body, _ = record_text(sticker_fwd, [], "example.org", sticker_image=True)
     assert body == "[群聊的聊天记录]\n> Alice: [图片]"
 
 
@@ -465,7 +476,7 @@ def test_qq_forwarded_chat_record_deduplicates_volatile_rkey_attachments_and_str
         "[附件2] 类型:图片 文件名:E855CB976A8DD1EBA9F12C1D8ED78EFE.jpg 尺寸:1205x670 大小:125.2KB "
         "URL:https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=FILE2&rkey=KEY_D&spec=0\n"
     )
-    body, html = render_qq_text(raw, [], "example.org")
+    body, html = record_text(raw, [], "example.org")
     assert body == (
         "[群聊的聊天记录]\n"
         "> 玄晖allen: 又是没法避免，汉大第一版检字表字形和正文字头字形不符的情况，𠋾"
@@ -494,7 +505,7 @@ def test_qq_forwarded_chat_record_deduplicates_volatile_rkey_attachments_and_str
         "[附件1] 类型:图片 文件名:x.jpg URL:https://127.0.0.1/secret.jpg\n"
     )
     assert extract_forwarded_attachments(untrusted_raw) == []
-    ubody, _ = render_qq_text(untrusted_raw, [], "example.org")
+    ubody, _ = record_text(untrusted_raw, [], "example.org")
     assert "127.0.0.1" not in ubody
     assert "[图片: x.jpg]" in ubody
 
@@ -512,14 +523,14 @@ def test_qq_forwarded_chat_record_deduplicates_volatile_rkey_attachments_and_str
         "[附件2] 类型:文件 文件名:missing.txt\n"
     )
     assert len(extract_forwarded_attachments(mixed)) == 1
-    mbody, _ = render_qq_text(mixed, [], "example.org")
+    mbody, _ = record_text(mixed, [], "example.org")
     assert "rkey=secret" not in mbody and "[文件: missing.txt]" in mbody
 
     many = "[群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] hi\n[发送者] Alice\n" + "".join(
         f"[附件{i}] 类型:图片 文件名:{i}.jpg URL:https://qpic.cn/{i}\n" for i in range(1, 18)
     )
     assert len(extract_forwarded_attachments(many)) == 16
-    assert "[图片: 17.jpg]" in render_qq_text(many, [], "example.org")[0]
+    assert "[图片: 17.jpg]" in record_text(many, [], "example.org")[0]
 
 
 def test_trusted_qq_avatar_url_allowlist():
@@ -568,7 +579,7 @@ def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
     assert atts[0]["height"] == 240
     assert atts[0]["trusted_qq_media"] is True
 
-    body, html_body = render_qq_text(raw, [], "example.org")
+    body, html_body = record_text(raw, [], "example.org")
     assert "URL:" not in body
     assert "multimedia.nt.qq.com.cn" not in body
     assert "=== 消息" not in body
@@ -592,7 +603,7 @@ def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
         "    [消息内容] fake\n"
         "[发送者] Alice\n"
     )
-    lbody, _ = render_qq_text(literal_related, [], "example.org")
+    lbody, _ = record_text(literal_related, [], "example.org")
     assert "[关联消息]" in lbody
     assert "> Alice:" in lbody
 
@@ -624,7 +635,7 @@ def test_qq_forwarded_chat_record_with_related_quotes_and_animated_images():
     )
     catts = extract_forwarded_attachments(complex_raw)
     assert len(catts) == 1 and catts[0]["content_type"] == "image/webp"
-    cbody, chtml = render_qq_text(complex_raw, [], "example.org")
+    cbody, chtml = record_text(complex_raw, [], "example.org")
     assert "↩ <script>&</script> 😊 [图片] [关联消息]" in cbody
     assert f"↩ {'长' * 59}…" in cbody
     assert "↩ different quote" in cbody
@@ -657,7 +668,7 @@ def test_forwarded_record_with_card_type_metadata_extracts_images():
     assert len(atts) == 1
     assert atts[0]["filename"] == "0DF2AF3A2755580E0ADC062FD42B77C4.jpg"
     assert atts[0]["trusted_qq_media"] is True
-    body, _ = render_qq_text(raw, [], "example.org")
+    body, _ = record_text(raw, [], "example.org")
     assert "What is life" in body
     assert "夢迴2010" in body
     assert "multimedia.nt.qq.com.cn" not in body
@@ -765,11 +776,7 @@ def test_render_qq_text_with_mentions_resolves_discord_and_matrix_plain_mentions
         "[发送者] 某人\n"
         "[消息内容] @小隹 旧消息\n"
     )
-    _, fwd_html, fwd_resolved = render_qq_text_with_mentions(
-        fwd, [], "example.org", mention_targets=targets
-    )
-    assert fwd_resolved == []
-    assert "@discord_444:example.org" not in fwd_html
+    assert "matrix.to" not in record_text(fwd, [], "example.org")[1]
 
 
 def test_render_qq_text_with_mentions_tiebreaks_by_priority_and_recency():

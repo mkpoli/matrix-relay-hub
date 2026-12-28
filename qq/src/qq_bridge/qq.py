@@ -20,6 +20,9 @@ log = logging.getLogger(__name__)
 RATE_LIMIT_CODES = {1100100, 304044, 304045, 304046, 304047, 304048, 304049, 304050}
 # Retryable chunked-upload business error codes (40093001: upload failed, 850012: bdh need retry, 850027: timeout).
 RETRYABLE_UPLOAD_CODES = {40093001, 850012, 850027}
+# QQ does not know the bot, or refuses its secret. Another try within minutes answers the same.
+SIGN_IN_REFUSED_CODES = {100007, 100016}
+SIGN_IN_PAUSE = 15 * 60
 TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=20)
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60)
@@ -106,6 +109,14 @@ class QQError(Exception):
         )
 
 
+class QQSignInError(QQError):
+    """QQ gave no access token. Nothing was sent, so whatever was to be sent can go later."""
+
+    @property
+    def retryable(self) -> bool:
+        return True
+
+
 class QQClient:
     def __init__(self, cfg: QQConfig, session: aiohttp.ClientSession) -> None:
         self.cfg = cfg
@@ -113,11 +124,18 @@ class QQClient:
         self._access_token: str | None = None
         self._expires_at = 0.0
         self._token_lock = asyncio.Lock()
+        self._refusal: QQSignInError | None = None
+        self._refused_until = 0.0
         self._events: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
         self._handler = None
         self._worker: asyncio.Task | None = None
         self.bot_username: str = ""
         self.bot_id: str = ""
+
+    @property
+    def refused(self) -> bool:
+        """Whether QQ refused the sign-in the last time."""
+        return self._refusal is not None
 
     async def access_token(self, force: bool = False) -> str:
         async with self._token_lock:
@@ -127,6 +145,8 @@ class QQClient:
                 and time.time() < self._expires_at - 60
             ):
                 return self._access_token
+            if self._refusal and time.monotonic() < self._refused_until:
+                raise self._refusal
             async with self.session.post(
                 f"{self.cfg.api_base}/app/getAppAccessToken",
                 json={"appId": self.cfg.app_id, "clientSecret": self.cfg.app_secret},
@@ -134,10 +154,17 @@ class QQClient:
             ) as response:
                 data = await response.json(content_type=None)
             if not isinstance(data, dict) or not data.get("access_token"):
-                raise QQError(
+                error = QQSignInError(
                     data.get("code", "token") if isinstance(data, dict) else "token",
                     data.get("message", "no access token") if isinstance(data, dict) else "bad response",
                 )
+                if error.code in SIGN_IN_REFUSED_CODES:
+                    self._refusal = error
+                    self._refused_until = time.monotonic() + SIGN_IN_PAUSE
+                raise error
+            if self._refusal:
+                log.info("QQ accepts the sign-in again")
+                self._refusal = None
             self._access_token = data["access_token"]
             self._expires_at = time.time() + int(data.get("expires_in", 7200))
             return self._access_token
@@ -470,7 +497,7 @@ class QQClient:
                 raise
             except Exception as exc:
                 log.warning("gateway connection failed: %s", exc)
-                await asyncio.sleep(backoff)
+                await asyncio.sleep(max(backoff, self._refused_until - time.monotonic()) if self.refused else backoff)
                 backoff = min(backoff * 2, 60)
 
     async def _heartbeat(self, ws, interval: float, state: dict) -> None:

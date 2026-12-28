@@ -51,6 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--delay", type=float, default=3.0, help="seconds between images"
     )
 
+    missed = sub.add_parser(
+        "missed", help="keep what a bot posted while QQ refused it, for the running bridge to send"
+    )
+    missed.add_argument("--config", required=True)
+    missed.add_argument("--since", required=True, help="time with its zone, as 2026-12-29T07:35:00+09:00")
+    missed.add_argument("--dry-run", action="store_true", help="list the posts without keeping them")
+
     simulate = sub.add_parser(
         "simulate", help="inject a fake QQ message to test the Matrix side"
     )
@@ -161,6 +168,17 @@ async def resend_media(cfg: config.Config, args: argparse.Namespace) -> int:
             store.close()
 
 
+async def missed(cfg: config.Config, args: argparse.Namespace) -> int:
+    async with aiohttp.ClientSession() as session:
+        store = Store(cfg.state_path)
+        try:
+            return await backfill.keep_missed(
+                cfg, store, MatrixClient(cfg.matrix, session), args.since, dry_run=args.dry_run
+            )
+        finally:
+            store.close()
+
+
 async def simulate(cfg: config.Config, args: argparse.Namespace) -> None:
     if args.group and args.group != cfg.qq.group:
         raise SystemExit(f"group {args.group} is not the bridged group {cfg.qq.group}")
@@ -198,6 +216,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(asyncio.run(replay(cfg, args)))
     elif args.command == "media":
         raise SystemExit(asyncio.run(resend_media(cfg, args)))
+    elif args.command == "missed":
+        raise SystemExit(asyncio.run(missed(cfg, args)))
     else:
         asyncio.run(simulate(cfg, args))
 

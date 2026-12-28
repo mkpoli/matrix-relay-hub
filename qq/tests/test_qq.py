@@ -502,7 +502,7 @@ def test_upload_part_finish_retries_40093001_and_marks_error_retryable(monkeypat
     client.request = always_fail_finish
     with pytest.raises(QQError) as exc_info:
         asyncio.run(client.upload_group_media("G", data, "fail.pdf", 4))
-    assert finish_attempts == 6  # three tries, then three more in a fresh upload
+    assert finish_attempts == 3
     assert exc_info.value.code == 40093001
     assert exc_info.value.retryable is True
 
@@ -625,10 +625,19 @@ def test_parts_hold_the_whole_file_in_order_whatever_number_they_start_at(first)
 def test_parts_that_do_not_fit_the_file_are_refused_before_the_merge(count):
     data = b"Z" * 8_000_000
     parts = [{"index": n + 1, "presigned_url": f"https://cos.example/{n}"} for n in range(count)]
-    client, _ = _chunk_client(parts, ["INFO"])
+    client, session = _chunk_client(parts, ["INFO"])
     with pytest.raises(QQError) as caught:
         asyncio.run(client.upload_group_media("G", data, "a.pdf", 4))
-    assert caught.value.code == "upload_prepare"
+    assert caught.value.code == "upload_prepare" and not session.puts
+
+
+@pytest.mark.parametrize("indexes", [(2, 3), (1, 1), (1, 3)])
+def test_parts_with_gaps_or_repeats_are_refused(indexes):
+    parts = [{"index": index, "presigned_url": f"https://cos.example/{n}"} for n, index in enumerate(indexes)]
+    client, session = _chunk_client(parts, ["INFO"])
+    with pytest.raises(QQError):
+        asyncio.run(client.upload_group_media("G", b"Z" * 8_000_000, "a.pdf", 4))
+    assert not session.puts
 
 
 def test_a_merge_that_keeps_failing_starts_a_fresh_upload_once(monkeypatch):

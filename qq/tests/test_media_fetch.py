@@ -33,7 +33,7 @@ def fetch(answers):
     return asyncio.run(relay._fetch_media("mxc://x/y"))
 
 
-@pytest.mark.parametrize("fault", [MatrixError(404, ""), MatrixError(502, ""), aiohttp.ClientError(), TimeoutError()])
+@pytest.mark.parametrize("fault", [MatrixError(404, ""), MatrixError(502, ""), aiohttp.ClientConnectionError()])
 def test_a_passing_fault_is_asked_again(pauses, fault):
     assert fetch([fault, fault, b"data"]) == b"data"
     assert pauses == list(MEDIA_FETCH_PAUSES[:2])

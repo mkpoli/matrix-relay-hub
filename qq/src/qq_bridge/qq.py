@@ -55,6 +55,29 @@ def _file_hashes(data: bytes) -> tuple[str, str, str]:
     return md5, sha1, md5_10m
 
 
+def _plan(parts: list[dict], default_block_size: int, size: int) -> list[tuple[dict, int, int]]:
+    """Each part with its place in the file and its length, in order.
+
+    QQ numbers the parts from 1, so the place comes from the parts before it. A plan
+    that does not cover the file exactly is refused before anything is uploaded.
+    """
+    ordered = sorted(parts, key=lambda part: int(part["index"]))
+    indexes = [int(part["index"]) for part in ordered]
+    if indexes[0] not in (0, 1) or indexes != list(range(indexes[0], indexes[0] + len(indexes))):
+        raise QQError("upload_prepare", f"parts are numbered {indexes[:20]}")
+    planned = []
+    offset = 0
+    for part in ordered:
+        length = min(int(part.get("block_size") or default_block_size), size - offset)
+        if length <= 0:
+            raise QQError("upload_prepare", f"part {part['index']} has no place in {size} bytes")
+        planned.append((part, offset, length))
+        offset += length
+    if offset != size:
+        raise QQError("upload_prepare", f"parts cover {offset} of {size} bytes")
+    return planned
+
+
 class QQError(Exception):
     def __init__(
         self,
@@ -190,7 +213,7 @@ class QQClient:
                     group_openid, data, filename, file_type
                 )
             except QQError as exc:
-                if exc.code not in RETRYABLE_UPLOAD_CODES:
+                if exc.code != 850012:
                     raise
                 log.warning(
                     "chunked upload of %d bytes failed (%s, trace %s); starting it again",
@@ -241,19 +264,10 @@ class QQClient:
         parts = prepared.get("parts") or []
         default_block_size = int(prepared.get("block_size") or 0)
         if parts and not prepared.get("skip_upload"):
-            # QQ numbers the parts from 1, so a part's place in the file comes from
-            # the sizes of the parts before it, never from its index.
-            offset = 0
-            for part in sorted(parts, key=lambda part: int(part["index"])):
+            for part, offset, part_size in _plan(parts, default_block_size, len(data)):
                 part_index = int(part["index"])
                 presigned_url = part["presigned_url"]
-                part_size = int(part.get("block_size") or default_block_size)
-                if part_size <= 0:
-                    raise QQError("upload_prepare", "invalid block_size")
                 chunk = data[offset : offset + part_size]
-                if not chunk:
-                    raise QQError("upload_prepare", f"part {part_index} lies beyond the file")
-                offset += len(chunk)
                 async with self.session.put(
                     presigned_url, data=chunk, timeout=CHUNK_UPLOAD_TIMEOUT
                 ) as response:
@@ -284,10 +298,6 @@ class QQClient:
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
                         raise
-            if offset != len(data):
-                raise QQError(
-                    "upload_prepare", f"parts cover {offset} of {len(data)} bytes"
-                )
         for attempt in range(5):
             try:
                 response = await self.request(

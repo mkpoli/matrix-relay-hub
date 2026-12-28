@@ -5,6 +5,9 @@
 # chinese_only_announcements = true
 # Skip daily digests (org.glyphatlas.digest) from rooms other than qq.incoming.
 # skip_non_incoming_digests = true
+# Accounts of bots that answer posts. Their answer to a digest that was skipped is skipped too, and the same
+# picture with the same words goes to QQ once in five minutes.
+# bots = ["@idsbot:example.org"]
 
 [matrix]
 homeserver = "http://your-homeserver:8008"

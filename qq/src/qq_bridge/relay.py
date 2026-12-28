@@ -461,6 +461,12 @@ def _summarize_qq_payload(data: object) -> str:
 DIGEST_CONTENT_KEY = "org.glyphatlas.digest"
 
 
+# A bot that answers a post in several languages draws the same picture for each within seconds.
+SAME_DRAWING_MS = 5 * 60_000
+# A picture that a bot posts without a reply belongs to what it posted just before.
+FOLLOWING_PICTURE_MS = 10_000
+
+
 def _is_digest_event(content: dict) -> bool:
     if bool(content.get(DIGEST_CONTENT_KEY)):
         return True
@@ -469,6 +475,11 @@ def _is_digest_event(content: dict) -> bool:
 
 
 SCHEDULED_CONTENT_KEY = "org.glyphatlas.scheduled"
+
+
+def _sent_at(event: dict) -> int:
+    sent = event.get("origin_server_ts")
+    return sent if isinstance(sent, int) else int(time.time() * 1000)
 
 
 def _is_scheduled_event(content: dict) -> bool:
@@ -509,6 +520,9 @@ class Relay:
             user: p for p in cfg.personas for user in p.matrix_users
         }
         self._persona_groups: dict[str, str] = {}
+        # When a bot's last message in a room was held back, and which event showed a drawing last.
+        self._held_last: dict[tuple[str, str], int] = {}
+        self._drawings: dict[tuple, tuple[str, int]] = {}
         for p in cfg.personas:
             bound = p.group or (store.meta(f"persona_group:{p.name}") or "")
             if bound:
@@ -1189,6 +1203,11 @@ class Relay:
             and room_id != self._incoming
         ):
             log.debug("skipping non-incoming digest in %s (%s)", room_id, label)
+            self._hold(event, room_id, sender)
+            return
+        if sender in self.cfg.bots and self._answers_held(event, room_id, sender, content):
+            log.info("holding back %s, which belongs to a message left out of QQ", event.get("event_id"))
+            self._hold(event, room_id, sender)
             return
         sticker = event_type == "m.sticker"
         if sticker:
@@ -1252,6 +1271,9 @@ class Relay:
                 return
             if sent:
                 log.debug("ignoring an event already carried to QQ: %s", event_id)
+                return
+            if sender in self.cfg.bots and (first := self._same_drawing(event, target_group, content)):
+                log.info("leaving out %s, the same drawing as %s", event_id, first)
                 return
 
         if msgtype in ("m.text", "m.emote"):
@@ -1735,6 +1757,52 @@ class Relay:
                 "fallback_unquoted": bool(persona_name),
             }
         )
+
+    def _hold(self, event: dict, room_id: str, sender: str) -> None:
+        if event_id := event.get("event_id"):
+            self.store.hold(event_id)
+        self._held_last[(room_id, sender)] = _sent_at(event)
+
+    def _answers_held(self, event: dict, room_id: str, sender: str, content: dict) -> bool:
+        """Whether a bot's message answers or edits one that was left out of QQ, or is the picture to such an answer."""
+        if is_edit(content):
+            target = (content.get("m.relates_to") or {}).get("event_id")
+            return isinstance(target, str) and self.store.held(target)
+        if target := self._reply_event_id(content):
+            held = self.store.held(target)
+        else:
+            since = self._held_last.get((room_id, sender))
+            held = (
+                content.get("msgtype") == "m.image"
+                and since is not None
+                and 0 <= _sent_at(event) - since <= FOLLOWING_PICTURE_MS
+            )
+        if not held:
+            self._held_last.pop((room_id, sender), None)
+        return held
+
+    def _same_drawing(self, event: dict, group: str, content: dict) -> str | None:
+        """The event that brought the same picture with the same words to the group a few minutes ago, if it got there
+        or is on its way. The bytes are compared by their number, since each upload may have an address of its own."""
+        if content.get("msgtype") != "m.image":
+            return None
+        info = content.get("info") if isinstance(content.get("info"), dict) else {}
+        file = content.get("file") if isinstance(content.get("file"), dict) else {}
+        picture = (info.get("size"), info.get("w"), info.get("h")) if info.get("size") else content.get("url") or file.get("url")
+        words = strip_reply_fallback(str(content.get("body") or "")).strip()
+        now, event_id = _sent_at(event), event.get("event_id", "")
+        self._drawings = {key: seen for key, seen in self._drawings.items() if now - seen[1] <= SAME_DRAWING_MS}
+        key = (group, event.get("sender"), words, picture)
+        first = self._drawings.get(key)
+        if (
+            first
+            and first[0] != event_id
+            and self.store.superseded(first[0]) is None
+            and (self._inflight_events.get(first[0]) or self.store.qq_messages_for_event(first[0]))
+        ):
+            return first[0]
+        self._drawings[key] = (event_id, now)
+        return None
 
     def _enqueue_media(self, job: dict) -> None:
         loop = asyncio.get_running_loop()

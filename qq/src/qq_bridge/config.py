@@ -114,6 +114,7 @@ class Config:
     relay_reactions: bool = True
     chinese_only_announcements: bool = True
     skip_non_incoming_digests: bool = True
+    bots: tuple[str, ...] = ()
     twitter: bool = True
     og: OGConfig = OGConfig()
     translate: TranslateConfig = TranslateConfig()
@@ -360,6 +361,10 @@ def load(path: str | Path) -> Config:
     if not isinstance(skip_non_incoming_digests, bool):
         raise ConfigError("skip_non_incoming_digests must be a boolean")
 
+    bots = raw.get("bots", [])
+    if not isinstance(bots, list) or not all(isinstance(user, str) and user.startswith("@") for user in bots):
+        raise ConfigError("bots must be a list of Matrix user IDs")
+
     state = raw.get("state")
     state_path = Path(state) if state else path.parent / "state.sqlite3"
 
@@ -373,6 +378,7 @@ def load(path: str | Path) -> Config:
         relay_reactions=bool(raw.get("relay_reactions", True)),
         chinese_only_announcements=chinese_only_announcements,
         skip_non_incoming_digests=skip_non_incoming_digests,
+        bots=tuple(bots),
         twitter=twitter_enabled,
         og=og_cfg,
         translate=translate_cfg,

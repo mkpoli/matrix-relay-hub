@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import hashlib
 import html
 import json
@@ -14,7 +15,7 @@ import re
 import time
 import uuid
 from pathlib import Path, PurePath
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from . import multilingual, og, translate, twitter
 from .config import Config, PersonaConfig
@@ -54,6 +55,7 @@ from .formatting import (
     strip_html_code_text,
     strip_leading_mentions,
     strip_reply_fallback,
+    utf16_length,
 )
 from .matrix import (
     MEDIA_SPOOL_THRESHOLD,
@@ -69,6 +71,13 @@ from .sources import is_network_bot, source_tag
 from .store import FaceAsset, Store
 
 log = logging.getLogger(__name__)
+
+# A link to one message: QQ shows it as a bare address that leads its readers nowhere.
+_MESSAGE_LINK_RE = re.compile(
+    r"https://matrix\.to/#/((?:!|%21)[\w.:%~-]+)/((?:\$|%24)[\w.:%~+/=-]*[\w~+/=-])(?:\?[\w.:%~&=+-]*[\w~=-])?",
+    re.ASCII | re.IGNORECASE,
+)
+MAX_QUOTED_LINKS = 5
 
 MAX_MEDIA_DOWNLOAD = 120 * 1024 * 1024
 MAX_ANIMATED_CONVERT_BYTES = 16 * 1024 * 1024
@@ -469,6 +478,14 @@ def _is_scheduled_event(content: dict) -> bool:
         for part in (content, new_content)
         if isinstance(part, dict)
     )
+
+
+def _edited_content(event: dict) -> dict | None:
+    """The content of a message after its last edit, when the homeserver sends one along with the event."""
+    replacement = event
+    for key in ("unsigned", "m.relations", "m.replace", "content", "m.new_content"):
+        replacement = replacement.get(key) if isinstance(replacement, dict) else None
+    return replacement if isinstance(replacement, dict) and replacement.get("body") else None
 
 
 class Relay:
@@ -1485,6 +1502,8 @@ class Relay:
             for index, part in enumerate(parts):
                 if index < text_sent:
                     continue
+                # Quoted only after the split: a retry counts the parts, so their number must not hang on a lookup.
+                part = await self._quote_message_links(room_id, part)
                 self._put(
                     {
                         "kind": "text",
@@ -1734,16 +1753,31 @@ class Relay:
     async def _reply_quote(self, room_id: str, reply_to: str) -> str:
         """Build a concise '> author: snippet' fallback quote when a Matrix reply target has no
         native QQ message reference in the destination group."""
+        t_name, snippet, _ = await self._message_gist(room_id, reply_to)
+        if t_name and snippet:
+            return f"> {t_name}: {snippet}"
+        if t_name:
+            return f"> {t_name}"
+        return ""
+
+    async def _message_gist(self, room_id: str, event_id: str) -> tuple[str, str, int]:
+        """Who wrote a message, how it begins and when it was sent; empty when it cannot be read."""
         try:
-            target = await self.matrix.event(room_id, reply_to)
+            target = await self.matrix.event(room_id, event_id)
         except Exception:
-            return ""
+            return "", "", 0
         if not isinstance(target, dict):
-            return ""
+            return "", "", 0
         t_sender = str(target.get("sender") or "")
         t_content = target.get("content") or {}
         if not isinstance(t_content, dict):
-            return ""
+            return "", "", 0
+        superseded = self.store.superseded(event_id)
+        edited = _edited_content(target)
+        if superseded == "redacted" or (superseded == "edited" and edited is None):
+            # Deleted, or edited to something not known here: what it said before is not repeated.
+            return "", "", 0
+        t_content = edited or t_content
         raw_body = str(t_content.get("body") or "")
         lines = [ln.strip() for ln in raw_body.splitlines() if ln.strip() and not ln.strip().startswith(">")]
         snippet = " ".join(lines)
@@ -1753,11 +1787,31 @@ class Relay:
             msgtype = str(t_content.get("msgtype") or "")
             snippet = "[图片]" if msgtype == "m.image" else ("[文件]" if msgtype == "m.file" else "")
         t_name = await self._display_name(room_id, t_sender) if t_sender else ""
-        if t_name and snippet:
-            return f"> {t_name}: {snippet}"
-        if t_name:
-            return f"> {t_name}"
-        return ""
+        sent_ts = target.get("origin_server_ts")
+        return t_name, snippet, sent_ts if isinstance(sent_ts, int) else 0
+
+    async def _quote_message_links(self, room_id: str, text: str) -> str:
+        """Put sender, time and beginning of a message in place of a link to it. A link to another
+        room stays, since its readers need not be in that room."""
+        quotes: dict[str, str] = {}
+        lookups = 0
+        for link in _MESSAGE_LINK_RE.finditer(text):
+            if lookups >= MAX_QUOTED_LINKS:
+                break
+            event_id = unquote(link[2])
+            if link[0] in quotes or unquote(link[1]) != room_id or self.store.superseded(event_id) == "redacted":
+                continue
+            lookups += 1
+            name, snippet, sent_ts = await self._message_gist(room_id, event_id)
+            if not name or not snippet:
+                continue
+            when = ""
+            if sent_ts > 0:
+                with contextlib.suppress(ValueError, OverflowError, OSError):
+                    when = datetime.datetime.fromtimestamp(sent_ts / 1000, twitter.SHANGHAI).strftime(" %m-%d %H:%M")
+            quotes[link[0]] = f"「{name}{when}：{snippet}」"
+        quoted = _MESSAGE_LINK_RE.sub(lambda link: quotes.get(link[0], link[0]), text)
+        return quoted if utf16_length(quoted) <= max(1800, utf16_length(text)) else text
 
     def _reference_for_event(
         self, event_id: str, group: str | None = None, *, qq_only: bool = False
@@ -2135,6 +2189,7 @@ class Relay:
                 collapsed_multilingual = True
         if self.cfg.twitter and twitter.find(body):
             body = twitter.rewrite(body)
+        body = await self._quote_message_links(room_id, body)
         name = await self._display_name(room_id, sender)
         source = f"[{source_tag(sender)}] "
         tag = f"[{label}] " if self._tagged else ""
@@ -2680,6 +2735,8 @@ class Relay:
             reference = self._mention_reference(
                 job["group"], job["content"], media_caption
             )
+        if media_caption:
+            media_caption = await self._quote_message_links(job["room"], media_caption)
 
         room_tag = ""
         strip_prefix = bool(job.get("strip_prefix"))

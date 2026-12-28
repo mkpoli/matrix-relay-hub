@@ -4004,7 +4004,7 @@ def test_qq_forwarded_record_downloads_and_uploads_trusted_images(tmp_path):
     assert [name for _, _, name, _ in uploaded] == ["a.jpg", "b.jpg"]
     assert len(relay.matrix.sent) == 3
     assert relay.matrix.sent[0][2]["msgtype"] == "m.text"
-    assert relay.matrix.sent[0][2]["body"] == "[群聊的聊天记录]\n> 玄晖allen: 字形不符"
+    assert relay.matrix.sent[0][2]["body"] == "轉發的聊天記錄 · 群聊的聊天记录\n> 玄晖allen: 字形不符\n（轉發到此為止）"
     assert relay.matrix.sent[1][2]["msgtype"] == "m.image"
     assert relay.matrix.sent[1][2]["url"] == "mxc://example.org/1"
     assert relay.matrix.sent[1][2]["info"]["w"] == 100

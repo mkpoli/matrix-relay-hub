@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path, PurePath
 from urllib.parse import unquote, urljoin, urlsplit
 
-from . import multilingual, og, translate, twitter
+from . import forwarded, multilingual, og, translate, twitter
 from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
@@ -3467,22 +3467,43 @@ class Relay:
             and len(qq_faces) <= MAX_CUSTOM_EMOJIS
             and len(resolved_faces) == len(qq_faces)
         )
+        record = forwarded.read_record(
+            content, data.get("mentions"), self.domain, message_type=data.get("message_type"),
+            face_images=face_images, sticker_image=sticker_image,
+        )
+        if record is not None:
+            resolved_faces, suppress_face_text = [], False
+        # Of a forwarded record only the words in front of it are the member's, and only they call somebody.
+        said = content if record is None else record.own
         mention_targets = (
             await self._room_mention_targets(room_id)
-            if has_plain_at_mention(content)
+            if has_plain_at_mention(said)
             else []
         )
         body, html_body, resolved_mentions = render_qq_text_with_mentions(
-            content,
+            said,
             data.get("mentions"),
             self.domain,
             face_images,
             sticker_image=sticker_image,
             mention_targets=mention_targets,
         )
-        persona_mentions = self._persona_mentions_from_payload(data.get("mentions"))
+        payload_mentions = data.get("mentions")
+        if record is not None:
+            payload_mentions = [
+                mention
+                for mention in payload_mentions or []
+                if isinstance(mention, dict)
+                and any(
+                    f"<@{mention.get(key)}>".lower() in said.lower()
+                    for key in ("id", "member_openid", "user_openid")
+                    if mention.get(key)
+                )
+            ]
+        persona_mentions = self._persona_mentions_from_payload(payload_mentions)
         for user in self._consume_persona_at(content):
-            if user not in persona_mentions:
+            # QQ takes a call out of the text and leaves a space where it stood.
+            if user not in persona_mentions and (record is None or "<@" in said or content[:1].isspace()):
                 persona_mentions.append(user)
         all_persona_users = {
             mxid
@@ -3495,6 +3516,7 @@ class Relay:
         }
         if (
             self._persona_clients
+            and record is None
             and self._may_contain_persona_at(content)
             and (not all_persona_users or not all_persona_users.issubset(persona_mentions))
         ):
@@ -3516,7 +3538,7 @@ class Relay:
                 all_mentions.append(mxid)
         fallback_body, fallback_html = ("", "")
         sticker_fallback = ""
-        if sticker_image:
+        if sticker_image and record is None:
             fallback_body, fallback_html, _ = render_qq_text_with_mentions(
                 content,
                 data.get("mentions"),
@@ -3525,6 +3547,18 @@ class Relay:
                 mention_targets=mention_targets,
             )
             sticker_fallback = sticker_labels(content)
+        record_messages: list[dict] = []
+        if record is not None:
+            for user in persona_mentions:
+                called = f"@{await self._display_name(room_id, user)}"
+                if called not in body and user not in resolved_mentions:
+                    body, html_body = f"{called} {body}".strip(), f"{html.escape(called)} {html_body}".strip()
+            record_id = hashlib.sha256((qq_id or content).encode()).hexdigest()[:32]
+            record_messages = forwarded.record_messages(
+                record, record_id, MATRIX_TEXT_LIMIT, (body, html_body), by=name if ghost_fallback else ""
+            )
+            body = "\n".join(str(message["body"]) for message in record_messages)
+            unresolved_quote = ""
         if unresolved_quote:
             if body:
                 body = f"> {unresolved_quote}\n\n{body}"
@@ -3535,7 +3569,7 @@ class Relay:
                 html_body = ""
             if suppress_face_text:
                 suppress_face_text = False
-        if ghost_fallback and name:
+        if ghost_fallback and name and record is None:
             if body:
                 body = f"{name}: {body}"
                 if html_body:
@@ -3552,7 +3586,7 @@ class Relay:
 
         async def send_text_body() -> None:
             nonlocal text_sent, mentions_sent
-            parts = chunk(body, MATRIX_TEXT_LIMIT)
+            parts = chunk(body, MATRIX_TEXT_LIMIT) if record is None else []
             part_payloads: list[tuple[dict, list[str]]] = []
             delivered_mentions: set[str] = set()
             for index, part in enumerate(parts):
@@ -3582,11 +3616,15 @@ class Relay:
                     payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
                 delivered_mentions.update(chunk_mentions)
                 part_payloads.append((payload, chunk_mentions))
+            for index, message in enumerate(record_messages):
+                if reply_to and index == 0:
+                    message["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+                part_payloads.append((message, list(all_mentions) if index == 0 else []))
             # If a plain-text mention straddled a chunk boundary, neither per-chunk render
             # matched it; carry any missing full-message mentions on the first chunk.
             if part_payloads:
                 missing_mentions = [
-                    mxid for mxid in all_mentions if mxid not in delivered_mentions
+                    mxid for mxid in all_mentions if mxid not in delivered_mentions and record is None
                 ]
                 if missing_mentions:
                     first_mentions = part_payloads[0][1]
@@ -3694,6 +3732,10 @@ class Relay:
                         exc,
                     )
 
+        # Pictures and notices out of a record carry its mark and call nobody.
+        record_mark = forwarded.mark(record.title, record_id) if record is not None else {}
+        if record is not None:
+            mentions_sent = True
         image_delivered = 0
         failed_forwarded: list[str] = []
         oversized_attachments: list[str] = []
@@ -3718,6 +3760,8 @@ class Relay:
                 att_kwargs: dict = {"reply_to": att_reply, "timeout": timeout_s}
                 if att_mentions:
                     att_kwargs["mentions"] = att_mentions
+                if record_mark:
+                    att_kwargs["extra"] = record_mark
                 event_id = await self._send_attachment(
                     room_id,
                     ghost,
@@ -3770,7 +3814,9 @@ class Relay:
 
         if oversized_attachments:
             oversized_note = "\n".join(oversized_attachments)
-            payload: dict = {"msgtype": "m.text", "body": oversized_note}
+            if record is not None:
+                oversized_note = forwarded.notice(record.title, oversized_note)
+            payload: dict = {"msgtype": "m.text", "body": oversized_note, **record_mark}
             if reply_to and not text_sent:
                 payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
             attach_oversized_mentions = bool(all_mentions and not mentions_sent)
@@ -3787,7 +3833,9 @@ class Relay:
 
         if failed_forwarded:
             failed_note = " ".join(f"[附件下载失败: {name}]" for name in failed_forwarded)
-            failed_payload: dict = {"msgtype": "m.text", "body": failed_note}
+            if record is not None:
+                failed_note = forwarded.notice(record.title, failed_note)
+            failed_payload: dict = {"msgtype": "m.text", "body": failed_note, **record_mark}
             attach_failed_mentions = bool(all_mentions and not mentions_sent)
             if attach_failed_mentions:
                 failed_payload["m.mentions"] = {"user_ids": all_mentions}
@@ -4793,6 +4841,7 @@ class Relay:
         reply_to: str | None = None,
         mentions: list[str] | None = None,
         timeout: float | None = None,
+        extra: dict | None = None,
     ) -> str | None:
         raw_content_type = str(attachment.get("content_type") or "")
         is_voice = raw_content_type == "voice" or raw_content_type.startswith("audio/")
@@ -4959,9 +5008,12 @@ class Relay:
             "body": asr_text or filename,
             "url": mxc,
             "info": info,
+            **(extra or {}),
         }
         if asr_text and asr_text != filename:
             payload["filename"] = filename
+        if extra:
+            payload["body"] = forwarded.calls_nobody(str(payload["body"]))
         if reply_to:
             payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         if mentions:

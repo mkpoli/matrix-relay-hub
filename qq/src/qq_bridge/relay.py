@@ -55,6 +55,7 @@ from .formatting import (
     strip_html_code_text,
     strip_leading_mentions,
     strip_reply_fallback,
+    utf16_length,
 )
 from .matrix import (
     MEDIA_SPOOL_THRESHOLD,
@@ -477,6 +478,14 @@ def _is_scheduled_event(content: dict) -> bool:
         for part in (content, new_content)
         if isinstance(part, dict)
     )
+
+
+def _latest_content(event: dict, content: dict) -> dict:
+    """The content of a message after its last edit, which the homeserver sends along with the event."""
+    replacement = event
+    for key in ("unsigned", "m.relations", "m.replace", "content", "m.new_content"):
+        replacement = replacement.get(key) if isinstance(replacement, dict) else None
+    return replacement if isinstance(replacement, dict) and replacement.get("body") else content
 
 
 class Relay:
@@ -1451,17 +1460,16 @@ class Relay:
                 )
                 if reply_name:
                     name = f"{name} → {reply_name}"
-            shown = await self._quote_message_links(room_id, body)
             if strip_prefix:
                 room_tag = f"[{label}] " if (self._tagged and room_id != self._incoming) else ""
-                text = f"{room_tag}* {shown}" if msgtype == "m.emote" else f"{room_tag}{shown}"
+                text = f"{room_tag}* {body}" if msgtype == "m.emote" else f"{room_tag}{body}"
             else:
                 source = f"[{source_tag(sender)}] "
                 tag = f"[{label}] " if self._tagged else ""
                 text = (
-                    f"{source}{tag}* {name} {shown}"
+                    f"{source}{tag}* {name} {body}"
                     if msgtype == "m.emote"
-                    else f"{source}{tag}{name}: {shown}"
+                    else f"{source}{tag}{name}: {body}"
                 )
             reply_to = self._reply_event_id(content)
             reference = self._reply_reference(event, target_group)
@@ -1494,6 +1502,8 @@ class Relay:
             for index, part in enumerate(parts):
                 if index < text_sent:
                     continue
+                # Quoted only after the split: a retry counts the parts, so their number must not hang on a lookup.
+                part = await self._quote_message_links(room_id, part)
                 self._put(
                     {
                         "kind": "text",
@@ -1762,6 +1772,7 @@ class Relay:
         t_content = target.get("content") or {}
         if not isinstance(t_content, dict):
             return "", "", 0
+        t_content = _latest_content(target, t_content)
         raw_body = str(t_content.get("body") or "")
         lines = [ln.strip() for ln in raw_body.splitlines() if ln.strip() and not ln.strip().startswith(">")]
         snippet = " ".join(lines)
@@ -1789,13 +1800,13 @@ class Relay:
             name, snippet, sent_ts = await self._message_gist(room_id, event_id)
             if not name or not snippet:
                 continue
-            when = (
-                datetime.datetime.fromtimestamp(sent_ts / 1000, twitter.SHANGHAI).strftime(" %m-%d %H:%M")
-                if sent_ts
-                else ""
-            )
+            when = ""
+            if sent_ts > 0:
+                with contextlib.suppress(ValueError, OverflowError, OSError):
+                    when = datetime.datetime.fromtimestamp(sent_ts / 1000, twitter.SHANGHAI).strftime(" %m-%d %H:%M")
             quotes[link[0]] = f"「{name}{when}：{snippet}」"
-        return _MESSAGE_LINK_RE.sub(lambda link: quotes.get(link[0], link[0]), text)
+        quoted = _MESSAGE_LINK_RE.sub(lambda link: quotes.get(link[0], link[0]), text)
+        return quoted if utf16_length(quoted) <= max(1800, utf16_length(text)) else text
 
     def _reference_for_event(
         self, event_id: str, group: str | None = None, *, qq_only: bool = False

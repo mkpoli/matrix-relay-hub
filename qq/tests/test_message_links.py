@@ -96,3 +96,29 @@ def test_only_the_first_links_are_looked_up(tmp_path):
     text = asyncio.run(relay._quote_message_links(ROOM, " ".join(links)))
     assert len(matrix.asked) == 5 and text.endswith(" ".join(links[5:]))
     store.close()
+
+
+def test_a_retry_sends_the_rest_of_a_long_message(tmp_path):
+    """The first part went out while the linked message could not be read; the rest follows when it can."""
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay.matrix = LinkedMatrix("x")
+    store.add_message("Q1", "G", ROOM, "$e", "REF1", "matrix")
+    event = text_event(f"{LINK}\n" + "A" * 1770 + "TAIL")
+    asyncio.run(relay.handle_matrix_event(event))
+    texts = []
+    while not relay._queue.empty():
+        texts.append(relay._queue.get_nowait()["text"])
+    assert "".join(texts).endswith("TAIL")
+    store.close()
+
+
+def test_a_date_out_of_range_is_left_out(tmp_path):
+    matrix = LinkedMatrix("hello")
+    matrix.target["origin_server_ts"] = 253402300800000
+    assert sent_text(tmp_path, LINK, matrix).endswith("「大肥鱼：hello」")
+
+
+def test_an_edited_message_is_quoted_as_it_reads_now(tmp_path):
+    matrix = LinkedMatrix("Meet at 10:00")
+    matrix.target["unsigned"] = {"m.relations": {"m.replace": {"content": {"body": "* Meet at 11:00", "m.new_content": {"msgtype": "m.text", "body": "Meet at 11:00"}}}}}
+    assert sent_text(tmp_path, LINK, matrix).endswith("16:05：Meet at 11:00」")

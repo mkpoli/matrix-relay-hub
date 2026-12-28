@@ -23,7 +23,7 @@ QQ_RECORD_TYPE = 102
 START, GOES_ON, ENDS = "轉發的聊天記錄", "（轉發未完）", "（轉發到此為止）"
 # What a line needs at least, so that no part ends with a few characters of the next one.
 MIN_PIECE = 200
-SHOWN, QUOTE_KEPT = 60, 200
+SHOWN, QUOTE_KEPT, NOTICE = 60, 200, 900
 
 _PILL_RE = re.compile(r'<a href="https://matrix\.to/[^"]*">(.*?)</a>', re.DOTALL)
 _AT_NAME_RE = re.compile(r"(?<![\w./+-])@(?=[A-Za-z0-9_])")
@@ -185,6 +185,7 @@ def render_part(lines: list[Line], title: str, number: int, count: int) -> tuple
 
 def notice(title: str, text: str) -> str:
     """A word of the bridge about files out of the record, marked like the record itself."""
+    text = text if len(text) <= NOTICE else f"{text[: NOTICE - 1]}…"
     return calls_nobody("\n".join([f"{START} · {title}", *(f"> {line}" for line in text.split("\n")), ENDS]))
 
 
@@ -200,7 +201,7 @@ def record_messages(
     `by` names the member where the message cannot be sent in their own name."""
     own_plain, own_html = own
     messages: list[dict] = []
-    if utf16_length(own_plain) > limit // 2:
+    if utf16_length(own_plain) > limit // 4:
         # Too long to stand in front of the record: the member's words go first, as messages of their own.
         messages = [{"msgtype": "m.text", "body": piece} for piece in chunk(f"{by}: {own_plain}" if by else own_plain, limit)]
         own_plain = own_html = ""

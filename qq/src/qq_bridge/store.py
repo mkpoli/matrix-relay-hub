@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS held (
     ts INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS waiting (
+    event_id TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
+    event TEXT NOT NULL,
+    ts INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS edits (
     edit_id TEXT PRIMARY KEY,
     target TEXT NOT NULL,
@@ -832,6 +839,64 @@ class Store:
             )
         self.dropped_pending = dropped
         return [(row["seq"], json.loads(row["event"])) for row in rows]
+
+    # -- posts of a bot that QQ does not let in ----------------------------
+
+    def keep_waiting(self, event: dict, ts: int) -> None:
+        self.conn.execute(
+            "INSERT INTO waiting(event_id, sender, event, ts) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(event_id) DO UPDATE SET event = excluded.event",
+            (event["event_id"], event["sender"], json.dumps(event, ensure_ascii=False), ts),
+        )
+
+    def waiting(self, senders: tuple[str, ...]) -> list[dict]:
+        """The events of these senders that wait, in the order they were sent."""
+        marks = ",".join("?" * len(senders))
+        return [
+            json.loads(row["event"])
+            for row in self.conn.execute(
+                f"SELECT event FROM waiting WHERE sender IN ({marks}) ORDER BY ts, rowid", senders
+            )
+        ]
+
+    def waiting_event(self, event_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT event FROM waiting WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        return json.loads(row["event"]) if row else None
+
+    def drop_waiting(self, event_id: str) -> None:
+        self.conn.execute("DELETE FROM waiting WHERE event_id = ?", (event_id,))
+
+    def release_waiting(self, event_id: str) -> int | None:
+        """Move an event that waits to the pending ones, both or neither, and return its pending id."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT event FROM waiting WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            seq = None
+            if row:
+                self.conn.execute("DELETE FROM waiting WHERE event_id = ?", (event_id,))
+                seq = self.conn.execute(
+                    "INSERT INTO pending(event, ts) VALUES(?, ?)", (row["event"], int(time.time()))
+                ).lastrowid
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        return seq
+
+    def on_qq(self, event_id: str) -> bool:
+        """Whether QQ has a Matrix event, either way."""
+        return self.conn.execute(
+            "SELECT 1 FROM messages WHERE event_id = ? UNION ALL SELECT 1 FROM message_events WHERE event_id = ? LIMIT 1",
+            (event_id, event_id),
+        ).fetchone() is not None
+
+    def pending_event(self, seq: int) -> dict | None:
+        row = self.conn.execute("SELECT event FROM pending WHERE seq = ?", (seq,)).fetchone()
+        return json.loads(row["event"]) if row else None
 
     def finish_pending(self, seq: int) -> None:
         self.conn.execute("DELETE FROM pending WHERE seq = ?", (seq,))

@@ -492,6 +492,14 @@ SCHEDULED_CONTENT_KEY = "org.glyphatlas.scheduled"
 QUIET_EDIT_KEY = "org.glyphatlas.quiet_edit"
 
 
+# Posts of a bot that QQ refused go out one group at a time once QQ lets the bot in again.
+RELEASE_PAUSE = 20.0
+# An agent's post, unlike an answer that the bot gives in the conversation.
+RELAYED_POST_KEY = "io.github.mkpoli.fish_say.relay"
+INTERIM_ANSWERS = ("去查一下，馬上回來", "去查一下，马上回来")
+HOUR_MS = 3_600_000
+
+
 def _sent_at(event: dict) -> int:
     sent = event.get("origin_server_ts")
     return sent if isinstance(sent, int) else int(time.time() * 1000)
@@ -563,6 +571,7 @@ class Relay:
         self._inflight_waiters: dict[str, list[dict]] = {}
         self._keep: set[int] = set()
         self._claimed: set[int] = set()
+        self._released: set[str] = set()
         self._rooms: dict[str, str] = {}
         self._labels: dict[str, str] = {}
         self._languages: dict[str, str] = {}
@@ -637,6 +646,7 @@ class Relay:
             asyncio.create_task(self._prepare_loop(self._images)),
             asyncio.create_task(self._prepare_loop(self._videos)),
             asyncio.create_task(self._retry_rooms()),
+            asyncio.create_task(self._release_loop()),
         ]
 
     def _persona_route(self, sender: str) -> tuple[str | None, str, bool]:
@@ -997,6 +1007,98 @@ class Relay:
             except Exception:
                 log.exception("cannot read the pending events")
 
+    # -- a bot that QQ does not let in --------------------------------------
+
+    def _waits(self, event: dict) -> bool:
+        """Keep an event of a bot that QQ refuses, and whatever the bot says after it until that is out."""
+        if event.get("type") == "m.room.redaction":
+            target = event.get("redacts") or (event.get("content") or {}).get("redacts")
+            if isinstance(target, str):
+                self.store.drop_waiting(target)
+            return False
+        event_id, sender = event.get("event_id"), str(event.get("sender") or "")
+        name = self._persona_route(sender)[0]
+        if not event_id or name is None:
+            return False
+        refused = getattr(self._persona_clients[name], "refused", False)
+        if event.get("type") == "m.reaction":
+            return refused
+        if event.get("type") not in ("m.room.message", "m.sticker"):
+            return False
+        if event_id in self._released and not refused:
+            self._released.discard(event_id)
+            return False
+        content = event.get("content") or {}
+        if is_edit(content):
+            target = (content.get("m.relates_to") or {}).get("event_id")
+            old = self.store.waiting_event(target) if isinstance(target, str) else None
+            if old and old["sender"] == sender:
+                if content.get(QUIET_EDIT_KEY) is True:
+                    # Such an edit says that the post is over, as a question that was answered.
+                    self.store.drop_waiting(target)
+                elif isinstance(content.get("m.new_content"), dict):
+                    kept = {k: v for k, v in old["content"].items() if k not in ("body", "format", "formatted_body")}
+                    self.store.keep_waiting({**old, "content": {**kept, **content["m.new_content"]}}, _sent_at(old))
+                return True
+            if content.get(QUIET_EDIT_KEY) is True:
+                return False
+        if not refused and not self.store.waiting(self._personas_by_name[name].matrix_users):
+            return False
+        self.store.keep_waiting(event, _sent_at(event))
+        return True
+
+    def _out_of_date(self, event: dict, waiting: set[str]) -> bool:
+        content, age = event.get("content") or {}, int(time.time() * 1000) - _sent_at(event)
+        if any(text in str(content.get("body") or "") for text in INTERIM_ANSWERS):
+            return age > HOUR_MS / 6
+        if content.get(RELAYED_POST_KEY) or _is_scheduled_event(content):
+            return age > 72 * HOUR_MS
+        target = self._reply_event_id(content)
+        # An answer is still of use to those who can see what it answers.
+        seen = target and (target in waiting or self.store.on_qq(target))
+        return age > (6 if seen else 1) * HOUR_MS
+
+    async def _release_loop(self) -> None:
+        while True:
+            await asyncio.sleep(RELEASE_PAUSE)
+            for name in self._persona_clients:
+                try:
+                    await self._release_next(name)
+                except QQError:
+                    pass  # Still refused. The client itself waits between two tries.
+                except Exception:
+                    log.exception("cannot send what waits for %s", name)
+
+    async def _release_next(self, name: str) -> None:
+        """Send the next post that waits, together with the pictures and parts that came right after it."""
+        senders = self._personas_by_name[name].matrix_users
+        if not self.store.waiting(senders):
+            return
+        await self._persona_clients[name].access_token()
+        events = self.store.waiting(senders)  # Only now, since an edit may have come meanwhile.
+        waiting = {event["event_id"] for event in events}
+        group: list[dict] = []
+        for event in events:
+            if self._out_of_date(event, waiting):
+                log.info("leaving out %s, which is out of date by now", event["event_id"])
+                self.store.drop_waiting(event["event_id"])
+            elif group and (
+                event["room_id"] != group[-1]["room_id"]
+                or event["sender"] != group[-1]["sender"]
+                or _sent_at(event) - _sent_at(group[-1]) > FOLLOWING_PICTURE_MS
+            ):
+                break
+            else:
+                group.append(event)
+        for event in group:
+            seq = self.store.release_waiting(event["event_id"])
+            if seq is not None:
+                self._released.add(event["event_id"])
+                self._claimed.add(seq)
+                self.incoming.put_nowait((seq, event))
+        if group:
+            log.info("sending %d events that waited for %s", len(group), name)
+
     async def stop(self) -> None:
         for task in self._tasks:
             task.cancel()
@@ -1167,7 +1269,10 @@ class Relay:
     def _settle(self, seq: int) -> None:
         if seq in self._keep:
             self._keep.discard(seq)
-            return
+            event = self.store.pending_event(seq)
+            # The post that met the refusal waits with those after it, so that none overtakes it.
+            if event is None or not self._waits(event):
+                return
         try:
             self.store.finish_pending(seq)
         except Exception:
@@ -1181,6 +1286,9 @@ class Relay:
         event_type = event.get("type")
         if event_type == "m.room.encrypted":
             log.debug("ignoring encrypted event in %s", room_id)
+            return
+        if self._waits(event):
+            log.info("keeping %s until QQ lets its bot in again", event.get("event_id"))
             return
         if event_type == "m.room.redaction":
             await self._redact(event)

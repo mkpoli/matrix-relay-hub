@@ -21,7 +21,7 @@ from .formatting import chunk, strip_reply_fallback
 from .matrix import MatrixClient, MatrixError
 from .qq import QQClient, QQError
 from .ratelimit import RateLimiter
-from .relay import _is_digest_event, is_edit
+from .relay import QUIET_EDIT_KEY, _is_digest_event, is_edit
 from .sources import source_tag
 from .store import Store
 
@@ -242,4 +242,46 @@ async def run(
         log.info("batch %d/%d sent as %s", index, len(batches), qq_id or "?")
         await asyncio.sleep(delay)
     log.info("replayed %d messages in %d batches", len(items), sent)
+    return 0
+
+
+async def keep_missed(cfg: Config, store: Store, matrix: MatrixClient, since: str, *, dry_run: bool = False) -> int:
+    """Keep the posts of the personas that never reached QQ since a time, as they stand after their edits."""
+    start = dt.datetime.fromisoformat(since)
+    if start.tzinfo is None:
+        raise SystemExit("--since needs a time zone")
+    start_ms = int(start.timestamp() * 1000)
+    senders = {user for persona in cfg.personas for user in persona.matrix_users}
+    found: list[dict] = []
+    for room in cfg.rooms:
+        room_id = await matrix.resolve_alias(room.alias)
+        edits: dict[str, dict] = {}
+        async for event in matrix.iter_history(room_id, cfg.matrix.bot_mxid):
+            if int(event.get("origin_server_ts") or 0) < start_ms:
+                break
+            content, event_id = event.get("content") or {}, event.get("event_id")
+            if event.get("sender") not in senders or event.get("type") not in ("m.room.message", "m.sticker") or not content:
+                continue
+            if is_edit(content):
+                target = (content.get("m.relates_to") or {}).get("event_id")
+                if target:
+                    edits.setdefault(f"{event['sender']} {target}", content)
+                continue
+            if store.on_qq(event_id) or store.relayed_qq(event_id) or store.held(event_id) or store.waiting_event(event_id):
+                continue
+            if cfg.skip_non_incoming_digests and room.alias != cfg.qq.incoming and _is_digest_event(content):
+                continue
+            edit = edits.get(f"{event['sender']} {event_id}")
+            if edit and edit.get(QUIET_EDIT_KEY) is True:
+                continue
+            if edit and isinstance(edit.get("m.new_content"), dict):
+                kept = {k: v for k, v in content.items() if k not in ("body", "format", "formatted_body")}
+                content = {**kept, **edit["m.new_content"]}
+            found.append({key: event[key] for key in ("event_id", "sender", "type", "origin_server_ts")} | {"room_id": room_id, "content": content})
+    found.sort(key=lambda event: event["origin_server_ts"])
+    for event in found:
+        print(_stamp(event["origin_server_ts"]), event["event_id"], str(event["content"].get("body") or "")[:60].replace("\n", " "))
+        if not dry_run:
+            store.keep_waiting(event, event["origin_server_ts"])
+    print(f"{len(found)} posts {'found' if dry_run else 'kept'}")
     return 0

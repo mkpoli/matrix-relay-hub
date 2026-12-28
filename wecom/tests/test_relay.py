@@ -169,6 +169,7 @@ def _make_config(tmp_path: Path, *, mode: str = "aibot", rooms: tuple[RoomConfig
         ignore_notices=True,
         state_path=tmp_path / "state.sqlite3",
         relay_reactions=True,
+        bots=("@fish:example.org",),
     )
 
 
@@ -208,6 +209,7 @@ def test_bidirectional_aibot_relay(tmp_path: Path):
             "sender": "@bob:example.org",
             "room_id": "!dev:example.org",
         }
+        matrix.events[("!dev:example.org", "$fish_msg")] = {"sender": "@fish:example.org", "room_id": "!dev:example.org"}
         png = _png_bytes()
         matrix.media_blobs["mxc://example.org/pic"] = png
 
@@ -291,6 +293,21 @@ def test_bidirectional_aibot_relay(tmp_path: Path):
                     "body": "* fixed",
                     "m.new_content": {"msgtype": "m.text", "body": "fixed text"},
                     "m.relates_to": {"rel_type": "m.replace", "event_id": "$bob_msg"},
+                    "org.glyphatlas.quiet_edit": True,
+                },
+            }))
+            # A bot's quiet edit stays off WeCom; from anybody else the mark means nothing (Bob's edit has it too).
+            relay.incoming.put_nowait((None, {
+                "event_id": "$quiet_edit",
+                "room_id": "!dev:example.org",
+                "sender": "@fish:example.org",
+                "type": "m.room.message",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "* over",
+                    "m.new_content": {"msgtype": "m.text", "body": "over"},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$fish_msg"},
+                    "org.glyphatlas.quiet_edit": True,
                 },
             }))
             relay.incoming.put_nowait((None, {

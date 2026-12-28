@@ -52,6 +52,11 @@ INBOUND_MAX_AGE = 3600
 INBOUND_ATTEMPTS = 5
 
 
+# WeCom cannot change a message in place, so an edit is a new message there. One of our own bots
+# marks an edit with this key when it is not worth that.
+QUIET_EDIT_KEY = "org.glyphatlas.quiet_edit"
+
+
 def is_edit(content: dict) -> bool:
     if "m.new_content" in content:
         return True
@@ -493,6 +498,9 @@ class Relay:
             return
         msgtype = new.get("msgtype")
         if msgtype not in ("m.text", "m.emote"):
+            return
+        if sender in self.cfg.bots and content.get(QUIET_EDIT_KEY) is True:
+            log.info("leaving WeCom as it is for the quiet edit %s of %s", edit_id, target)
             return
         try:
             original = await self.matrix.event(room_id, target, self.bot_mxid)

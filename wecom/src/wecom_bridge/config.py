@@ -119,6 +119,8 @@ class Config:
     ignore_notices: bool
     state_path: Path
     relay_reactions: bool = True
+    # Our own bots, whose quiet edits are left out.
+    bots: tuple[str, ...] = ()
 
     def room_chat_id(self, room: RoomConfig) -> str:
         """Resolved WeCom target chat_id for a Matrix room in aibot mode."""
@@ -310,6 +312,10 @@ def load(path: str | Path) -> Config:
     if not isinstance(relay_reactions, bool):
         raise ConfigError("relay_reactions must be a boolean")
 
+    bots = raw.get("bots", [])
+    if not isinstance(bots, list) or not all(isinstance(user, str) and user.startswith("@") for user in bots):
+        raise ConfigError("bots must be a list of Matrix user IDs")
+
     state = raw.get("state")
     if state is not None and (not isinstance(state, str) or not state.strip()):
         raise ConfigError("state must be a non-empty path string")
@@ -324,4 +330,5 @@ def load(path: str | Path) -> Config:
         ignore_notices=ignore_notices,
         state_path=state_path,
         relay_reactions=relay_reactions,
+        bots=tuple(bots),
     )

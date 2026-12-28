@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
@@ -10,8 +11,9 @@ from qq_bridge import og
 from qq_bridge.fit import is_blank
 from test_relay import FakeQQ, make_relay
 
-# Page 1 of a Commons scan of 蠻司合誌, a blank cover: 960 x 1680, every pixel this color.
-COVER = Image.new("RGB", (960, 1680), (227, 208, 165))
+# Page 1 of the scan of 蠻司合誌 (CADAL01025929) as Wikimedia Commons serves it: a blank cover, every pixel the same color.
+COVER_FILE = (Path(__file__).parent / "data" / "blank-cover.jpg").read_bytes()
+COVER = Image.open(io.BytesIO(COVER_FILE)).convert("RGB")
 URL = "https://commons.wikimedia.org/wiki/File:CADAL01025929_紹興先正遺書·蠻司合誌.djvu"
 
 
@@ -27,6 +29,13 @@ def with_line():
     return page
 
 
+def pale_page():
+    """A nearly white page with one small line of light gray text."""
+    page = Image.new("RGB", (960, 1680), (250, 249, 246))
+    ImageDraw.Draw(page).text((430, 820), "- 1 -", fill=(205, 204, 200))
+    return page
+
+
 def icon():
     shape = Image.new("RGBA", (64, 64), (255, 255, 255, 0))
     ImageDraw.Draw(shape).ellipse((8, 8, 56, 56), fill=(255, 255, 255, 255))
@@ -34,9 +43,10 @@ def icon():
 
 
 @pytest.mark.parametrize("data, blank", [
-    (packed(COVER), True),
+    (COVER_FILE, True),
     (packed(Image.new("L", (200, 300), 255), "PNG"), True),
     (packed(with_line()), False),
+    (packed(pale_page()), False),
     (packed(icon(), "PNG"), False),
     (packed(COVER, "GIF", save_all=True, append_images=[with_line()]), False),
     (b"not a picture", False),
@@ -45,15 +55,15 @@ def test_what_counts_as_blank(data, blank):
     assert is_blank(data) is blank
 
 
-@pytest.mark.parametrize("page, pictures", [(COVER, 0), (with_line(), 1)])
-def test_the_preview_of_a_blank_cover_is_text_only(tmp_path, monkeypatch, page, pictures):
+@pytest.mark.parametrize("picture, sent", [(COVER_FILE, 0), (packed(with_line()), 1), (packed(pale_page()), 1)])
+def test_only_the_blank_cover_is_left_out_of_the_preview(tmp_path, monkeypatch, picture, sent):
     async def fake_download(_session, _url):
-        return packed(page), "image/jpeg"
+        return picture, "image/jpeg"
 
     monkeypatch.setattr(og, "download_image", fake_download)
     qq = FakeQQ()
     relay, store = make_relay(tmp_path, qq)
     card = og.Card(url=URL, title="File:紹興先正遺書·蠻司合誌.djvu", description="", site_name="", image="https://thumb.wikimedia.org/page1-960px.jpg")
     assert asyncio.run(relay._send_og_card(card, "G")) is True
-    assert len(qq.sent) == 1 and len(qq.media) == pictures
+    assert len(qq.sent) == 1 and len(qq.media) == sent
     store.close()

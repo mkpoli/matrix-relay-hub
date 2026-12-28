@@ -460,15 +460,23 @@ async def prepare(
 
 # How far the values of one color may lie apart in a picture that shows nothing, as a JPEG rounds them.
 BLANK_SPREAD = 8
+# A larger picture is not opened to find out.
+BLANK_MAX_PIXELS = 20_000_000
 
 
 def is_blank(data: bytes) -> bool:
-    """Whether a still picture is one flat color, such as the empty cover of a scanned book."""
+    """Whether a still picture is one flat color, such as the empty cover of a scanned book.
+
+    Very large pictures and those with more than 8 bits a color are not judged."""
     try:
         with Image.open(io.BytesIO(data)) as image:
-            if getattr(image, "n_frames", 1) > 1:
+            if (
+                getattr(image, "n_frames", 1) > 1
+                or image.width * image.height > BLANK_MAX_PIXELS
+                or image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA")
+            ):
                 return False
             bands = image.convert("RGBA").getextrema()
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, MemoryError, Image.DecompressionBombError):
         return False
     return all(high - low <= BLANK_SPREAD for low, high in bands)

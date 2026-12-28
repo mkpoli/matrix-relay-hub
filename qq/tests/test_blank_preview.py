@@ -36,6 +36,13 @@ def pale_page():
     return page
 
 
+def deep_gray():
+    """A 16-bit diagram, whose values all lie above what 8 bits hold."""
+    diagram = Image.new("I;16", (128, 128), 1000)
+    diagram.paste(50000, (30, 30, 90, 90))
+    return diagram
+
+
 def icon():
     shape = Image.new("RGBA", (64, 64), (255, 255, 255, 0))
     ImageDraw.Draw(shape).ellipse((8, 8, 56, 56), fill=(255, 255, 255, 255))
@@ -49,6 +56,8 @@ def icon():
     (packed(pale_page()), False),
     (packed(icon(), "PNG"), False),
     (packed(COVER, "GIF", save_all=True, append_images=[with_line()]), False),
+    (packed(deep_gray(), "PNG"), False),
+    (packed(Image.new("L", (5000, 5000), 128), "PNG"), False),
     (b"not a picture", False),
 ])
 def test_what_counts_as_blank(data, blank):

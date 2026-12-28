@@ -294,18 +294,11 @@ class MatrixClient:
             raise ValueError(f"not an mxc uri: {mxc!r}")
         server, media_id = mxc[len("mxc://") :].split("/", 1)
         headers = {"Authorization": f"Bearer {self.cfg.as_token}"}
-        urls = (
-            f"{self.base}/_matrix/client/v1/media/download/{_q(server)}/{_q(media_id)}",
-            f"{self.base}/_matrix/media/v3/download/{_q(server)}/{_q(media_id)}",
-        )
-        for index, url in enumerate(urls):
-            async with self.session.get(url, headers=headers) as response:
-                if response.status == 404 and index == 0:
-                    continue
-                if response.status >= 400:
-                    raise MatrixError(response.status, await response.text())
-                return await _read_capped(response, max_bytes)
-        raise MatrixError(404, "media not found")
+        url = f"{self.base}/_matrix/client/v1/media/download/{_q(server)}/{_q(media_id)}"
+        async with self.session.get(url, headers=headers) as response:
+            if response.status >= 400:
+                raise MatrixError(response.status, await response.text())
+            return await _read_capped(response, max_bytes)
 
     async def event(self, room_id: str, event_id: str, user_id: str | None = None) -> dict | None:
         try:

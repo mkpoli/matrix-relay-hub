@@ -306,9 +306,9 @@ def test_upload_group_media_uses_chunked_upload_above_direct_limit():
                 "upload_id": "U123",
                 "block_size": "5000000",
                 "parts": [
-                    {"index": 0, "presigned_url": "https://cos.example/p0"},
-                    {"index": 1, "presigned_url": "https://cos.example/p1"},
-                    {"index": 2, "presigned_url": "https://cos.example/p2"},
+                    {"index": 1, "presigned_url": "https://cos.example/p0"},
+                    {"index": 2, "presigned_url": "https://cos.example/p1"},
+                    {"index": 3, "presigned_url": "https://cos.example/p2"},
                 ],
             }
         if path.endswith("/upload_part_finish"):
@@ -351,7 +351,7 @@ def test_upload_group_media_uses_chunked_upload_above_direct_limit():
     for idx, (_, chunk) in enumerate(puts):
         assert calls[1 + idx][2]["json"] == {
             "upload_id": "U123",
-            "part_index": idx,
+            "part_index": idx + 1,
             "block_size": str(len(chunk)),
             "md5": hashlib.md5(chunk).hexdigest(),
         }
@@ -422,7 +422,7 @@ def test_upload_group_media_chunked_handles_instant_upload_and_put_error():
         return {
             "upload_id": "U_ERR",
             "block_size": str(len(data)),
-            "parts": [{"index": 0, "presigned_url": "https://cos.example/err"}],
+            "parts": [{"index": 1, "presigned_url": "https://cos.example/err"}],
         }
 
     client.request = put_fail_request
@@ -467,7 +467,7 @@ def test_upload_part_finish_retries_40093001_and_marks_error_retryable(monkeypat
             return {
                 "upload_id": "U_RETRY",
                 "block_size": str(len(data)),
-                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+                "parts": [{"index": 1, "presigned_url": "https://cos.example/p0"}],
             }
         if path.endswith("/upload_part_finish"):
             finish_attempts += 1
@@ -492,7 +492,7 @@ def test_upload_part_finish_retries_40093001_and_marks_error_retryable(monkeypat
             return {
                 "upload_id": "U_FAIL",
                 "block_size": str(len(data)),
-                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+                "parts": [{"index": 1, "presigned_url": "https://cos.example/p0"}],
             }
         if path.endswith("/upload_part_finish"):
             finish_attempts += 1
@@ -548,7 +548,7 @@ def test_chunked_merge_retries_850012_without_reuploading_chunks(monkeypatch):
             return {
                 "upload_id": "U_BDH",
                 "block_size": str(len(data)),
-                "parts": [{"index": 0, "presigned_url": "https://cos.example/p0"}],
+                "parts": [{"index": 1, "presigned_url": "https://cos.example/p0"}],
             }
         if path.endswith("/upload_part_finish"):
             return {}
@@ -567,3 +567,90 @@ def test_chunked_merge_retries_850012_without_reuploading_chunks(monkeypatch):
     assert session.puts == 1
     assert merge_attempts == 3
     assert sleeps == [1.0, 2.0]
+
+
+class _Put:
+    status = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def text(self):
+        return ""
+
+
+class _PutSession:
+    def __init__(self):
+        self.puts = {}
+
+    def put(self, url, *, data, timeout):
+        self.puts[url] = data
+        return _Put()
+
+
+def _chunk_client(parts, merges, block_size=5_000_000):
+    """A client whose merges answer in turn: a file_info, or the code of a refusal."""
+    session = _PutSession()
+    client = QQClient(QQConfig(app_id="", app_secret="", group="G", incoming="#in"), session)
+    client.prepared = 0
+
+    async def request(method, path, **kwargs):
+        if path.endswith("/upload_prepare"):
+            client.prepared += 1
+            return {"upload_id": f"U{client.prepared}", "block_size": str(block_size), "parts": parts}
+        if path.endswith("/upload_part_finish"):
+            return {}
+        answer = merges.pop(0) if len(merges) > 1 else merges[0]
+        if isinstance(answer, int):
+            raise QQError(answer, "bdh need retry", status=400)
+        return {"file_info": answer}
+
+    client.request = request
+    return client, session
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_parts_hold_the_whole_file_in_order_whatever_number_they_start_at(first):
+    data = bytes(range(256)) * 32_425  # 8.3 MB, the size of a file that was lost
+    parts = [{"index": first + n, "presigned_url": f"https://cos.example/{n}"} for n in (1, 0)]
+    client, session = _chunk_client(parts, ["INFO"])
+    assert asyncio.run(client.upload_group_media("G", data, "a.caj", 4)) == "INFO"
+    assert session.puts["https://cos.example/0"] + session.puts["https://cos.example/1"] == data
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_parts_that_do_not_fit_the_file_are_refused_before_the_merge(count):
+    data = b"Z" * 8_000_000
+    parts = [{"index": n + 1, "presigned_url": f"https://cos.example/{n}"} for n in range(count)]
+    client, session = _chunk_client(parts, ["INFO"])
+    with pytest.raises(QQError) as caught:
+        asyncio.run(client.upload_group_media("G", data, "a.pdf", 4))
+    assert caught.value.code == "upload_prepare" and not session.puts
+
+
+@pytest.mark.parametrize("indexes", [(2, 3), (1, 1), (1, 3)])
+def test_parts_with_gaps_or_repeats_are_refused(indexes):
+    parts = [{"index": index, "presigned_url": f"https://cos.example/{n}"} for n, index in enumerate(indexes)]
+    client, session = _chunk_client(parts, ["INFO"])
+    with pytest.raises(QQError):
+        asyncio.run(client.upload_group_media("G", b"Z" * 8_000_000, "a.pdf", 4))
+    assert not session.puts
+
+
+def test_a_merge_that_keeps_failing_starts_a_fresh_upload_once(monkeypatch):
+    async def no_sleep(delay):
+        return None
+
+    monkeypatch.setattr("qq_bridge.qq.asyncio.sleep", no_sleep)
+    data = b"Z" * 6_000_000
+    parts = [{"index": n + 1, "presigned_url": f"https://cos.example/{n}"} for n in range(2)]
+    client, _ = _chunk_client(parts, [850012] * 5 + ["INFO"])
+    assert asyncio.run(client.upload_group_media("G", data, "a.pdf", 4)) == "INFO"
+    assert client.prepared == 2
+    client, _ = _chunk_client(parts, [850012])
+    with pytest.raises(QQError):
+        asyncio.run(client.upload_group_media("G", data, "a.pdf", 4))
+    assert client.prepared == 2

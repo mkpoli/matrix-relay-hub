@@ -291,8 +291,9 @@ def test_chunked_merge_budget_then_delivery_or_safe_fallback(tmp_path, monkeypat
         await relay._send_media(job)
 
     asyncio.run(go())
-    assert calls == ["upload_prepare"] + ["files"] * (recover_at or 5)
-    assert delays == ([1.0, 2.0] if recover_at else [1.0, 2.0, 4.0, 8.0])
+    budget = [["upload_prepare"] + ["files"] * n for n in ([recover_at] if recover_at else [5, 5])]
+    assert calls == sum(budget, [])
+    assert delays == ([1.0, 2.0] if recover_at else [1.0, 2.0, 4.0, 8.0, 5.0, 1.0, 2.0, 4.0, 8.0])
     assert qq.sent == [("G", "[M] Alice:" if recover_at else "[M] Alice: [file not accepted by QQ]", None)]
     assert qq.media == ([("G", "RECOVERED")] if recover_at else [])
     assert store.media_progress("$upload-0")["done"]

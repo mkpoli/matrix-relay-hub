@@ -28,6 +28,8 @@ CHUNK_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
 DIRECT_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
 HEARTBEAT_SEND_TIMEOUT = 15.0
 DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024
+# Pause before a chunked upload whose merge kept failing starts again from the beginning.
+FRESH_UPLOAD_PAUSE = 5.0
 # The chunk merge answers 40034002 for pictures and videos of any size, so only
 # audio and files take the chunked flow.
 CHUNKED_FILE_TYPES = frozenset({QQ_AUDIO, QQ_FILE})
@@ -51,6 +53,29 @@ def _file_hashes(data: bytes) -> tuple[str, str, str]:
         else hashlib.md5(data[:MD5_10M_BYTES]).hexdigest()
     )
     return md5, sha1, md5_10m
+
+
+def _plan(parts: list[dict], default_block_size: int, size: int) -> list[tuple[dict, int, int]]:
+    """Each part with its place in the file and its length, in order.
+
+    QQ numbers the parts from 1, so the place comes from the parts before it. A plan
+    that does not cover the file exactly is refused before anything is uploaded.
+    """
+    ordered = sorted(parts, key=lambda part: int(part["index"]))
+    indexes = [int(part["index"]) for part in ordered]
+    if indexes[0] not in (0, 1) or indexes != list(range(indexes[0], indexes[0] + len(indexes))):
+        raise QQError("upload_prepare", f"parts are numbered {indexes[:20]}")
+    planned = []
+    offset = 0
+    for part in ordered:
+        length = min(int(part.get("block_size") or default_block_size), size - offset)
+        if length <= 0:
+            raise QQError("upload_prepare", f"part {part['index']} has no place in {size} bytes")
+        planned.append((part, offset, length))
+        offset += length
+    if offset != size:
+        raise QQError("upload_prepare", f"parts cover {offset} of {size} bytes")
+    return planned
 
 
 class QQError(Exception):
@@ -183,6 +208,20 @@ class QQClient:
         always go up directly, because the chunk merge refuses both.
         """
         if len(data) > DIRECT_UPLOAD_LIMIT and file_type in CHUNKED_FILE_TYPES:
+            try:
+                return await self._upload_group_media_chunked(
+                    group_openid, data, filename, file_type
+                )
+            except QQError as exc:
+                if exc.code != 850012:
+                    raise
+                log.warning(
+                    "chunked upload of %d bytes failed (%s, trace %s); starting it again",
+                    len(data),
+                    exc,
+                    exc.trace_id,
+                )
+            await asyncio.sleep(FRESH_UPLOAD_PAUSE)
             return await self._upload_group_media_chunked(
                 group_openid, data, filename, file_type
             )
@@ -218,6 +257,7 @@ class QQClient:
             timeout=UPLOAD_TIMEOUT,
         )
         if prepared.get("file_info"):
+            log.info("QQ has these %d bytes already", len(data))
             return prepared["file_info"]
         upload_id = prepared.get("upload_id")
         if not upload_id:
@@ -225,13 +265,14 @@ class QQClient:
         parts = prepared.get("parts") or []
         default_block_size = int(prepared.get("block_size") or 0)
         if parts and not prepared.get("skip_upload"):
-            if default_block_size <= 0:
-                raise QQError("upload_prepare", "invalid block_size")
-            for part in parts:
+            plan = _plan(parts, default_block_size, len(data))
+            log.info(
+                "uploading %d bytes in %d parts, numbered from %s, block size %d",
+                len(data), len(plan), plan[0][0]["index"], default_block_size,
+            )
+            for part, offset, part_size in plan:
                 part_index = int(part["index"])
                 presigned_url = part["presigned_url"]
-                part_size = int(part.get("block_size") or default_block_size)
-                offset = part_index * default_block_size
                 chunk = data[offset : offset + part_size]
                 async with self.session.put(
                     presigned_url, data=chunk, timeout=CHUNK_UPLOAD_TIMEOUT

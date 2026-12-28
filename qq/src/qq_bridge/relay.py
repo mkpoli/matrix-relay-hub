@@ -157,6 +157,8 @@ MATRIX_TEXT_LIMIT = 2000
 QQ_FORMAT_REFUSED = 40034002
 # How long the send queue waits for media before letting later messages pass.
 MEDIA_WAIT = 20.0
+# The homeserver can answer 404 for media posted a moment ago; pauses before asking again.
+MEDIA_FETCH_PAUSES = (1.0, 4.0, 10.0)
 # Events not yet delivered (cut off by a restart, or refused by a QQ or network
 # failure that may pass) are tried again every PENDING_RETRY seconds, at most
 # PENDING_ATTEMPTS times and for PENDING_MAX_AGE seconds after they arrived.
@@ -2616,13 +2618,27 @@ class Relay:
             # One prepared file per lane at a time keeps memory bounded.
             await job["sent"].wait()
 
+    async def _fetch_media(self, url: str) -> bytes:
+        """Download Matrix media, asking again when it is not there yet or the server stumbles."""
+        for pause in MEDIA_FETCH_PAUSES:
+            try:
+                return await self.matrix.download(url, MAX_MATRIX_MEDIA)
+            except MatrixError as exc:
+                if exc.status != 404 and exc.status < 500:
+                    raise
+                log.info("media %s answered %s; asking again in %.0f s", url, exc.status, pause)
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
+                log.info("cannot fetch media %s (%r); asking again in %.0f s", url, exc, pause)
+            await asyncio.sleep(pause)
+        return await self.matrix.download(url, MAX_MATRIX_MEDIA)
+
     async def _prepare_media(self, job: dict) -> Prepared:
         content = job["content"]
         url = content.get("url") or (content.get("file") or {}).get("url")
         if not url:
             raise Unfit(UNREADABLE)
         try:
-            data = await self.matrix.download(url, MAX_MATRIX_MEDIA)
+            data = await self._fetch_media(url)
         except MediaTooLarge as exc:
             raise Unfit(TOO_LARGE) from exc
         info = content.get("info") or {}

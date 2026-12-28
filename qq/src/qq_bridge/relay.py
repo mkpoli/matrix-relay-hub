@@ -28,6 +28,7 @@ from .fit import (
     Unfit,
     convert_animated_to_gif,
     image_size,
+    is_blank,
     prepare,
     sweep_temp,
 )
@@ -4315,6 +4316,9 @@ class Relay:
         if downloaded is None:
             return True
         data, content_type = downloaded
+        if await asyncio.to_thread(is_blank, data):
+            log.info("OG image %s is blank; sending the text only", _redact_url_for_log(card.image))
+            return True
         suffix = {
             "image/jpeg": ".jpg",
             "image/png": ".png",

@@ -28,6 +28,8 @@ CHUNK_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
 DIRECT_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120)
 HEARTBEAT_SEND_TIMEOUT = 15.0
 DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024
+# Pause before a chunked upload whose merge kept failing starts again from the beginning.
+FRESH_UPLOAD_PAUSE = 5.0
 # The chunk merge answers 40034002 for pictures and videos of any size, so only
 # audio and files take the chunked flow.
 CHUNKED_FILE_TYPES = frozenset({QQ_AUDIO, QQ_FILE})
@@ -183,6 +185,20 @@ class QQClient:
         always go up directly, because the chunk merge refuses both.
         """
         if len(data) > DIRECT_UPLOAD_LIMIT and file_type in CHUNKED_FILE_TYPES:
+            try:
+                return await self._upload_group_media_chunked(
+                    group_openid, data, filename, file_type
+                )
+            except QQError as exc:
+                if exc.code not in RETRYABLE_UPLOAD_CODES:
+                    raise
+                log.warning(
+                    "chunked upload of %d bytes failed (%s, trace %s); starting it again",
+                    len(data),
+                    exc,
+                    exc.trace_id,
+                )
+            await asyncio.sleep(FRESH_UPLOAD_PAUSE)
             return await self._upload_group_media_chunked(
                 group_openid, data, filename, file_type
             )
@@ -225,14 +241,19 @@ class QQClient:
         parts = prepared.get("parts") or []
         default_block_size = int(prepared.get("block_size") or 0)
         if parts and not prepared.get("skip_upload"):
-            if default_block_size <= 0:
-                raise QQError("upload_prepare", "invalid block_size")
-            for part in parts:
+            # QQ numbers the parts from 1, so a part's place in the file comes from
+            # the sizes of the parts before it, never from its index.
+            offset = 0
+            for part in sorted(parts, key=lambda part: int(part["index"])):
                 part_index = int(part["index"])
                 presigned_url = part["presigned_url"]
                 part_size = int(part.get("block_size") or default_block_size)
-                offset = part_index * default_block_size
+                if part_size <= 0:
+                    raise QQError("upload_prepare", "invalid block_size")
                 chunk = data[offset : offset + part_size]
+                if not chunk:
+                    raise QQError("upload_prepare", f"part {part_index} lies beyond the file")
+                offset += len(chunk)
                 async with self.session.put(
                     presigned_url, data=chunk, timeout=CHUNK_UPLOAD_TIMEOUT
                 ) as response:
@@ -263,6 +284,10 @@ class QQClient:
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
                         raise
+            if offset != len(data):
+                raise QQError(
+                    "upload_prepare", f"parts cover {offset} of {len(data)} bytes"
+                )
         for attempt in range(5):
             try:
                 response = await self.request(

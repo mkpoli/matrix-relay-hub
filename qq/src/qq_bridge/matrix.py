@@ -301,7 +301,7 @@ class MatrixClient:
         server, media_id = mxc.removeprefix("mxc://").split("/", 1)
         return self.session.get(
             f"{self.base}/_matrix/client/v1/media/download/{_q(server)}/{_q(media_id)}",
-            headers={"Authorization": f"Bearer {self.cfg.as_token}"},
+            headers={"Authorization": f"Bearer {self.cfg.as_token}", "Accept-Encoding": "identity"},
             timeout=aiohttp.ClientTimeout(total=1800, sock_read=120),
         )
 
@@ -450,7 +450,9 @@ class AppService:
                         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(found['filename'], safe='')}",
                     }
                 )
-                response.content_length = source.content_length
+                # A packed body is unpacked while it is read, so its length says nothing here.
+                if "Content-Encoding" not in source.headers:
+                    response.content_length = source.content_length
                 await response.prepare(request)
                 if request.method != "HEAD":
                     async for piece in source.content.iter_chunked(_MEDIA_CHUNK_SIZE):

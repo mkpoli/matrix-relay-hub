@@ -2674,7 +2674,7 @@ class Relay:
             self.cfg.matrix.file_links
             and job.get("event_id")
             and isinstance(mxc, str)
-            and mxc.startswith("mxc://")
+            and re.fullmatch(r"mxc://[^/]+/[^/]+", mxc)
             and reason != UNAVAILABLE
         ):
             name = refusal.file_name(content) or "file"

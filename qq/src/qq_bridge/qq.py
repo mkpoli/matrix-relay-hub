@@ -257,6 +257,7 @@ class QQClient:
             timeout=UPLOAD_TIMEOUT,
         )
         if prepared.get("file_info"):
+            log.info("QQ has these %d bytes already", len(data))
             return prepared["file_info"]
         upload_id = prepared.get("upload_id")
         if not upload_id:
@@ -264,7 +265,12 @@ class QQClient:
         parts = prepared.get("parts") or []
         default_block_size = int(prepared.get("block_size") or 0)
         if parts and not prepared.get("skip_upload"):
-            for part, offset, part_size in _plan(parts, default_block_size, len(data)):
+            plan = _plan(parts, default_block_size, len(data))
+            log.info(
+                "uploading %d bytes in %d parts, numbered from %s, block size %d",
+                len(data), len(plan), plan[0][0]["index"], default_block_size,
+            )
+            for part, offset, part_size in plan:
                 part_index = int(part["index"])
                 presigned_url = part["presigned_url"]
                 chunk = data[offset : offset + part_size]

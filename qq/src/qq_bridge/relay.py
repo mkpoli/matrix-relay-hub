@@ -1765,6 +1765,8 @@ class Relay:
 
     def _answers_held(self, event: dict, room_id: str, sender: str, content: dict) -> bool:
         """Whether a bot's message answers or edits one that was left out of QQ, or is the picture to such an answer."""
+        if event.get("event_id") and self.store.held(event["event_id"]):
+            return True
         if is_edit(content):
             target = (content.get("m.relates_to") or {}).get("event_id")
             return isinstance(target, str) and self.store.held(target)
@@ -1774,6 +1776,7 @@ class Relay:
             since = self._held_last.get((room_id, sender))
             held = (
                 content.get("msgtype") == "m.image"
+                and not _media_caption(content)
                 and since is not None
                 and 0 <= _sent_at(event) - since <= FOLLOWING_PICTURE_MS
             )
@@ -1791,7 +1794,7 @@ class Relay:
         picture = (info.get("size"), info.get("w"), info.get("h")) if info.get("size") else content.get("url") or file.get("url")
         words = strip_reply_fallback(str(content.get("body") or "")).strip()
         now, event_id = _sent_at(event), event.get("event_id", "")
-        self._drawings = {key: seen for key, seen in self._drawings.items() if now - seen[1] <= SAME_DRAWING_MS}
+        self._drawings = {key: seen for key, seen in self._drawings.items() if abs(now - seen[1]) <= SAME_DRAWING_MS}
         key = (group, event.get("sender"), words, picture)
         first = self._drawings.get(key)
         if (
@@ -1803,6 +1806,10 @@ class Relay:
             return first[0]
         self._drawings[key] = (event_id, now)
         return None
+
+    def _forget_drawing(self, event_id: str) -> None:
+        """A picture that could not be delivered must not keep the next copy away."""
+        self._drawings = {key: seen for key, seen in self._drawings.items() if seen[0] != event_id}
 
     def _enqueue_media(self, job: dict) -> None:
         loop = asyncio.get_running_loop()
@@ -2883,7 +2890,11 @@ class Relay:
         async def upload(media: Prepared) -> str:
             return await qq.upload_group_media(job["group"], media.data, media.filename, media.file_type)
 
+        if isinstance(result, str):
+            self._forget_drawing(event_id)
+
         async def send_upload_failure(*, after_label: bool = False) -> None:
+            self._forget_drawing(event_id)
             # Reuse the text fallback after upload-local retries without
             # publishing the attachment's private URL.
             log.warning("QQ upload 850012 for %s; using text fallback", event_id)

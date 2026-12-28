@@ -84,6 +84,13 @@ def test_a_picture_after_a_held_answer_belongs_to_it(relay):
     assert carried(relay, report("ko", 0), message("ko", IDS, "$words", 1000, reply_to="$report_ko", body="⿳丿车一"),
                    message("ko", IDS, "$picture", 1500, **picture)) == []
     assert carried(relay, message("ko", IDS, "$later", 60_000, **picture)) == ["$later"]
+    assert carried(relay, message("ko", IDS, "$picture", 1500, **picture)) == [], "delivered again"
+
+
+def test_a_described_picture_after_a_held_answer_is_its_own(relay):
+    assert carried(relay, report("en", 0), message("en", FISH, "$words", 1000, reply_to="$report_en", body="more"),
+                   message("en", FISH, "$chart", 2000, msgtype="m.image", body="Today's weather", filename="chart.png",
+                           url="mxc://example.org/c")) == ["$chart"]
 
 
 def test_a_picture_after_another_message_is_its_own(relay):
@@ -126,6 +133,19 @@ def test_a_drawing_that_never_arrived_does_not_block_the_next(relay):
     relay.store.add_message("Q1", "G", "!en:example.org", "$drawing_q1", "REF", "matrix")
     relay._inflight_events.clear()
     assert carried(relay, drawing("ja", 2000, "$q2")) == []
+
+
+def test_a_failed_drawing_is_forgotten(relay):
+    async def go():
+        await relay.handle_matrix_event(drawing("zh", 0, "$q0"))
+        await relay._deliver_media(relay._queue.get_nowait(), "too large")
+    asyncio.run(go())
+    assert relay.store.qq_messages_for_event("$drawing_q0"), "a notice went out in its place"
+    assert carried(relay, drawing("en", 1000, "$q1")) == ["$drawing_q1"]
+
+
+def test_an_older_event_that_comes_late_is_not_the_same(relay):
+    assert carried(relay, drawing("zh", SAME_DRAWING_MS * 2, "$q0"), drawing("en", 0, "$q1")) == ["$drawing_q0", "$drawing_q1"]
 
 
 def test_members_may_send_the_same_picture_twice(relay):

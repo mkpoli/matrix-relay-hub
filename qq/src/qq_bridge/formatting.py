@@ -332,8 +332,8 @@ def _mention_names(mentions: list[dict] | None) -> tuple[dict[str, str], set[str
     return names, bots
 
 
-_FORWARD_HEADER_RE = re.compile(r"^\[([^\[\]\n]{1,60}聊天记录)\]$")
-_LEADING_MENTION_RE = re.compile(r"<@[^>\s]+>\s*")
+_FORWARD_HEADER_RE = re.compile(r"\[([^\[\]\n]{1,60}聊天记录)\]$")
+_MENTION_RE = re.compile(r"<@[^>\s]+>")
 _FORWARD_ITEM_RE = re.compile(r"^===\s*消息\s*(\d+)\s*===$")
 _FORWARD_FIELD_RE = re.compile(r"^\[(消息内容|发送者|时间|消息类型|卡片消息)\]\s?(.*)$")
 _FORWARD_ATTACHMENT_RE = re.compile(r"^\[附件\d+\]\s*(.+)$")
@@ -544,7 +544,7 @@ def _parse_forwarded_record(
     lines = text.replace("\r\n", "\n").strip().split("\n")
     if len(lines) < 3:
         return None
-    header_match = _FORWARD_HEADER_RE.match(lines[0].strip())
+    header_match = _FORWARD_HEADER_RE.fullmatch(lines[0].strip())
     if not header_match:
         return None
     header = header_match.group(1)
@@ -675,12 +675,12 @@ def split_forwarded(
     """
     lines = (text or "").replace("\r\n", "\n").split("\n")
     for index, line in enumerate(lines):
-        header, own = line.strip(), ""
-        while tag := _LEADING_MENTION_RE.match(header):
-            own, header = f"{own}{tag.group(0)}", header[tag.end():]
-        match = _FORWARD_HEADER_RE.match(header)
+        match = _FORWARD_HEADER_RE.search(line.strip())
+        if not match:
+            continue
+        own, header = line.strip()[: match.start()], match.group(0)
         following = next((rest.strip() for rest in lines[index + 1 :] if rest.strip()), "")
-        if match and (certain or _FORWARD_ITEM_RE.match(following)):
+        if _FORWARD_ITEM_RE.match(following) or (certain and not _MENTION_RE.sub("", own).strip()):
             record = "\n".join([header, *lines[index + 1 :]])
             parsed = _parse_forwarded_record(record)
             return (

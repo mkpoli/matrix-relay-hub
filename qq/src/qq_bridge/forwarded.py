@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .formatting import (
     MAX_FORWARDED_ATTACHMENTS,
     _escape,
     _mention_names,
     _render_qq_inline,
+    chunk,
     is_trusted_qq_media_url,
     normalize_media_url_key,
     split_forwarded,
@@ -48,11 +49,11 @@ class Line:
 
     def text(self) -> str:
         quotes = [f"↩ {quote if len(quote) <= QUOTE_SHOWN else quote[: QUOTE_SHOWN - 1] + '…'}" for quote in self.quotes]
-        return "\n".join([*quotes, *([self.body] if self.body else []), *([self.shown] if self.shown else [])])
+        return "\n".join([*quotes, *([body] if (body := self.body.strip("\n")) else []), *([self.shown] if self.shown else [])])
 
     def html(self) -> str:
         quotes = [f"<em>{_escape(line)}</em>" for line in self.text().split("\n")[: len(self.quotes)]]
-        body = self.markup or _escape(self.body)
+        body = self.markup or _escape(self.body.strip("\n"))
         return "<br/>".join([*quotes, *([body] if body else []), *([_escape(self.shown)] if self.shown else [])])
 
     def head(self) -> str:
@@ -60,7 +61,7 @@ class Line:
 
     def cost(self) -> int:
         text = self.text()
-        return utf16_length(text) + 2 * (text.count("\n") + 1) + utf16_length(self.head()) + 6
+        return utf16_length(text) + 2 * (text.count("\n") + 1) + utf16_length(self.head()) + 6 + (text + self.head()).count("@")
 
 
 @dataclass
@@ -75,7 +76,7 @@ class Record:
         room = limit
         for line in self.lines:
             while line.cost() > room:
-                spare = room - (line.cost() - utf16_length(line.body) - 2 * line.body.count("\n"))
+                spare = room - replace(line, body="").cost() - 3
                 if spare < min(MIN_PIECE, limit // 2) and parts[-1]:
                     parts.append([])
                     room = limit
@@ -83,7 +84,7 @@ class Record:
                 cut = _cut(line.body, max(spare, 1))
                 if cut >= len(line.body):
                     break
-                head, rest = line.body[:cut], line.body[cut:].lstrip("\n")
+                head, rest = line.body[:cut], line.body[cut:]
                 parts[-1].append(Line(line.sender, head, line.time, line.quotes, continued=line.continued))
                 parts.append([])
                 room = limit
@@ -94,15 +95,16 @@ class Record:
 
 
 def _cut(text: str, units: int) -> int:
-    """Where to cut a text so that it takes at most `units`, with two more for each line; at a line end if one is near."""
+    """Where to cut a text so that it takes at most `units`, with two more for each line
+    and one more for each @; just after a line end if one is near."""
     cut = len(text)
     for index, char in enumerate(text):
-        units -= 3 if char == "\n" else 2 if ord(char) > 0xFFFF else 1
+        units -= 3 if char == "\n" else 2 if ord(char) > 0xFFFF or char == "@" else 1
         if units < 0:
             cut = max(1, index)
             break
     end = text.rfind("\n", 0, cut)
-    return end if cut < len(text) and end > cut // 2 else cut
+    return end + 1 if cut < len(text) and end > cut // 2 else cut
 
 
 def read_record(
@@ -145,7 +147,7 @@ def read_record(
     return Record(title, own, lines)
 
 
-def _calls_nobody(text: str) -> str:
+def calls_nobody(text: str) -> str:
     """An @ before a Latin user name pings that person on Telegram even without a mention; an invisible joiner stops it."""
     return _AT_NAME_RE.sub("@\u2060", text)
 
@@ -172,9 +174,14 @@ def render_part(lines: list[Line], title: str, number: int, count: int) -> tuple
     start = f"{START}{f'（{number}/{count}）' if count > 1 else ''} · {title}"
     end = ENDS if number == count else GOES_ON
     return (
-        _calls_nobody(f"{start}\n" + "\n>\n".join(plain) + f"\n{end}"),
-        _calls_nobody(f"<p>{_escape(start)}</p><blockquote>{''.join(markup)}</blockquote><p>{_escape(end)}</p>"),
+        calls_nobody(f"{start}\n" + "\n>\n".join(plain) + f"\n{end}"),
+        calls_nobody(f"<p>{_escape(start)}</p><blockquote>{''.join(markup)}</blockquote><p>{_escape(end)}</p>"),
     )
+
+
+def notice(title: str, text: str) -> str:
+    """A word of the bridge about files out of the record, marked like the record itself."""
+    return calls_nobody("\n".join([f"{START} · {title}", *(f"> {line}" for line in text.split("\n")), ENDS]))
 
 
 def mark(title: str, record_id: str, **more: object) -> dict:
@@ -188,10 +195,14 @@ def record_messages(
     """The Matrix contents that carry a record; `own` is the member's rendered text in front of it.
     `by` names the member where the message cannot be sent in their own name."""
     own_plain, own_html = own
+    messages: list[dict] = []
+    if utf16_length(own_plain) > limit // 2:
+        # Too long to stand in front of the record: the member's words go first, as messages of their own.
+        messages = [{"msgtype": "m.text", "body": piece} for piece in chunk(f"{by}: {own_plain}" if by else own_plain, limit)]
+        own_plain = own_html = ""
     # Room for the lines that mark the start and the end, and for the member's own words.
-    spare = limit - utf16_length(record.title) - 60 - utf16_length(own_plain) - utf16_length(by) - 3
+    spare = limit - utf16_length(record.title) - record.title.count("@") - 60 - utf16_length(own_plain) - utf16_length(by) - 3
     parts = record.parts(spare)
-    messages = []
     for number, lines in enumerate(parts, 1):
         body, markup = render_part(lines, record.title, number, len(parts))
         more: dict = {"part": number, "parts": len(parts), "lines": [line.content() for line in lines]}

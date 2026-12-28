@@ -125,6 +125,43 @@ def test_a_copy_that_reached_the_bot_does_not_call_it(relay):
     assert "m.mentions" not in payload
 
 
+def test_words_in_front_do_not_make_an_old_call_live(relay):
+    content = "請看\n" + record(("甲", "@大肥魚 好"))
+    asyncio.run(relay.on_persona_qq_event("fish", "GROUP_AT_MESSAGE_CREATE", {"group_openid": "G_FISH", "id": "A", "content": content}))
+    (payload,) = deliver(relay, content)
+    assert "m.mentions" not in payload and payload[FORWARDED_KEY]["own"] == "請看"
+
+
+@pytest.mark.parametrize("kind", [0, 102])
+def test_words_on_the_line_of_the_title_are_the_members_own(relay, kind):
+    (payload,) = deliver(relay, "請看 " + record(("甲", "@大肥魚 好")), kind)
+    assert "m.mentions" not in payload and payload[FORWARDED_KEY]["own"] == "請看"
+    assert payload[FORWARDED_KEY]["lines"] == [{"sender": "甲", "body": "@大肥魚 好"}]
+
+
+def test_long_words_in_front_go_first(relay):
+    first, *more, last = deliver(relay, "@大肥魚 " + "x" * 2100 + "\n" + record(("甲", "hi")))
+    assert first["m.mentions"] == {"user_ids": [FISH]} and FORWARDED_KEY not in first
+    assert "m.mentions" not in last and last[FORWARDED_KEY]["lines"] == [{"sender": "甲", "body": "hi"}]
+    assert all(utf16_length(payload["body"]) <= MATRIX_TEXT_LIMIT for payload in (first, *more, last))
+
+
+def test_a_face_alone_and_a_lost_file_are_marked(relay):
+    relay.store.set_face(0, "mxc://example.org/f", mimetype="image/gif", width=1, height=1, size=1)
+    (face,) = deliver(relay, '<faceType=1,faceId="0",ext="">')
+    assert face["msgtype"] == "m.text" and FORWARDED_KEY in face
+
+    class Session:
+        def get(self, url, **kwargs):
+            raise OSError("gone")
+
+    relay.matrix.session = Session()
+    lost = "[附件1] 类型:图片 文件名:@alice.jpg URL:https://multimedia.nt.qq.com.cn/download?fileid=F1&rkey=R1"
+    _, note = deliver(relay, record(("甲", "看", lost)))
+    assert FORWARDED_KEY in note and note["body"].startswith("轉發的聊天記錄 · ") and note["body"].endswith("（轉發到此為止）")
+    assert "@alice" not in note["body"]
+
+
 def test_a_record_in_an_unknown_shape_is_still_marked(relay):
     (payload,) = deliver(relay, "[群聊的聊天记录]\n@大肥魚 沒有編號的內容")
     assert payload[FORWARDED_KEY]["lines"] == [{"sender": "", "body": "@大肥魚 沒有編號的內容"}]
@@ -154,8 +191,10 @@ def test_addresses_stay_whole_and_the_member_is_named_when_the_bridge_speaks():
     assert payload["body"].startswith("合玄音: 轉發的聊天記錄") and "own" not in payload[FORWARDED_KEY]
 
 
-@pytest.mark.parametrize("body", ["字" * 9000, "😀" * 3000, "a\n" * 3000, "\n".join(["長" * 700] * 9)])
+@pytest.mark.parametrize("body", ["字" * 9000, "😀" * 3000, "a\n" * 3000, "\n".join(["長" * 700] * 9), "@alice " * 900])
 def test_every_part_fits(body):
     messages = record_messages(read_record(record(("甲", body), ("乙", "好")), None, "example.org"), "id", MATRIX_TEXT_LIMIT)
     assert len(messages) > 1
+    pieces = [line["body"] for message in messages for line in message[FORWARDED_KEY]["lines"] if line["sender"] == "甲"]
+    assert "".join(pieces) == body.strip(), "nothing is lost"
     assert all(utf16_length(message["body"]) <= MATRIX_TEXT_LIMIT for message in messages)

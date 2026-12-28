@@ -3471,6 +3471,8 @@ class Relay:
             content, data.get("mentions"), self.domain, message_type=data.get("message_type"),
             face_images=face_images, sticker_image=sticker_image,
         )
+        if record is not None:
+            resolved_faces, suppress_face_text = [], False
         # Of a forwarded record only the words in front of it are the member's, and only they call somebody.
         said = content if record is None else record.own
         mention_targets = (
@@ -3501,7 +3503,7 @@ class Relay:
         persona_mentions = self._persona_mentions_from_payload(payload_mentions)
         for user in self._consume_persona_at(content):
             # QQ takes a call out of the text and leaves a space where it stood.
-            if user not in persona_mentions and (record is None or said or content[:1].isspace()):
+            if user not in persona_mentions and (record is None or "<@" in said or content[:1].isspace()):
                 persona_mentions.append(user)
         all_persona_users = {
             mxid
@@ -3812,6 +3814,8 @@ class Relay:
 
         if oversized_attachments:
             oversized_note = "\n".join(oversized_attachments)
+            if record is not None:
+                oversized_note = forwarded.notice(record.title, oversized_note)
             payload: dict = {"msgtype": "m.text", "body": oversized_note, **record_mark}
             if reply_to and not text_sent:
                 payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
@@ -3829,6 +3833,8 @@ class Relay:
 
         if failed_forwarded:
             failed_note = " ".join(f"[附件下载失败: {name}]" for name in failed_forwarded)
+            if record is not None:
+                failed_note = forwarded.notice(record.title, failed_note)
             failed_payload: dict = {"msgtype": "m.text", "body": failed_note, **record_mark}
             attach_failed_mentions = bool(all_mentions and not mentions_sent)
             if attach_failed_mentions:
@@ -5006,6 +5012,8 @@ class Relay:
         }
         if asr_text and asr_text != filename:
             payload["filename"] = filename
+        if extra:
+            payload["body"] = forwarded.calls_nobody(str(payload["body"]))
         if reply_to:
             payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         if mentions:

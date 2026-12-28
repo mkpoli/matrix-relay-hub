@@ -2627,7 +2627,7 @@ class Relay:
                 if exc.status != 404 and exc.status < 500:
                     raise
                 log.info("media %s answered %s; asking again in %.0f s", url, exc.status, pause)
-            except aiohttp.ClientConnectionError as exc:
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
                 log.info("cannot fetch media %s (%r); asking again in %.0f s", url, exc, pause)
             await asyncio.sleep(pause)
         return await self.matrix.download(url, MAX_MATRIX_MEDIA)

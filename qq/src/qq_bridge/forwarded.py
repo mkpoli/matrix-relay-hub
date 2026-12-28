@@ -23,10 +23,14 @@ QQ_RECORD_TYPE = 102
 START, GOES_ON, ENDS = "轉發的聊天記錄", "（轉發未完）", "（轉發到此為止）"
 # What a line needs at least, so that no part ends with a few characters of the next one.
 MIN_PIECE = 200
-QUOTE_SHOWN, QUOTE_KEPT = 60, 200
+SHOWN, QUOTE_KEPT = 60, 200
 
 _PILL_RE = re.compile(r'<a href="https://matrix\.to/[^"]*">(.*?)</a>', re.DOTALL)
 _AT_NAME_RE = re.compile(r"(?<![\w./+-])@(?=[A-Za-z0-9_])")
+
+
+def _short(text: str) -> str:
+    return text if len(text) <= SHOWN else f"{text[: SHOWN - 1]}…"
 
 
 @dataclass
@@ -48,7 +52,7 @@ class Line:
         return {"sender": self.sender, "body": self.body, **{key: value for key, value in extra.items() if value}}
 
     def text(self) -> str:
-        quotes = [f"↩ {quote if len(quote) <= QUOTE_SHOWN else quote[: QUOTE_SHOWN - 1] + '…'}" for quote in self.quotes]
+        quotes = [f"↩ {_short(quote)}" for quote in self.quotes]
         return "\n".join([*quotes, *([body] if (body := self.body.strip("\n")) else []), *([self.shown] if self.shown else [])])
 
     def html(self) -> str:
@@ -136,7 +140,7 @@ def read_record(
                     # It follows as a message of its own.
                     downloaded.add(key)
                     continue
-            labels.append(f"[{att.kind}: {att.filename}]")
+            labels.append(f"[{att.kind}: {_short(att.filename)}]")
         body = plain(raw_item)
         _, markup = _render_qq_inline(raw_item, names, set(), domain, face_images, sticker_image=sticker_image)
         shown = " ".join(labels)

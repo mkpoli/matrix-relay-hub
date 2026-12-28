@@ -198,3 +198,10 @@ def test_every_part_fits(body):
     pieces = [line["body"] for message in messages for line in message[FORWARDED_KEY]["lines"] if line["sender"] == "甲"]
     assert "".join(pieces) == body.strip(), "nothing is lost"
     assert all(utf16_length(message["body"]) <= MATRIX_TEXT_LIMIT for message in messages)
+
+
+def test_many_files_with_long_names_fit():
+    files = [f"[附件{n}] 类型:文件 文件名:{'x' * 150}.txt" for n in range(1, 17)]
+    messages = record_messages(read_record(record(("甲", "hi", *files)), None, "example.org"), "id", MATRIX_TEXT_LIMIT)
+    assert all(utf16_length(message["body"]) <= MATRIX_TEXT_LIMIT for message in messages)
+    assert sum(len(line.get("attachments", [])) for message in messages for line in message[FORWARDED_KEY]["lines"]) == 16

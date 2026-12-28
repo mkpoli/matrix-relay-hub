@@ -17,6 +17,8 @@ hs_token = "CHANGE"
 bot_mxid = "@qqbot:example.org"
 listen_host = "0.0.0.0"
 listen_port = 29335
+# Public address that leads to /qq-files on the listener. A file QQ does not take is then linked there for 7 days.
+# file_links = "https://matrix.example.org/qq-files"
 
 [qq]
 app_id = "CHANGE"
@@ -33,6 +35,8 @@ label = "test"
 [[room]]
 alias = "#welcome:example.org"
 label = "welcome"
+# Language of the relay's own words about this room: en, zh, ja, ko or vi.
+language = "en"
 
 [twitter]
 # Expand X/Twitter links into the post's text and pictures. When false, links

@@ -35,6 +35,14 @@ class MediaTooLarge(MatrixError):
 
 _MEDIA_CHUNK_SIZE = 1 << 16
 MEDIA_SPOOL_THRESHOLD = 4 * 1024 * 1024
+MAX_FILES_AT_ONCE = 4
+_FILE_HEADERS = {
+    "X-Robots-Tag": "noindex, nofollow",
+    "Cache-Control": "private, no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
 
 
 async def _read_capped(response: aiohttp.ClientResponse, max_bytes: int | None) -> bytes:
@@ -288,6 +296,15 @@ class MatrixClient:
                 raise MatrixError(response.status, text)
             return json.loads(text)["content_uri"]
 
+    def open_media(self, mxc: str):
+        """The response of the homeserver for a media file, to be read piece by piece."""
+        server, media_id = mxc.removeprefix("mxc://").split("/", 1)
+        return self.session.get(
+            f"{self.base}/_matrix/client/v1/media/download/{_q(server)}/{_q(media_id)}",
+            headers={"Authorization": f"Bearer {self.cfg.as_token}", "Accept-Encoding": "identity"},
+            timeout=aiohttp.ClientTimeout(total=1800, sock_read=120),
+        )
+
     async def download(self, mxc: str, max_bytes: int | None = None) -> bytes:
         """Fetch media; more than `max_bytes` raises MediaTooLarge unread."""
         if not mxc.startswith("mxc://"):
@@ -369,8 +386,11 @@ class AppService:
         cfg: MatrixConfig,
         store: Store,
         queue: asyncio.Queue,
+        matrix: MatrixClient | None = None,
     ) -> None:
         self.cfg = cfg
+        self.matrix = matrix
+        self._serving = 0
         self.store = store
         self.queue = queue
         self.runner: web.AppRunner | None = None
@@ -391,6 +411,8 @@ class AppService:
             app.router.add_get(f"{prefix}/rooms/{{room_alias}}", self.room)
             app.router.add_get(f"{prefix}/thirdparty/user/{{user}}", self.not_found)
             app.router.add_get(f"{prefix}/thirdparty/location/{{location}}", self.not_found)
+        if self.matrix is not None and self.cfg.file_links:
+            app.router.add_get("/qq-files/{token}", self.file)
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
         site = web.TCPSite(
@@ -406,6 +428,39 @@ class AppService:
     async def stop(self) -> None:
         if self.runner:
             await self.runner.cleanup()
+
+    async def file(self, request: web.Request) -> web.StreamResponse:
+        """A file QQ did not take, for whoever has its address."""
+        found = self.store.linked_file(request.match_info["token"])
+        if found is None:
+            return web.Response(status=404, text="This link has run out.", headers=_FILE_HEADERS)
+        if self._serving >= MAX_FILES_AT_ONCE:
+            return web.Response(status=503, headers={**_FILE_HEADERS, "Retry-After": "30"})
+        self._serving += 1
+        try:
+            async with self.matrix.open_media(found["mxc"]) as source:
+                if source.status != 200:
+                    log.warning("homeserver answered %s for a linked file", source.status)
+                    status = 404 if source.status == 404 else 502
+                    return web.Response(status=status, headers=_FILE_HEADERS)
+                response = web.StreamResponse(
+                    headers={
+                        **_FILE_HEADERS,
+                        "Content-Type": "application/octet-stream",
+                        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(found['filename'], safe='')}",
+                    }
+                )
+                # A packed body is unpacked while it is read, so its length says nothing here.
+                if "Content-Encoding" not in source.headers:
+                    response.content_length = source.content_length
+                await response.prepare(request)
+                if request.method != "HEAD":
+                    async for piece in source.content.iter_chunked(_MEDIA_CHUNK_SIZE):
+                        await response.write(piece)
+                await response.write_eof()
+                return response
+        finally:
+            self._serving -= 1
 
     async def ping(self, request: web.Request) -> web.Response:
         if not self._authorized(request):

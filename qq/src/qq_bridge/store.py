@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -138,6 +139,15 @@ CREATE TABLE IF NOT EXISTS member_avatars (
     mxc TEXT NOT NULL,
     updated INTEGER NOT NULL,
     sha256 TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS file_links (
+    token TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    mxc TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    UNIQUE (event_id, mxc)
 );
 
 CREATE TABLE IF NOT EXISTS media_refs (
@@ -560,6 +570,30 @@ class Store:
             """,
             (event_id, kind, int(time.time())),
         )
+
+    def link_file(self, event_id: str, mxc: str, filename: str, days: int) -> str:
+        """The token under which a file can be fetched for some days; the same one when asked again."""
+        now = int(time.time())
+        self.conn.execute("DELETE FROM file_links WHERE expires < ?", (now,))
+        row = self.conn.execute(
+            """
+            INSERT INTO file_links(token, event_id, mxc, filename, expires) VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(event_id, mxc) DO UPDATE SET expires = excluded.expires
+            RETURNING token
+            """,
+            (secrets.token_urlsafe(24), event_id, mxc, filename, now + days * 86_400),
+        ).fetchone()
+        return row["token"]
+
+    def linked_file(self, token: str) -> sqlite3.Row | None:
+        """The file behind a token, unless its time is over or its message was taken back."""
+        return self.conn.execute(
+            """
+            SELECT mxc, filename FROM file_links WHERE token = ? AND expires >= ? AND NOT EXISTS
+                (SELECT 1 FROM superseded WHERE event_id = file_links.event_id AND kind = 'redacted')
+            """,
+            (token, int(time.time())),
+        ).fetchone()
 
     def superseded(self, event_id: str) -> str | None:
         row = self.conn.execute(

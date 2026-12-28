@@ -13,6 +13,7 @@ import aiohttp
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from pathlib import Path, PurePath
 from urllib.parse import unquote, urljoin, urlsplit
@@ -160,6 +161,8 @@ QQ_FORMAT_REFUSED = 40034002
 MEDIA_WAIT = 20.0
 # The homeserver can answer 404 for media posted a moment ago; pauses before asking again.
 MEDIA_FETCH_PAUSES = (1.0, 4.0, 10.0)
+# A sticker that QQ did not take is offered once more after this many seconds.
+STICKER_RETRY_PAUSE = 2.0
 # Events not yet delivered (cut off by a restart, or refused by a QQ or network
 # failure that may pass) are tried again every PENDING_RETRY seconds, at most
 # PENDING_ATTEMPTS times and for PENDING_MAX_AGE seconds after they arrived.
@@ -352,13 +355,11 @@ def _transient(exc: QQError) -> bool:
     return exc.retryable
 
 
-def _sticker_label(body: object, *, reason: str | None = None) -> str:
-    label = " ".join(str(body or "").split())
-    if label:
-        if len(label) > 200:
-            label = label[:200] + "..."
-        return f"[sticker: {label}]"
-    return f"[sticker {reason}]" if reason else "[sticker]"
+def _sticker_emoji(body: object) -> str:
+    """The emoji a sticker stands for, when its name is one. A name in words describes the picture and is not shown."""
+    name = "".join(str(body or "").split())
+    return name if name and len(name) <= 16 and all(
+        unicodedata.category(char) in ("So", "Sk", "Mn", "Cf", "Me") for char in name) else ""
 
 
 def is_edit(content: dict) -> bool:
@@ -1219,17 +1220,17 @@ class Relay:
             return
         sticker = event_type == "m.sticker"
         if sticker:
-            # A sticker has no msgtype; send it as the image or video it holds,
-            # or fall back to its label when no raster/video media was bridged
-            # (e.g. unconverted Lottie JSON or a missing URL).
+            # A sticker has no msgtype; send it as the image or video it holds. One
+            # without such media (unconverted Lottie JSON, a missing URL) goes as
+            # its emoji or not at all.
             mimetype = str((content.get("info") or {}).get("mimetype") or "")
             url = content.get("url") or (content.get("file") or {}).get("url")
             if not url or (mimetype and not mimetype.startswith(("image/", "video/"))):
-                content = {
-                    **content,
-                    "msgtype": "m.text",
-                    "body": _sticker_label(content.get("body")),
-                }
+                emoji = _sticker_emoji(content.get("body"))
+                if not emoji:
+                    log.warning("sticker %s has no picture (%s) and is left out", event.get("event_id"), mimetype or "no url")
+                    return
+                content = {**content, "msgtype": "m.text", "body": emoji}
             else:
                 kind = "m.video" if mimetype.startswith("video/") else "m.image"
                 content = {**content, "msgtype": kind}
@@ -2920,7 +2921,10 @@ class Relay:
             elif job.get("reaction"):
                 return
             elif job.get("sticker"):
-                notice_text = chunk(_sticker_label(job["content"].get("body"), reason=reason))[0]
+                log.warning("sticker %s was not sent to QQ: %s", event_id, reason)
+                notice_text = _sticker_emoji(job["content"].get("body"))
+                if not notice_text:
+                    return
             else:
                 notice_text = chunk(self._refusal(job, reason or UNREADABLE))[0]
             await self._send_text(
@@ -2968,8 +2972,9 @@ class Relay:
             elif job.get("emoji_only"):
                 failure_parts = [chunk(f"{attribution}{shortcode}")[0]]
             elif job.get("sticker"):
-                notice = _sticker_label(job["content"].get("body"), reason=result)
-                failure_parts = [chunk(f"{attribution}{notice}")[0]]
+                log.warning("sticker %s was not sent to QQ: %s", event_id, result)
+                notice = _sticker_emoji(job["content"].get("body"))
+                failure_parts = [chunk(f"{attribution}{notice}")[0]] if notice else []
             else:
                 notice = self._refusal(job, result)
                 failure_parts = (
@@ -3014,12 +3019,17 @@ class Relay:
         forced = bool(job.get("force"))
         prepared = result
         file_info: str | None = None
+        tried_again = False
         while True:
             try:
                 file_info = await upload(prepared)
                 break
             except QQError as exc:
                 if exc.code == 850012:
+                    if job.get("sticker") and not tried_again:
+                        tried_again = True
+                        await asyncio.sleep(STICKER_RETRY_PAUSE)
+                        continue
                     await send_upload_failure()
                     return
                 if (

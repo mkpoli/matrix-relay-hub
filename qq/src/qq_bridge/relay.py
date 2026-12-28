@@ -475,6 +475,9 @@ def _is_digest_event(content: dict) -> bool:
 
 
 SCHEDULED_CONTENT_KEY = "org.glyphatlas.scheduled"
+# QQ cannot change a message in place, so an edit is a new message there. One of our own bots
+# marks an edit with this key when it is not worth that.
+QUIET_EDIT_KEY = "org.glyphatlas.quiet_edit"
 
 
 def _sent_at(event: dict) -> int:
@@ -2192,6 +2195,10 @@ class Relay:
             log.debug("ignoring an edit of a %s in %s", msgtype, room_id)
             return
         if self.store.edit_done(edit_id) or self.store.superseded(target) == "redacted":
+            return
+        if sender in self.cfg.bots and content.get(QUIET_EDIT_KEY) is True:
+            log.info("leaving QQ as it is for the quiet edit %s of %s", edit_id, target)
+            self.store.mark_edit_done(edit_id, target, 0)
             return
         try:
             original = await self.matrix.event(room_id, target, self.bot_mxid)

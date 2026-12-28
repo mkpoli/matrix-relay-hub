@@ -13,7 +13,6 @@ import aiohttp
 import logging
 import re
 import time
-import unicodedata
 import uuid
 from pathlib import Path, PurePath
 from urllib.parse import unquote, urljoin, urlsplit
@@ -355,11 +354,14 @@ def _transient(exc: QQError) -> bool:
     return exc.retryable
 
 
+_EMOJI_ONLY_RE = re.compile(
+    "(?:[\U0001f300-\U0001faff\u2600-\u27bf\u2b00-\u2bff\U0001f1e6-\U0001f1ff][\ufe0f\u200d\U0001f3fb-\U0001f3ff]*|[0-9#*]\ufe0f?\u20e3)+")
+
+
 def _sticker_emoji(body: object) -> str:
     """The emoji a sticker stands for, when its name is one. A name in words describes the picture and is not shown."""
     name = "".join(str(body or "").split())
-    return name if name and len(name) <= 16 and all(
-        unicodedata.category(char) in ("So", "Sk", "Mn", "Cf", "Me") for char in name) else ""
+    return name if len(name) <= 16 and _EMOJI_ONLY_RE.fullmatch(name) else ""
 
 
 def is_edit(content: dict) -> bool:
@@ -1227,8 +1229,8 @@ class Relay:
             url = content.get("url") or (content.get("file") or {}).get("url")
             if not url or (mimetype and not mimetype.startswith(("image/", "video/"))):
                 emoji = _sticker_emoji(content.get("body"))
+                log.warning("sticker %s has no picture (%s)", event.get("event_id"), mimetype or "no url")
                 if not emoji:
-                    log.warning("sticker %s has no picture (%s) and is left out", event.get("event_id"), mimetype or "no url")
                     return
                 content = {**content, "msgtype": "m.text", "body": emoji}
             else:
@@ -3028,6 +3030,7 @@ class Relay:
                 if exc.code == 850012:
                     if job.get("sticker") and not tried_again:
                         tried_again = True
+                        log.info("QQ upload %s for the sticker %s; once more", exc, event_id)
                         await asyncio.sleep(STICKER_RETRY_PAUSE)
                         continue
                     await send_upload_failure()

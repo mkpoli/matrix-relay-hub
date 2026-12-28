@@ -7,7 +7,6 @@ import contextlib
 import logging
 import re
 import time
-import unicodedata
 
 import aiohttp
 
@@ -69,11 +68,14 @@ def _media_caption(content: dict) -> str:
     return body
 
 
+_EMOJI_ONLY_RE = re.compile(
+    "(?:[\U0001f300-\U0001faff\u2600-\u27bf\u2b00-\u2bff\U0001f1e6-\U0001f1ff][\ufe0f\u200d\U0001f3fb-\U0001f3ff]*|[0-9#*]\ufe0f?\u20e3)+")
+
+
 def _sticker_emoji(body: object) -> str:
     """The emoji a sticker stands for, when its name is one. A name in words describes the picture and is not shown."""
     name = "".join(str(body or "").split())
-    return name if name and len(name) <= 16 and all(
-        unicodedata.category(char) in ("So", "Sk", "Mn", "Cf", "Me") for char in name) else ""
+    return name if len(name) <= 16 and _EMOJI_ONLY_RE.fullmatch(name) else ""
 
 
 def _utf16_chunks(text: str, limit: int = MATRIX_TEXT_LIMIT) -> list[str]:
@@ -369,8 +371,8 @@ class Relay:
             url = content.get("url") or (content.get("file") or {}).get("url")
             if not url or (mimetype and not mimetype.startswith(("image/", "video/"))):
                 emoji = _sticker_emoji(content.get("body"))
+                log.warning("sticker %s has no picture (%s)", event.get("event_id"), mimetype or "no url")
                 if not emoji:
-                    log.warning("sticker %s has no picture (%s) and is left out", event.get("event_id"), mimetype or "no url")
                     return
                 content = {**content, "msgtype": "m.text", "body": emoji}
             else:
@@ -801,9 +803,10 @@ class Relay:
     async def _handle_media_failure(self, job: dict, exc: Exception) -> None:
         if isinstance(exc, Unfit):
             emoji = _sticker_emoji(job["content"].get("body")) if job.get("sticker") else ""
-            if job.get("sticker") and not emoji:
+            if job.get("sticker"):
                 log.warning("sticker %s was not sent to WeCom: %s", job.get("event_id"), exc)
-                return
+                if not emoji:
+                    return
             notice = (
                 f"{job['speaker']}: {emoji}"
                 if emoji

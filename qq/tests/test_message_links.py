@@ -122,3 +122,25 @@ def test_an_edited_message_is_quoted_as_it_reads_now(tmp_path):
     matrix = LinkedMatrix("Meet at 10:00")
     matrix.target["unsigned"] = {"m.relations": {"m.replace": {"content": {"body": "* Meet at 11:00", "m.new_content": {"msgtype": "m.text", "body": "Meet at 11:00"}}}}}
     assert sent_text(tmp_path, LINK, matrix).endswith("16:05：Meet at 11:00」")
+
+
+@pytest.mark.parametrize("kind", ["redacted", "edited"])
+def test_the_old_text_of_a_deleted_or_edited_message_is_not_repeated(tmp_path, kind):
+    """The homeserver still gives the old text: the link stays, and a reply to it repeats nothing either."""
+    relay, store = make_relay(tmp_path, FakeQQ())
+    relay.matrix = LinkedMatrix("the old text")
+    store.supersede(VOTE, kind)
+    asyncio.run(relay.handle_matrix_event(text_event(f"見 {LINK}")))
+    assert relay._queue.get_nowait()["text"].endswith(f"見 {LINK}")
+    assert "old text" not in asyncio.run(relay._reply_quote(ROOM, VOTE))
+    store.close()
+
+
+def test_a_known_edit_is_quoted_with_the_present_text(tmp_path):
+    relay, store = make_relay(tmp_path, FakeQQ())
+    matrix = relay.matrix = LinkedMatrix("the old text")
+    matrix.target["unsigned"] = {"m.relations": {"m.replace": {"content": {"body": "* now", "m.new_content": {"msgtype": "m.text", "body": "now"}}}}}
+    store.supersede(VOTE, "edited")
+    asyncio.run(relay.handle_matrix_event(text_event(LINK)))
+    assert relay._queue.get_nowait()["text"].endswith("16:05：now」")
+    store.close()

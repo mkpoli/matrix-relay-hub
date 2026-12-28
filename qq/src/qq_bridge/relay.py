@@ -480,12 +480,12 @@ def _is_scheduled_event(content: dict) -> bool:
     )
 
 
-def _latest_content(event: dict, content: dict) -> dict:
-    """The content of a message after its last edit, which the homeserver sends along with the event."""
+def _edited_content(event: dict) -> dict | None:
+    """The content of a message after its last edit, when the homeserver sends one along with the event."""
     replacement = event
     for key in ("unsigned", "m.relations", "m.replace", "content", "m.new_content"):
         replacement = replacement.get(key) if isinstance(replacement, dict) else None
-    return replacement if isinstance(replacement, dict) and replacement.get("body") else content
+    return replacement if isinstance(replacement, dict) and replacement.get("body") else None
 
 
 class Relay:
@@ -1772,7 +1772,12 @@ class Relay:
         t_content = target.get("content") or {}
         if not isinstance(t_content, dict):
             return "", "", 0
-        t_content = _latest_content(target, t_content)
+        superseded = self.store.superseded(event_id)
+        edited = _edited_content(target)
+        if superseded == "redacted" or (superseded == "edited" and edited is None):
+            # Deleted, or edited to something not known here: what it said before is not repeated.
+            return "", "", 0
+        t_content = edited or t_content
         raw_body = str(t_content.get("body") or "")
         lines = [ln.strip() for ln in raw_body.splitlines() if ln.strip() and not ln.strip().startswith(">")]
         snippet = " ".join(lines)

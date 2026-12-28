@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -310,6 +311,34 @@ def test_an_edit_recalls_the_qq_copy_and_sends_the_new_text(tmp_path):
     assert relay._queue.empty(), "a redelivered edit is not sent twice"
     asyncio.run(relay.handle_matrix_event(text_event("old text") | {"event_id": "$orig"}))
     assert relay._queue.empty(), "the original's old text is never sent again"
+    store.close()
+
+
+def test_a_quiet_edit_by_our_own_bot_leaves_qq_alone(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    store.add_message("Q1", "G", ROOM, "$orig", "REF1", "matrix")
+    event = edit_event()
+    event["content"]["org.glyphatlas.quiet_edit"] = True
+    relay.cfg = dataclasses.replace(relay.cfg, bots=(event["sender"],))
+    asyncio.run(relay.handle_matrix_event(event))
+    assert relay._queue.empty() and qq.deleted == [] and qq.sent == []
+    assert [row["qq_id"] for row in store.qq_messages_for_event("$orig")] == ["Q1"], "an answer on QQ still finds the post"
+    asyncio.run(relay.handle_matrix_event(edit_event("v2", event_id="$edit2")))
+    run_edit(relay)
+    assert qq.deleted == ["Q1"] and qq.sent[-1][1] == "[M] Alice: v2", "a later edit without the mark goes to QQ"
+    store.close()
+
+
+def test_the_quiet_mark_of_anybody_else_changes_nothing(tmp_path):
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    store.add_message("Q1", "G", ROOM, "$orig", "REF1", "matrix")
+    event = edit_event()
+    event["content"]["org.glyphatlas.quiet_edit"] = True
+    asyncio.run(relay.handle_matrix_event(event))
+    run_edit(relay)
+    assert qq.deleted == ["Q1"] and qq.sent[-1][1] == "[M] Alice: fixed"
     store.close()
 
 

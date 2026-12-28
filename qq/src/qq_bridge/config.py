@@ -6,6 +6,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from .refusal import LANGUAGES
+
 
 class ConfigError(Exception):
     pass
@@ -21,6 +23,8 @@ class MatrixConfig:
     listen_host: str = "127.0.0.1"
     listen_port: int = 29335
     admin_room: str | None = None
+    # Public address of `/qq-files` on the listener; without it no link stands in for a refused file.
+    file_links: str = ""
 
     @property
     def bot_localpart(self) -> str:
@@ -48,6 +52,8 @@ class RoomConfig:
 
     alias: str
     label: str
+    # Language of what the relay itself says about a message of this room.
+    language: str = "en"
 
 
 @dataclass(frozen=True)
@@ -150,7 +156,10 @@ def load(path: str | Path) -> Config:
         listen_host=matrix_raw.get("listen_host", "127.0.0.1"),
         listen_port=int(matrix_raw.get("listen_port", 29335)),
         admin_room=matrix_raw.get("admin_room"),
+        file_links=str(matrix_raw.get("file_links", "")).strip().rstrip("/"),
     )
+    if matrix.file_links and not matrix.file_links.startswith("https://"):
+        raise ConfigError("matrix.file_links must be an https address")
     if not matrix.bot_mxid.startswith("@"):
         raise ConfigError("matrix.bot_mxid must be a full user id")
 
@@ -192,7 +201,10 @@ def load(path: str | Path) -> Config:
             raise ConfigError(f"duplicate room label {label!r}")
         seen_aliases.add(alias)
         seen_labels.add(label)
-        rooms.append(RoomConfig(alias=alias, label=label))
+        language = entry.get("language", "en")
+        if language not in LANGUAGES:
+            raise ConfigError(f"room[{index}].language must be one of {', '.join(LANGUAGES)}")
+        rooms.append(RoomConfig(alias=alias, label=label, language=language))
     if qq.incoming not in seen_aliases:
         raise ConfigError("qq.incoming must name one of the [[room]] aliases")
 

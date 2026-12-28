@@ -3255,7 +3255,7 @@ def test_forwarded_image_keeps_quote_when_media_download_fails(tmp_path):
     assert qq.sent == [
         (
             "G",
-            "[T] Alice: Forwarded message from Kit Tsang\n\n> 這是產出來的字\n[image not accepted by QQ]",
+            "[T] Alice: Forwarded message from Kit Tsang\n\n> 這是產出來的字\n[image “image.jpg” (JPG): not accepted by QQ]",
             None,
         )
     ]

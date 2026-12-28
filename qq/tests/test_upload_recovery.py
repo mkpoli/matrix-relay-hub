@@ -69,7 +69,7 @@ def test_four_persistent_upload_failures_use_safe_notices_instead_of_abandonment
 
     asyncio.run(go())
     assert (len(qq.uploads), store.dropped_pending, len(qq.sent)) == (4, 0, 4)
-    assert qq.sent == [("G", "[M] Alice: [file not accepted by QQ]", None)] * 4
+    assert qq.sent == [("G", "[M] Alice: [file “paper.pdf” (PDF): not accepted by QQ]", None)] * 4
     assert qq.media == []
     assert relay.matrix.uploaded == []
     assert not _pending(store)
@@ -124,7 +124,7 @@ def test_upload_fallback_resumes_partial_caption_after_restart(tmp_path, as_pers
     fake_preparation(restarted)
     restarted._claim_pending(idle=0)
     asyncio.run(drain(restarted))
-    expected = chunk(("[Test] " if as_persona else "[M] Alice: ") + "x" * 2500 + "\n[file not accepted by QQ]")
+    expected = chunk(("[Test] " if as_persona else "[M] Alice: ") + "x" * 2500 + "\n[file “paper.pdf” (PDF): not accepted by QQ]")
     assert [text for _, text, _ in qq.sent] == expected
     assert all(sent[0] == group for sent in qq.sent)
     if as_persona:
@@ -178,7 +178,7 @@ def test_upload_failure_after_attribution_sends_notice_once(tmp_path, after_labe
     relay.incoming.put_nowait((seq, ev))
     asyncio.run(drain(relay))
     expected = ["[M] Alice:"] if after_label else []
-    assert [text for _, text, _ in qq.sent] == expected + ["[file not accepted by QQ]"]
+    assert [text for _, text, _ in qq.sent] == expected + ["[file “paper.pdf” (PDF): not accepted by QQ]"]
     assert not _pending(store)
     assert store.media_progress(ev["event_id"])["done"]
     store.close()
@@ -249,7 +249,7 @@ def test_upload_fallback_uses_the_original_persona_and_group(tmp_path, skip_labe
     asyncio.run(go())
     assert primary.sent == primary.uploads == []
     assert persona.sent == [
-        ("G_ALT", ("" if skip_label else "[M] Alice: ") + "[file not accepted by QQ]", None)
+        ("G_ALT", ("" if skip_label else "[M] Alice: ") + "[file “paper.pdf” (PDF): not accepted by QQ]", None)
     ]
     assert relay.matrix.uploaded == []
     store.close()
@@ -294,7 +294,7 @@ def test_chunked_merge_budget_then_delivery_or_safe_fallback(tmp_path, monkeypat
     budget = [["upload_prepare"] + ["files"] * n for n in ([recover_at] if recover_at else [5, 5])]
     assert calls == sum(budget, [])
     assert delays == ([1.0, 2.0] if recover_at else [1.0, 2.0, 4.0, 8.0, 5.0, 1.0, 2.0, 4.0, 8.0])
-    assert qq.sent == [("G", "[M] Alice:" if recover_at else "[M] Alice: [file not accepted by QQ]", None)]
+    assert qq.sent == [("G", "[M] Alice:" if recover_at else "[M] Alice: [file “paper.pdf” (PDF): not accepted by QQ]", None)]
     assert qq.media == ([("G", "RECOVERED")] if recover_at else [])
     assert store.media_progress("$upload-0")["done"]
     store.close()

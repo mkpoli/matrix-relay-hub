@@ -52,6 +52,7 @@ TEMP_PREFIX = "qq-fit-"
 TOO_LARGE = "too large for QQ"
 TOO_LONG = "too long for QQ"
 UNREADABLE = "not accepted by QQ"
+UNAVAILABLE = "could not be fetched"
 
 
 class Unfit(Exception):

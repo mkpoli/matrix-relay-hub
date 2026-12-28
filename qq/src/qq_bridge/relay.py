@@ -17,12 +17,13 @@ import uuid
 from pathlib import Path, PurePath
 from urllib.parse import unquote, urljoin, urlsplit
 
-from . import forwarded, multilingual, og, translate, twitter
+from . import forwarded, multilingual, og, refusal, translate, twitter
 from .config import Config, PersonaConfig
 from .fit import (
     QQ_AUDIO,
     QQ_FILE_TYPES,
     TOO_LARGE,
+    UNAVAILABLE,
     UNREADABLE,
     Prepared,
     Unfit,
@@ -553,6 +554,7 @@ class Relay:
         self._claimed: set[int] = set()
         self._rooms: dict[str, str] = {}
         self._labels: dict[str, str] = {}
+        self._languages: dict[str, str] = {}
         self._incoming: str | None = None
         # One label per room keeps a group of several rooms readable; a single
         # room needs no prefix.
@@ -1029,6 +1031,7 @@ class Relay:
         room_id = await self.matrix.resolve_alias(room.alias)
         self._rooms[room.alias] = room_id
         self._labels[room_id] = room.label
+        self._languages[room_id] = room.language
         if room.alias == self.cfg.qq.incoming:
             self._incoming = room_id
         try:
@@ -2641,6 +2644,9 @@ class Relay:
             data = await self._fetch_media(url)
         except MediaTooLarge as exc:
             raise Unfit(TOO_LARGE) from exc
+        except (MatrixError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            log.warning("media of %s could not be fetched: %r", job["event_id"], exc)
+            raise Unfit(UNAVAILABLE) from exc
         info = content.get("info") or {}
         mimetype = str(info.get("mimetype") or "")
         filename = str(content.get("filename") or content.get("body") or "file")
@@ -2658,6 +2664,23 @@ class Relay:
                 "shrank %s from %d to %d bytes", job["event_id"], len(data), len(prepared.data)
             )
         return prepared
+
+    def _refusal(self, job: dict, reason: str) -> str:
+        """The line for a file QQ did not take, with a link to it where one can be given."""
+        content = job["content"]
+        link = ""
+        mxc = content.get("url")
+        if (
+            self.cfg.matrix.file_links
+            and job.get("event_id")
+            and isinstance(mxc, str)
+            and mxc.startswith("mxc://")
+            and reason != UNAVAILABLE
+        ):
+            name = refusal.file_name(content) or "file"
+            token = self.store.link_file(job["event_id"], mxc, name, refusal.LINK_DAYS)
+            link = f"{self.cfg.matrix.file_links}/{token}"
+        return refusal.notice(content, reason, self._languages.get(job["room"], "en"), link)
 
     def _superseded_media(self, job: dict) -> str | None:
         event_id = job.get("event_id")
@@ -2886,6 +2909,10 @@ class Relay:
             label_parts = [chunk(f"{speaker}:")[0]]
 
         shortcode = str(job["content"].get("body") or "[custom emoji]")
+        # A file, picture, video or sound somebody sent, whose loss the room is told about.
+        attachment = not any(
+            job.get(key) for key in ("emoji_only", "custom_emoji", "sticker", "reaction", "fallback_text")
+        )
 
         async def send_post_label_notice(reason: str | None) -> None:
             if job.get("emoji_only"):
@@ -2895,8 +2922,7 @@ class Relay:
             elif job.get("sticker"):
                 notice_text = chunk(_sticker_label(job["content"].get("body"), reason=reason))[0]
             else:
-                kind = str(job["content"].get("msgtype", "m.file"))[2:]
-                notice_text = chunk(f"[{kind} {reason}]" if reason else f"[{kind}]")[0]
+                notice_text = chunk(self._refusal(job, reason or UNREADABLE))[0]
             await self._send_text(
                 {
                     "group": job["group"],
@@ -2918,9 +2944,7 @@ class Relay:
 
         async def send_upload_failure(*, after_label: bool = False) -> None:
             self._forget_drawing(event_id)
-            # Reuse the text fallback after upload-local retries without
-            # publishing the attachment's private URL.
-            log.warning("QQ upload 850012 for %s; using text fallback", event_id)
+            log.warning("QQ did not take the upload of %s; using text fallback", event_id)
             if self._superseded_media(job):
                 return
             if after_label or skip_label:
@@ -2932,7 +2956,7 @@ class Relay:
 
         if isinstance(result, str):
             if skip_label:
-                if job.get("emoji_only"):
+                if job.get("emoji_only") or attachment:
                     await send_post_label_notice(result)
                     if job.get("pending") in self._keep:
                         return
@@ -2947,8 +2971,7 @@ class Relay:
                 notice = _sticker_label(job["content"].get("body"), reason=result)
                 failure_parts = [chunk(f"{attribution}{notice}")[0]]
             else:
-                kind = str(job["content"].get("msgtype", "m.file"))[2:]
-                notice = f"[{kind} {result}]"
+                notice = self._refusal(job, result)
                 failure_parts = (
                     chunk(f"{attribution}{media_caption}\n{notice}")
                     if media_caption
@@ -3008,6 +3031,9 @@ class Relay:
                     forced = True
                     reprepared = await self._prepare_forced_media(job)
                     if isinstance(reprepared, str):
+                        if attachment:
+                            await self._deliver_media(job, reprepared)
+                            return
                         if job.get("emoji_only"):
                             if skip_label:
                                 await send_post_label_notice(reprepared)
@@ -3034,6 +3060,9 @@ class Relay:
                     prepared = reprepared
                     continue
                 if not self._handle_media_error(job, exc, "upload"):
+                    if attachment:
+                        await send_upload_failure()
+                        return
                     if skip_label:
                         if job.get("emoji_only"):
                             await send_post_label_notice(None)
@@ -3045,8 +3074,6 @@ class Relay:
                         perm_parts = [fallback_text]
                     elif job.get("emoji_only") and speaker:
                         perm_parts = [chunk(f"{speaker}: {shortcode}")[0]]
-                    elif media_caption:
-                        perm_parts = label_parts
                     else:
                         perm_parts = []
                     for idx, part in enumerate(perm_parts):
@@ -3163,7 +3190,7 @@ class Relay:
                         )
                         continue
                     if not self._handle_media_error(job, exc, "send"):
-                        if job.get("emoji_only"):
+                        if job.get("emoji_only") or attachment:
                             await send_post_label_notice(None)
                             if job.get("pending") in self._keep:
                                 return
@@ -3196,7 +3223,7 @@ class Relay:
                     await send_upload_failure(after_label=True)
                     return
                 if not self._handle_media_error({**job, "force": True}, exc, "upload"):
-                    if job.get("emoji_only"):
+                    if job.get("emoji_only") or attachment:
                         await send_post_label_notice(None)
                         if job.get("pending") in self._keep:
                             return

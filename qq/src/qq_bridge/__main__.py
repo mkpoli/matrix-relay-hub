@@ -83,7 +83,7 @@ async def run(cfg: config.Config) -> None:
             )
             persona_clients[persona.name] = QQClient(p_qq_cfg, session)
         relay = Relay(cfg, store, matrix, qq, persona_clients=persona_clients)
-        app = AppService(cfg.matrix, store, relay.incoming)
+        app = AppService(cfg.matrix, store, relay.incoming, matrix)
         await relay.start()
         relay.resume_pending()
         await app.start()

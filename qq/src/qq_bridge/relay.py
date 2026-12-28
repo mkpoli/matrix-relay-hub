@@ -3500,10 +3500,13 @@ class Relay:
                     if mention.get(key)
                 )
             ]
+        # QQ takes a call out of the text and leaves a space where it stood, or it names a bot among the mentions.
+        bot_called = record is None or content[:1].isspace() or any(
+            mention.get("bot") or mention.get("is_you") for mention in payload_mentions
+        )
         persona_mentions = self._persona_mentions_from_payload(payload_mentions)
         for user in self._consume_persona_at(content):
-            # QQ takes a call out of the text and leaves a space where it stood.
-            if user not in persona_mentions and (record is None or "<@" in said or content[:1].isspace()):
+            if user not in persona_mentions and bot_called:
                 persona_mentions.append(user)
         all_persona_users = {
             mxid

@@ -68,6 +68,9 @@ def _media_caption(content: dict) -> str:
     return body
 
 
+# On a bot's welcome to somebody new: {"zh": its Chinese text}, empty on a part whose Chinese stands in another.
+WELCOME_CONTENT_KEY = "io.github.mkpoli.fish_bot.welcome"
+
 _EMOJI_ONLY_RE = re.compile(
     "(?:[\U0001f300-\U0001faff\u2600-\u27bf\u2b00-\u2bff\U0001f1e6-\U0001f1ff][\ufe0f\u200d\U0001f3fb-\U0001f3ff]*|[0-9#*]\ufe0f?\u20e3)+")
 
@@ -365,6 +368,15 @@ class Relay:
             return
 
         content = event.get("content") or {}
+        welcome = content.get(WELCOME_CONTENT_KEY)
+        if isinstance(welcome, dict) and isinstance(welcome.get("zh"), str) and content.get("msgtype") == "m.text" and not is_edit(content):
+            if not welcome["zh"].strip():
+                log.info("leaving out %s, a further part of a welcome", event.get("event_id"))
+                return
+            content = {
+                **{key: value for key, value in content.items() if key not in ("format", "formatted_body")},
+                "body": welcome["zh"].strip(),
+            }
         sticker = event_type == "m.sticker"
         if sticker:
             mimetype = str((content.get("info") or {}).get("mimetype") or "")

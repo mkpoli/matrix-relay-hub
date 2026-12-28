@@ -465,6 +465,12 @@ def _summarize_qq_payload(data: object) -> str:
 
 
 DIGEST_CONTENT_KEY = "org.glyphatlas.digest"
+# On a bot's welcome to somebody new: {"zh": its Chinese text}, empty on a part whose Chinese stands in another.
+WELCOME_CONTENT_KEY = "io.github.mkpoli.fish_bot.welcome"
+# For this long after a bot's post in several languages, its posts without Chinese are taken as further parts of it.
+LATE_PART_SECONDS = 60
+# Set here on a post cut down to its Chinese text, which needs no translation.
+SAID_IN_CHINESE = "qq_bridge.chinese"
 
 
 # A bot that answers a post in several languages draws the same picture for each within seconds.
@@ -529,6 +535,8 @@ class Relay:
             user: p for p in cfg.personas for user in p.matrix_users
         }
         self._persona_groups: dict[str, str] = {}
+        # When a bot last posted the same thing in several languages in a room.
+        self._many_languages: dict[tuple[str, str], int] = {}
         # When a bot's last message in a room was held back, and which event showed a drawing last.
         self._held_last: dict[tuple[str, str], int] = {}
         self._drawings: dict[tuple, tuple[str, int]] = {}
@@ -1220,6 +1228,9 @@ class Relay:
             log.info("holding back %s, which belongs to a message left out of QQ", event.get("event_id"))
             self._hold(event, room_id, sender)
             return
+        content = self._in_chinese_once(event, room_id, sender, content)
+        if content is None:
+            return
         sticker = event_type == "m.sticker"
         if sticker:
             # A sticker has no msgtype; send it as the image or video it holds. One
@@ -1463,7 +1474,7 @@ class Relay:
                 translate_body = body
             if not body.strip():
                 return
-            collapsed_multilingual = False
+            collapsed_multilingual = bool(content.get(SAID_IN_CHINESE))
             if self.cfg.chinese_only_announcements:
                 collapsed_body = multilingual.collapse_multilingual_to_chinese(body)
                 if collapsed_body != body:
@@ -1768,6 +1779,40 @@ class Relay:
                 "fallback_unquoted": bool(persona_name),
             }
         )
+
+    def _in_chinese_once(self, event: dict, room_id: str, sender: str, content: dict) -> dict | None:
+        """The content of an event as QQ gets it: a bot's post in several languages, one post or many,
+        arrives once and in Chinese. None for a part that is not sent."""
+        if not self.cfg.chinese_only_announcements or sender not in {*self.cfg.bots, *self.cfg.translate.bot_senders}:
+            return content
+        if content.get("msgtype") != "m.text" or is_edit(content):
+            return content
+        welcome, body, at = content.get(WELCOME_CONTENT_KEY), str(content.get("body") or ""), _sent_at(event)
+        chinese = welcome.get("zh") if isinstance(welcome, dict) else None
+        if isinstance(chinese, str):
+            if not chinese.strip():
+                log.info("leaving out %s, a further part of a welcome", event.get("event_id"))
+                return None
+        else:
+            # An answer may quote sentences of several languages, so only a post of its own is cut.
+            chinese = None if content.get("m.relates_to") else multilingual.chinese_of_a_bot_post(body)
+            if chinese is None:
+                since = self._many_languages.get((room_id, sender))
+                if (
+                    since is not None
+                    and 0 <= at - since <= LATE_PART_SECONDS * 1000
+                    and not content.get("m.relates_to")
+                    and multilingual.has_no_chinese(body)
+                ):
+                    log.info("leaving out %s, a late part of a post in several languages", event.get("event_id"))
+                    return None
+                return content
+            self._many_languages[(room_id, sender)] = at
+        return {
+            **{key: value for key, value in content.items() if key not in ("format", "formatted_body")},
+            "body": chinese.strip(),
+            SAID_IN_CHINESE: True,
+        }
 
     def _hold(self, event: dict, room_id: str, sender: str) -> None:
         if event_id := event.get("event_id"):

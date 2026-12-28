@@ -498,14 +498,14 @@ def test_sticker_without_url_becomes_a_label(tmp_path):
         "type": "m.sticker",
         "event_id": "$lottie_missing",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "info": {"mimetype": "application/json", "w": 160, "h": 160},
         },
     }
     asyncio.run(relay.handle_matrix_event(event))
     job = relay._queue.get_nowait()
     assert job["kind"] == "text"
-    assert job["text"] == "[D] Alice: [sticker: Wave]"
+    assert job["text"] == "[D] Alice: 👋"
     assert relay._images.empty() and relay._videos.empty()
     store.close()
 
@@ -518,7 +518,7 @@ def test_lottie_json_sticker_becomes_a_label(tmp_path):
         "type": "m.sticker",
         "event_id": "$lottie_json",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave.json",
             "info": {"mimetype": "application/json", "w": 160, "h": 160},
         },
@@ -526,7 +526,7 @@ def test_lottie_json_sticker_becomes_a_label(tmp_path):
     asyncio.run(relay.handle_matrix_event(event))
     job = relay._queue.get_nowait()
     assert job["kind"] == "text"
-    assert job["text"] == "[D] Alice: [sticker: Wave]"
+    assert job["text"] == "[D] Alice: 👋"
     assert relay._images.empty() and relay._videos.empty()
     store.close()
 
@@ -543,7 +543,7 @@ def test_unreadable_sticker_falls_back_to_its_name(tmp_path):
                 "room": ROOM,
                 "event_id": "$bad_sticker",
                 "sender": "@discord_9:example.org",
-                "content": {"msgtype": "m.image", "body": "Wave", "url": "mxc://x/y"},
+                "content": {"msgtype": "m.image", "body": "👋", "url": "mxc://x/y"},
                 "sticker": True,
             }
         )
@@ -553,24 +553,20 @@ def test_unreadable_sticker_falls_back_to_its_name(tmp_path):
         await relay._send_media(job)
 
     asyncio.run(go())
-    assert qq.sent[-1][1] == "[D] Alice: [sticker: Wave]"
+    assert qq.sent[-1][1] == "[D] Alice: 👋"
     store.close()
 
 
-def test_long_sticker_fallback_label_is_bounded(tmp_path):
+@pytest.mark.parametrize("name", ["shocked, two exclamation marks", "Wave", "", "x" * 3000])
+def test_a_lost_sticker_never_becomes_a_description(tmp_path, caplog, name):
     qq = FakeQQ()
     relay, store = make_relay(tmp_path, qq)
 
     async def go():
         relay._enqueue_media(
             {
-                "kind": "media",
-                "group": "G",
-                "room": ROOM,
-                "event_id": "$long_sticker",
-                "sender": "@discord_9:example.org",
-                "content": {"msgtype": "m.image", "body": "x" * 3000, "url": "mxc://x/y"},
-                "sticker": True,
+                "kind": "media", "group": "G", "room": ROOM, "event_id": "$lost", "sender": "@discord_9:example.org",
+                "content": {"msgtype": "m.image", "body": name, "url": "mxc://x/y"}, "sticker": True,
             }
         )
         job = relay._queue.get_nowait()
@@ -579,7 +575,7 @@ def test_long_sticker_fallback_label_is_bounded(tmp_path):
         await relay._send_media(job)
 
     asyncio.run(go())
-    assert qq.sent[-1][1] == f"[D] Alice: [sticker: {'x' * 200}...]"
+    assert qq.sent == [] and "$lost was not sent to QQ: not accepted by QQ" in caplog.text
     store.close()
 
 
@@ -814,7 +810,7 @@ def test_welcome_sticker_reply_names_greeted_user_and_quotes_join(tmp_path):
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -853,7 +849,7 @@ def test_sticker_reply_still_names_target_without_stored_qq_reference(tmp_path):
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -892,7 +888,7 @@ def test_sticker_reply_resolves_reference_after_target_is_sent(tmp_path):
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -932,7 +928,7 @@ def test_sticker_falls_back_to_single_mention_when_reply_target_unavailable(tmp_
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.mentions": {"user_ids": ["@discord_2:example.org"]},
@@ -969,7 +965,7 @@ def test_media_self_reply_keeps_reference_without_duplicating_sender_name(tmp_pa
         "type": "m.sticker",
         "event_id": "$wave_self",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$self"}},
@@ -1008,14 +1004,14 @@ def test_sticker_text_and_unfit_fallbacks_preserve_reply_target_and_reference(tm
         "type": "m.sticker",
         "event_id": "$lottie",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "info": {"mimetype": "application/json"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
         },
     }
     asyncio.run(relay.handle_matrix_event(unconverted))
     job = relay._queue.get_nowait()
-    assert job["text"] == "[D] mkpoli → ItMarki: [sticker: Wave]"
+    assert job["text"] == "[D] mkpoli → ItMarki: 👋"
     assert job["reference"] == "REFJOIN"
 
     unfit = {
@@ -1024,7 +1020,7 @@ def test_sticker_text_and_unfit_fallbacks_preserve_reply_target_and_reference(tm
         "type": "m.sticker",
         "event_id": "$unfit",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -1039,7 +1035,7 @@ def test_sticker_text_and_unfit_fallbacks_preserve_reply_target_and_reference(tm
         await relay._send_media(media_job)
 
     asyncio.run(go())
-    assert qq.sent[-1] == ("G", "[D] mkpoli → ItMarki: [sticker: Wave]", "REFJOIN")
+    assert qq.sent[-1] == ("G", "[D] mkpoli → ItMarki: 👋", "REFJOIN")
     store.close()
 
 
@@ -1082,7 +1078,7 @@ def test_media_label_retries_unquoted_when_qq_refuses_reference(
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -1190,7 +1186,7 @@ def test_media_reply_to_redacted_event_omits_reference(tmp_path):
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -1236,7 +1232,7 @@ def test_media_still_delivers_when_label_with_domain_name_is_refused(tmp_path):
         "type": "m.sticker",
         "event_id": "$wave",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -1282,7 +1278,7 @@ def test_media_fallback_notice_retries_unquoted_when_reference_is_refused(tmp_pa
         "type": "m.sticker",
         "event_id": "$unfit_ref",
         "content": {
-            "body": "Wave",
+            "body": "👋",
             "url": "mxc://example.org/wave",
             "info": {"mimetype": "image/webp"},
             "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},
@@ -1297,7 +1293,7 @@ def test_media_fallback_notice_retries_unquoted_when_reference_is_refused(tmp_pa
         await relay._send_media(job)
 
     asyncio.run(go())
-    assert qq.sent == [("G", "[D] mkpoli → ItMarki: [sticker: Wave]", None)]
+    assert qq.sent == [("G", "[D] mkpoli → ItMarki: 👋", None)]
     store.close()
 
 
@@ -1326,7 +1322,7 @@ def test_reply_target_member_network_or_timeout_error_does_not_drop_media(tmp_pa
             "type": "m.sticker",
             "event_id": f"$wave_flaky_{idx}",
             "content": {
-                "body": "Wave",
+                "body": "👋",
                 "url": "mxc://example.org/wave",
                 "info": {"mimetype": "image/webp"},
                 "m.relates_to": {"m.in_reply_to": {"event_id": "$join"}},

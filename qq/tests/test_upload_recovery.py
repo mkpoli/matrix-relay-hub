@@ -298,3 +298,31 @@ def test_chunked_merge_budget_then_delivery_or_safe_fallback(tmp_path, monkeypat
     assert qq.media == ([("G", "RECOVERED")] if recover_at else [])
     assert store.media_progress("$upload-0")["done"]
     store.close()
+
+
+def test_a_sticker_is_offered_once_more(tmp_path, monkeypatch):
+    monkeypatch.setattr("qq_bridge.relay.STICKER_RETRY_PAUSE", 0)
+
+    class BusyOnce(FakeQQ):
+        tries = 0
+
+        async def upload_group_media(self, *args, **kwargs):
+            self.tries += 1
+            if self.tries == 1:
+                raise QQError(850012, "busy", status=400)
+            return await super().upload_group_media(*args, **kwargs)
+
+    qq = BusyOnce()
+    relay, store = make_relay(tmp_path, qq)
+
+    async def go():
+        relay._enqueue_media({"kind": "media", "group": "G", "room": ROOM, "event_id": "$s", "sender": "@discord_9:example.org",
+                              "content": {"msgtype": "m.image", "body": "sipping tea", "url": "mxc://x/y"}, "sticker": True})
+        job = relay._queue.get_nowait()
+        relay._images.get_nowait()
+        job["ready"].set_result(Prepared(b"x", "s.png", 1))
+        await relay._send_media(job)
+
+    asyncio.run(go())
+    assert qq.tries == 2 and not any("sipping" in str(sent) for sent in qq.sent)
+    store.close()

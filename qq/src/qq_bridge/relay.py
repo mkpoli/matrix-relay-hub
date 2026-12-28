@@ -1071,10 +1071,11 @@ class Relay:
 
     async def _release_next(self, name: str) -> None:
         """Send the next post that waits, together with the pictures and parts that came right after it."""
-        events = self.store.waiting(self._personas_by_name[name].matrix_users)
-        if not events:
+        senders = self._personas_by_name[name].matrix_users
+        if not self.store.waiting(senders):
             return
         await self._persona_clients[name].access_token()
+        events = self.store.waiting(senders)  # Only now, since an edit may have come meanwhile.
         waiting = {event["event_id"] for event in events}
         group: list[dict] = []
         for event in events:
@@ -1268,7 +1269,10 @@ class Relay:
     def _settle(self, seq: int) -> None:
         if seq in self._keep:
             self._keep.discard(seq)
-            return
+            event = self.store.pending_event(seq)
+            # The post that met the refusal waits with those after it, so that none overtakes it.
+            if event is None or not self._waits(event):
+                return
         try:
             self.store.finish_pending(seq)
         except Exception:

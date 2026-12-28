@@ -894,5 +894,9 @@ class Store:
             (event_id, event_id),
         ).fetchone() is not None
 
+    def pending_event(self, seq: int) -> dict | None:
+        row = self.conn.execute("SELECT event FROM pending WHERE seq = ?", (seq,)).fetchone()
+        return json.loads(row["event"]) if row else None
+
     def finish_pending(self, seq: int) -> None:
         self.conn.execute("DELETE FROM pending WHERE seq = ?", (seq,))

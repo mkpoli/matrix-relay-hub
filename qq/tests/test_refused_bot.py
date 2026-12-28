@@ -135,15 +135,33 @@ def test_the_post_that_finds_the_refusal_is_not_lost(relay):
             client.refused = True
             raise QQSignInError(100007, "appid invalid")
         client.send_group_text = refuse
-        await hear(relay, by_agent("$1", "one"))
-        assert pending(relay) == 1
-        relay._claim_pending(idle=0)
-        await work(relay)
-        assert waits(relay) == ["$1"] and pending(relay) == 0
+        await hear(relay, by_agent("$1", "one", ago=60_000))
+        await hear(relay, by_agent("$2", "two"))
+        assert waits(relay) == ["$1", "$2"] and pending(relay) == 0
         client.send_group_text = lambda *args, **more: send(client, *args, **more)
         client.refused = False
         await release(relay)
         assert said(relay) == ["one"]
+        await release(relay)
+        assert said(relay) == ["one", "two"]
+    asyncio.run(go())
+
+
+def test_an_edit_that_comes_while_the_sign_in_is_tried(relay):
+    async def go():
+        fish(relay).refused = True
+        await hear(relay, by_agent("$1", "old"))
+        fish(relay).refused = False
+
+        async def slow(force=False):
+            if relay.store.waiting_event("$1")["content"]["body"] == "old":
+                await relay.handle_matrix_event(edit("$1", "new"))
+            return "TOKEN"
+        fish(relay).access_token = slow
+        await relay._release_next("fish")
+        fish(relay).access_token = lambda force=False: asyncio.sleep(0, "TOKEN")
+        await work(relay)
+        assert said(relay) == ["new"]
     asyncio.run(go())
 
 

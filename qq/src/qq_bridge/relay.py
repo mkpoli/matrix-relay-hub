@@ -25,6 +25,7 @@ from .fit import (
     TOO_LARGE,
     UNAVAILABLE,
     UNREADABLE,
+    VOICE_TYPES,
     Prepared,
     Unfit,
     convert_animated_to_gif,
@@ -32,6 +33,7 @@ from .fit import (
     is_blank,
     prepare,
     sweep_temp,
+    to_opus,
 )
 from .formatting import (
     CustomEmoji,
@@ -5190,6 +5192,17 @@ class Relay:
                             converted_dims = (converted_w, converted_h)
                     else:
                         upload_bytes = raw_bytes
+            as_file = False
+            spoken = used_voice_wav or raw_content_type == "voice" or bool(wav_url)
+            if spoken and content_type.startswith("audio/") and content_type not in VOICE_TYPES:
+                # The other bridges refuse such a voice; as a file they carry anything.
+                raw_bytes = await asyncio.to_thread(spool.read)
+                sound = await to_opus(raw_bytes)
+                upload_bytes = sound or raw_bytes
+                as_file = sound is None
+                if sound is not None:
+                    size, content_type = len(sound), "audio/ogg"
+                    filename = f"{PurePath(filename).stem or 'voice'}.ogg"
             if upload_bytes is None and size <= MEDIA_SPOOL_THRESHOLD:
                 upload_bytes = spool.read()
             if upload_bytes is not None:
@@ -5201,7 +5214,9 @@ class Relay:
         finally:
             if spool is not None:
                 spool.close()
-        if content_type.startswith("image/"):
+        if as_file:
+            msgtype = "m.file"
+        elif content_type.startswith("image/"):
             msgtype = "m.image"
         elif content_type.startswith("video/"):
             msgtype = "m.video"
@@ -5219,7 +5234,7 @@ class Relay:
                 info["h"] = int(attachment["height"])
         asr_text = (
             str(attachment.get("asr_refer_text") or "").strip()
-            if msgtype == "m.audio"
+            if msgtype == "m.audio" or as_file
             else ""
         )
         payload: dict = {
@@ -5237,7 +5252,7 @@ class Relay:
             payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         if mentions:
             payload["m.mentions"] = {"user_ids": list(mentions)}
-        if msgtype == "m.audio" and (used_voice_wav or attachment.get("voice_wav_url")):
+        if msgtype == "m.audio" and spoken:
             payload["org.matrix.msc3245.voice"] = {}
         return await self.matrix.send_message(room_id, ghost, payload)
 

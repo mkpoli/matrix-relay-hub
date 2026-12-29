@@ -4494,7 +4494,12 @@ def test_qq_ghost_skips_avatar_update_when_image_bytes_unchanged(tmp_path):
     store.close()
 
 
-def test_qq_voice_prefers_wav_url_and_attaches_asr_transcript_caption(tmp_path):
+def test_qq_voice_prefers_wav_url_and_attaches_asr_transcript_caption(tmp_path, monkeypatch):
+    async def fake_opus(data):
+        return b"OggS" if data.startswith(b"RIFF") else None
+
+    monkeypatch.setattr("qq_bridge.relay.to_opus", fake_opus)
+
     class FakeContent:
         def __init__(self, body: bytes):
             self._body = body
@@ -4556,13 +4561,13 @@ def test_qq_voice_prefers_wav_url_and_attaches_asr_transcript_caption(tmp_path):
         )
     )
     assert session.urls == ["https://multimedia.nt.qq.com.cn/converted.wav"]
-    assert uploaded == [("audio/wav", "note.wav")]
+    assert uploaded == [("audio/ogg", "note.ogg")]
     assert len(relay.matrix.sent) == 1
     payload = relay.matrix.sent[0][2]
     assert payload["msgtype"] == "m.audio"
     assert payload["body"] == "你好世界"
-    assert payload["filename"] == "note.wav"
-    assert payload["info"]["mimetype"] == "audio/wav"
+    assert payload["filename"] == "note.ogg"
+    assert payload["info"] == {"mimetype": "audio/ogg", "size": 4}
     assert "org.matrix.msc3245.voice" in payload
 
     # Scheme-relative voice_wav_url, audio/silk MIME, extensionless name, and 404 fallback to raw SILK.
@@ -4576,7 +4581,7 @@ def test_qq_voice_prefers_wav_url_and_attaches_asr_transcript_caption(tmp_path):
                 resp = FakeResp(b"", "text/plain")
                 resp.status = 404
                 return resp
-            return FakeResp(b"audio-bytes", "application/octet-stream")
+            return FakeResp(b"RIFF" if url.endswith("ok.wav") else b"audio-bytes", "application/octet-stream")
 
     fb_session = FallbackVoiceSession()
     relay.matrix.session = fb_session
@@ -4615,11 +4620,34 @@ def test_qq_voice_prefers_wav_url_and_attaches_asr_transcript_caption(tmp_path):
         "https://multimedia.nt.qq.com.cn/fail.wav",
         "https://multimedia.nt.qq.com.cn/fallback.silk",
     ]
-    assert uploaded == [("audio/wav", "clip.wav"), ("audio/silk", "n.silk")]
+    assert uploaded == [("audio/ogg", "clip.ogg"), ("audio/silk", "n.silk")]
     assert relay.matrix.sent[0][2]["body"] == "第二条"
-    assert relay.matrix.sent[0][2]["filename"] == "clip.wav"
+    assert relay.matrix.sent[0][2]["filename"] == "clip.ogg"
     assert relay.matrix.sent[1][2]["body"] == "回退成功"
     assert relay.matrix.sent[1][2]["filename"] == "n.silk"
+    # A voice that cannot be converted goes as a file, which every bridge carries.
+    assert [sent[2]["msgtype"] for sent in relay.matrix.sent] == ["m.audio", "m.file"]
+    assert "org.matrix.msc3245.voice" not in relay.matrix.sent[1][2]
+
+    # A piece of music is no voice.
+    relay.matrix.sent.clear()
+    uploaded.clear()
+    asyncio.run(
+        relay.on_qq_event(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "MUSIC-1",
+                "group_openid": "G",
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "",
+                "attachments": [
+                    {"content_type": "audio/flac", "filename": "song.flac", "url": "https://multimedia.nt.qq.com.cn/song.flac"}
+                ],
+            },
+        )
+    )
+    assert uploaded == [("audio/flac", "song.flac")]
+    assert "org.matrix.msc3245.voice" not in relay.matrix.sent[0][2]
     store.close()
 
 

@@ -45,6 +45,11 @@ MAX_GIF_FRAMES = 300
 MAX_GIF_TOTAL_PIXELS = 64_000_000
 
 AUDIO_KBPS = 64
+# QQ plays silk, WAV, MP3 and FLAC as a voice.
+QQ_SOUND_SUFFIXES = {".silk", ".slk", ".wav", ".mp3", ".flac"}
+# Of these a Matrix voice message reaches the other networks as one.
+VOICE_TYPES = {"audio/ogg", "audio/mpeg", "audio/mp4"}
+SOUND_TIMEOUT = 180
 MIN_VIDEO_KBPS = 120
 MAX_FPS = 30
 TEMP_PREFIX = "qq-fit-"
@@ -185,6 +190,34 @@ async def _probe(ffprobe: str, path: Path) -> tuple[float, bool]:
                 times.append(float(line.strip(",")))
         duration = max(times, default=0.0)
     return duration, audio
+
+
+async def _convert_sound(data: bytes, *codec: str) -> bytes | None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        log.warning("ffmpeg is not installed; cannot convert a sound")
+        return None
+    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as tmp:
+        source, target = Path(tmp, "source"), Path(tmp, "out")
+        await asyncio.to_thread(source.write_bytes, data)
+        code, _ = await _run(
+            "nice", "-n", "10", ffmpeg, "-nostdin", "-v", "error", "-y",
+            "-protocol_whitelist", "file", "-threads", "1", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-map_metadata", "-1", "-ac", "1", *codec, str(target),
+            timeout=SOUND_TIMEOUT,
+        )
+        if code or not target.exists() or not target.stat().st_size:
+            return None
+        return await asyncio.to_thread(target.read_bytes)
+
+
+async def to_opus(data: bytes) -> bytes | None:
+    """A voice as Ogg Opus, or None when it cannot be read."""
+    return await _convert_sound(data, "-c:a", "libopus", "-b:a", "32k", "-f", "ogg")
+
+
+async def to_mp3(data: bytes) -> bytes | None:
+    return await _convert_sound(data, "-c:a", "libmp3lame", "-b:a", f"{AUDIO_KBPS}k", "-f", "mp3")
 
 
 def _video_height(kbps: float) -> int:
@@ -452,6 +485,9 @@ async def prepare(
         return Prepared(video, _renamed(filename, ".mp4"), QQ_VIDEO)
     if force:
         raise Unfit(UNREADABLE)
+    if file_type == QQ_AUDIO and PurePath(filename).suffix.lower() not in QQ_SOUND_SUFFIXES:
+        if (sound := await to_mp3(data)) is not None:
+            data, filename = sound, _renamed(filename, ".mp3")
     default_limit = QQ_AUDIO_LIMIT if file_type == QQ_AUDIO else QQ_FILE_LIMIT
     effective_limit = default_limit if limit is None else limit
     if len(data) > effective_limit:

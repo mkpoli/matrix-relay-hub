@@ -112,16 +112,13 @@ def test_posts_wait_and_go_out_in_order_one_group_at_a_time(relay):
         await release(relay)
         assert said(relay) == []
         fish(relay).refused = False
-        await hear(relay, by_agent("$4", "a new one"))
-        assert said(relay) == []
+        await hear(relay, by_agent("$4", "a new one goes at once"))
+        assert said(relay) == ["a new one goes at once"]
         await release(relay)
-        assert said(relay) == ["one"]
+        assert said(relay)[1:] == ["one"]
         await release(relay)
-        assert said(relay) == ["one", "two", "part of two"]
-        await release(relay, 2)
-        assert said(relay)[-1] == "a new one"
-        await hear(relay, by_agent("$5", "at once"))
-        assert said(relay)[-1] == "at once" and pending(relay) == 0
+        assert said(relay)[1:] == ["one", "two", "part of two"]
+        assert waits(relay) == [] and pending(relay) == 0
         assert relay.qq.sent == []
     asyncio.run(go())
 
@@ -201,6 +198,63 @@ def test_what_is_out_of_date_is_left_out(relay):
         await release(relay, 6)
         assert [text.splitlines()[-1] for text in said(relay)] == ["report", "answer"]
         assert waits(relay) == []
+    asyncio.run(go())
+
+
+def test_what_was_said_just_now_comes_first_and_alone(relay):
+    async def go():
+        fish(relay).refused = True
+        await hear(relay, by_agent("$1", "hours old", ago=5 * HOUR_MS), by_agent("$2", "just now", ago=60_000))
+        fish(relay).refused = False
+        await release(relay)
+        assert said(relay) == ["just now"]
+        await release(relay)
+        assert said(relay) == ["just now", "hours old"]
+    asyncio.run(go())
+
+
+def test_a_note_goes_only_without_its_answer_and_an_old_sticker_never(relay):
+    async def go():
+        note = "收到，已經轉告負責這件事的夥伴啦～ 🐳"
+        await hear(relay, post("$q", "a question", sender="@alice:example.org"), post("$p", "another", sender="@alice:example.org"))
+        fish(relay).refused = True
+        await hear(relay, by_agent("$n", note, ago=3 * HOUR_MS, reply_to="$q"), {**post("$s", "wink", ago=3 * HOUR_MS), "type": "m.sticker"},
+                   by_agent("$a", "the answer", ago=2 * HOUR_MS, reply_to="$q"), by_agent("$m", note, ago=HOUR_MS, reply_to="$p"))
+        fish(relay).refused = False
+        await release(relay, 4)
+        assert [text.splitlines()[-1] for text in said(relay)] == ["the answer", note]
+        assert waits(relay) == []
+    asyncio.run(go())
+
+
+def test_an_error_from_qq_stops_what_waits(relay, monkeypatch, caplog):
+    async def go():
+        fish(relay).refused = True
+        await hear(relay, by_agent("$1", "one"))
+        fish(relay).refused, fish(relay).trouble = False, QQError(304045, "limit")
+        monkeypatch.setattr("qq_bridge.relay.RELEASE_PAUSE", 0)
+        loop = asyncio.create_task(relay._release_loop())
+        await asyncio.sleep(0.05)
+        assert waits(relay) == ["$1"] and caplog.text.count("no more held posts for fish") == 1
+        fish(relay).trouble = None
+        await asyncio.sleep(0.05)
+        loop.cancel()
+        assert waits(relay) == []
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("code, stops", [(304045, True), (40034105, True), (40054005, False), (40034002, False), (850012, False)])
+def test_which_errors_are_trouble(code, stops):
+    async def go():
+        client = QQClient(QQConfig(app_id="a", app_secret="s", group="G", incoming="#in:example.org"), None)
+
+        async def refuse(method, path, **more):
+            raise QQError(code, "no", status=400)
+        client._request = refuse
+        for method in ("DELETE", "POST"):
+            with pytest.raises(QQError):
+                await client.request(method, "/v2/groups/G/messages")
+            assert bool(client.trouble) == (stops and method == "POST")
     asyncio.run(go())
 
 

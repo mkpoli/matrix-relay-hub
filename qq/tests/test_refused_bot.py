@@ -213,6 +213,29 @@ def test_what_was_said_just_now_comes_first_and_alone(relay):
     asyncio.run(go())
 
 
+def test_a_picture_stays_behind_its_text_at_the_edge_of_the_time(relay):
+    async def go():
+        fish(relay).refused = True
+        await hear(relay, by_agent("$t", "text", ago=HOUR_MS // 2 + 3000), by_agent("$p", "picture", ago=HOUR_MS // 2 - 3000))
+        fish(relay).refused = False
+        await release(relay)
+        assert said(relay) == ["text", "picture"]
+    asyncio.run(go())
+
+
+def test_a_refused_sign_in_is_no_trouble():
+    async def go():
+        client = QQClient(QQConfig(app_id="a", app_secret="s", group="G", incoming="#in:example.org"), None)
+
+        async def refuse(*args, **more):
+            raise QQSignInError(100007, "appid invalid")
+        client._request = refuse
+        with pytest.raises(QQSignInError):
+            await client.request("POST", "/v2/groups/G/messages")
+        assert client.trouble is None
+    asyncio.run(go())
+
+
 def test_a_note_goes_only_without_its_answer_and_an_old_sticker_never(relay):
     async def go():
         note = "收到，已經轉告負責這件事的夥伴啦～ 🐳"

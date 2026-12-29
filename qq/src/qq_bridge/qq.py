@@ -176,6 +176,8 @@ class QQClient:
     async def request(self, method: str, path: str, **kwargs) -> dict:
         try:
             return await self._request(method, path, **kwargs)
+        except QQSignInError:
+            raise  # Its posts are held, and go on when the sign-in works again.
         except QQError as exc:
             if method == "POST" and exc.code not in EVERYDAY_CODES and not self.trouble:
                 self.trouble = exc

@@ -1101,7 +1101,13 @@ class Relay:
         }
         # Who asked just now is still there, so that comes before what is hours old.
         recent = int(time.time() * 1000) - RECENT_MS
-        events.sort(key=lambda event: _sent_at(event) < recent)
+        first, then, last = [], [], None
+        for event in events:
+            # A picture stays behind its text, also when only the picture is within the time.
+            follows = last and event["room_id"] == last["room_id"] and _sent_at(event) - _sent_at(last) <= FOLLOWING_PICTURE_MS
+            (then if _sent_at(event) < recent or (follows and then and then[-1] is last) else first).append(event)
+            last = event
+        events = first + then
         group: list[dict] = []
         for event in events:
             if self._out_of_date(event, waiting):

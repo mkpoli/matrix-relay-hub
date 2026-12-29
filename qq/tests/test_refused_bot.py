@@ -227,6 +227,21 @@ def test_a_note_goes_only_without_its_answer_and_an_old_sticker_never(relay):
     asyncio.run(go())
 
 
+def test_an_answer_counts_only_when_it_goes_out_and_is_remembered(relay):
+    async def go():
+        note = "收到，已經轉告負責這件事的夥伴啦～ 🐳"
+        await hear(relay, *(post(q, "a question", sender="@alice:example.org") for q in ("$q", "$p")))
+        fish(relay).refused = True
+        await hear(relay, post("$late", "too late", ago=7 * HOUR_MS, reply_to="$q"), by_agent("$n", note, ago=HOUR_MS, reply_to="$q"),
+                   by_agent("$between", "a report", ago=5 * HOUR_MS), by_agent("$m", note, ago=2 * HOUR_MS, reply_to="$p"),
+                   by_agent("$a", "the answer", reply_to="$p"))
+        fish(relay).refused = False
+        await release(relay, 5)
+        assert [text.splitlines()[-1] for text in said(relay)] == ["the answer", "a report", note]
+        assert waits(relay) == []
+    asyncio.run(go())
+
+
 def test_an_error_from_qq_stops_what_waits(relay, monkeypatch, caplog):
     async def go():
         fish(relay).refused = True

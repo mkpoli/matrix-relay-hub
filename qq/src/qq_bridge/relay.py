@@ -577,6 +577,7 @@ class Relay:
         self._keep: set[int] = set()
         self._claimed: set[int] = set()
         self._released: set[str] = set()
+        self._answered: set[str] = set()  # What a held post answers, also after that post is out.
         self._rooms: dict[str, str] = {}
         self._labels: dict[str, str] = {}
         self._languages: dict[str, str] = {}
@@ -1052,13 +1053,13 @@ class Relay:
         self.store.keep_waiting(event, _sent_at(event))
         return True
 
-    def _out_of_date(self, event: dict, waiting: set[str], answered: set[str]) -> bool:
+    def _out_of_date(self, event: dict, waiting: set[str]) -> bool:
         content, age = event.get("content") or {}, int(time.time() * 1000) - _sent_at(event)
         if any(text in str(content.get("body") or "") for text in INTERIM_ANSWERS):
             return age > HOUR_MS / 6
         if event.get("type") == "m.sticker" and age > HOUR_MS / 6:
             return True
-        if any(text in str(content.get("body") or "") for text in PASSED_ON) and self._reply_event_id(content) in answered:
+        if any(text in str(content.get("body") or "") for text in PASSED_ON) and self._reply_event_id(content) in self._answered:
             return True
         if content.get(RELAYED_POST_KEY) or _is_scheduled_event(content):
             return age > 72 * HOUR_MS
@@ -1092,16 +1093,18 @@ class Relay:
         await self._persona_clients[name].access_token()
         events = self.store.waiting(senders)  # Only now, since an edit may have come meanwhile.
         waiting = {event["event_id"] for event in events}
-        answered = {
-            self._reply_event_id(event["content"]) for event in events
-            if not any(text in str(event["content"].get("body") or "") for text in PASSED_ON + INTERIM_ANSWERS)
-        } - {None}
+        self._answered |= {
+            target for event in events
+            if (target := self._reply_event_id(event["content"])) and event.get("type") == "m.room.message"
+            and not any(text in str(event["content"].get("body") or "") for text in PASSED_ON + INTERIM_ANSWERS)
+            and not self._out_of_date(event, waiting)
+        }
         # Who asked just now is still there, so that comes before what is hours old.
         recent = int(time.time() * 1000) - RECENT_MS
         events.sort(key=lambda event: _sent_at(event) < recent)
         group: list[dict] = []
         for event in events:
-            if self._out_of_date(event, waiting, answered):
+            if self._out_of_date(event, waiting):
                 log.info("leaving out %s, which is out of date by now", event["event_id"])
                 self.store.drop_waiting(event["event_id"])
             elif group and (

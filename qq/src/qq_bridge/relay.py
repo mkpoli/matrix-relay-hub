@@ -495,7 +495,7 @@ QUIET_EDIT_KEY = "org.glyphatlas.quiet_edit"
 
 
 # Posts of a bot that QQ refused go out one group at a time once QQ lets the bot in again.
-RELEASE_PAUSE = 20.0
+RELEASE_PAUSE = 60.0
 # An agent's post, unlike an answer that the bot gives in the conversation.
 RELAYED_POST_KEY = "io.github.mkpoli.fish_say.relay"
 INTERIM_ANSWERS = ("去查一下，馬上回來", "去查一下，马上回来")

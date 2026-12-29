@@ -499,7 +499,10 @@ RELEASE_PAUSE = 60.0
 # An agent's post, unlike an answer that the bot gives in the conversation.
 RELAYED_POST_KEY = "io.github.mkpoli.fish_say.relay"
 INTERIM_ANSWERS = ("去查一下，馬上回來", "去查一下，马上回来")
+# Such a note is of no use beside the answer that came after it.
+PASSED_ON = ("已經轉告負責這件事的夥伴", "已经转告负责这件事的伙伴")
 HOUR_MS = 3_600_000
+RECENT_MS = HOUR_MS / 2
 
 
 def _sent_at(event: dict) -> int:
@@ -574,6 +577,7 @@ class Relay:
         self._keep: set[int] = set()
         self._claimed: set[int] = set()
         self._released: set[str] = set()
+        self._answered: set[str] = set()  # What a held post answers, also after that post is out.
         self._rooms: dict[str, str] = {}
         self._labels: dict[str, str] = {}
         self._languages: dict[str, str] = {}
@@ -1012,7 +1016,7 @@ class Relay:
     # -- a bot that QQ does not let in --------------------------------------
 
     def _waits(self, event: dict) -> bool:
-        """Keep an event of a bot that QQ refuses, and whatever the bot says after it until that is out."""
+        """Keep an event of a bot that QQ refuses. Once QQ takes it again, what is new goes out at once."""
         if event.get("type") == "m.room.redaction":
             target = event.get("redacts") or (event.get("content") or {}).get("redacts")
             if isinstance(target, str):
@@ -1044,7 +1048,7 @@ class Relay:
                 return True
             if content.get(QUIET_EDIT_KEY) is True:
                 return False
-        if not refused and not self.store.waiting(self._personas_by_name[name].matrix_users):
+        if not refused:
             return False
         self.store.keep_waiting(event, _sent_at(event))
         return True
@@ -1053,6 +1057,10 @@ class Relay:
         content, age = event.get("content") or {}, int(time.time() * 1000) - _sent_at(event)
         if any(text in str(content.get("body") or "") for text in INTERIM_ANSWERS):
             return age > HOUR_MS / 6
+        if event.get("type") == "m.sticker" and age > HOUR_MS / 6:
+            return True
+        if any(text in str(content.get("body") or "") for text in PASSED_ON) and self._reply_event_id(content) in self._answered:
+            return True
         if content.get(RELAYED_POST_KEY) or _is_scheduled_event(content):
             return age > 72 * HOUR_MS
         target = self._reply_event_id(content)
@@ -1061,9 +1069,15 @@ class Relay:
         return age > (6 if seen else 1) * HOUR_MS
 
     async def _release_loop(self) -> None:
+        stopped: set[str] = set()
         while True:
             await asyncio.sleep(RELEASE_PAUSE)
-            for name in self._persona_clients:
+            for name, client in self._persona_clients.items():
+                if trouble := getattr(client, "trouble", None):
+                    if name not in stopped:
+                        stopped.add(name)
+                        log.error("no more held posts for %s until the next start, QQ answered: %s", name, trouble)
+                    continue
                 try:
                     await self._release_next(name)
                 except QQError:
@@ -1079,6 +1093,21 @@ class Relay:
         await self._persona_clients[name].access_token()
         events = self.store.waiting(senders)  # Only now, since an edit may have come meanwhile.
         waiting = {event["event_id"] for event in events}
+        self._answered |= {
+            target for event in events
+            if (target := self._reply_event_id(event["content"])) and event.get("type") == "m.room.message"
+            and not any(text in str(event["content"].get("body") or "") for text in PASSED_ON + INTERIM_ANSWERS)
+            and not self._out_of_date(event, waiting)
+        }
+        # Who asked just now is still there, so that comes before what is hours old.
+        recent = int(time.time() * 1000) - RECENT_MS
+        first, then, last = [], [], None
+        for event in events:
+            # A picture stays behind its text, also when only the picture is within the time.
+            follows = last and event["room_id"] == last["room_id"] and _sent_at(event) - _sent_at(last) <= FOLLOWING_PICTURE_MS
+            (then if _sent_at(event) < recent or (follows and then and then[-1] is last) else first).append(event)
+            last = event
+        events = first + then
         group: list[dict] = []
         for event in events:
             if self._out_of_date(event, waiting):
@@ -1087,7 +1116,7 @@ class Relay:
             elif group and (
                 event["room_id"] != group[-1]["room_id"]
                 or event["sender"] != group[-1]["sender"]
-                or _sent_at(event) - _sent_at(group[-1]) > FOLLOWING_PICTURE_MS
+                or abs(_sent_at(event) - _sent_at(group[-1])) > FOLLOWING_PICTURE_MS
             ):
                 break
             else:

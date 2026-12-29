@@ -23,6 +23,9 @@ RETRYABLE_UPLOAD_CODES = {40093001, 850012, 850027}
 # QQ does not know the bot, or refuses its secret. Another try within minutes answers the same.
 SIGN_IN_REFUSED_CODES = {100007, 100016}
 SIGN_IN_PAUSE = 15 * 60
+# Answers to a post that say nothing about the bot: a repeated number, a withdrawal that is too late,
+# an old message to answer, a format, an upload to try again.
+EVERYDAY_CODES = {40054005, 40062003, 40034146, 40034002} | RETRYABLE_UPLOAD_CODES
 TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=20)
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60)
@@ -126,6 +129,7 @@ class QQClient:
         self._token_lock = asyncio.Lock()
         self._refusal: QQSignInError | None = None
         self._refused_until = 0.0
+        self.trouble: QQError | None = None  # The first limit or error that QQ answered to a post.
         self._events: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
         self._handler = None
         self._worker: asyncio.Task | None = None
@@ -170,6 +174,16 @@ class QQClient:
             return self._access_token
 
     async def request(self, method: str, path: str, **kwargs) -> dict:
+        try:
+            return await self._request(method, path, **kwargs)
+        except QQSignInError:
+            raise  # Its posts are held, and go on when the sign-in works again.
+        except QQError as exc:
+            if method == "POST" and exc.code not in EVERYDAY_CODES and not self.trouble:
+                self.trouble = exc
+            raise
+
+    async def _request(self, method: str, path: str, **kwargs) -> dict:
         last_error: Exception | None = None
         kwargs.setdefault("timeout", REQUEST_TIMEOUT)
         for attempt in range(2):

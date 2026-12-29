@@ -1053,7 +1053,7 @@ class Relay:
         self.store.keep_waiting(event, _sent_at(event))
         return True
 
-    def _out_of_date(self, event: dict, waiting: set[str]) -> bool:
+    def _out_of_date(self, event: dict) -> bool:
         content, age = event.get("content") or {}, int(time.time() * 1000) - _sent_at(event)
         if any(text in str(content.get("body") or "") for text in INTERIM_ANSWERS):
             return age > HOUR_MS / 6
@@ -1063,10 +1063,8 @@ class Relay:
             return True
         if content.get(RELAYED_POST_KEY) or _is_scheduled_event(content):
             return age > 72 * HOUR_MS
-        target = self._reply_event_id(content)
-        # An answer is still of use to those who can see what it answers.
-        seen = target and (target in waiting or self.store.on_qq(target))
-        return age > (6 if seen else 1) * HOUR_MS
+        # Unquoted answers and issue confirmations stay useful across multi-hour outages.
+        return age > 24 * HOUR_MS
 
     async def _release_loop(self) -> None:
         stopped: set[str] = set()
@@ -1092,12 +1090,11 @@ class Relay:
             return
         await self._persona_clients[name].access_token()
         events = self.store.waiting(senders)  # Only now, since an edit may have come meanwhile.
-        waiting = {event["event_id"] for event in events}
         self._answered |= {
             target for event in events
             if (target := self._reply_event_id(event["content"])) and event.get("type") == "m.room.message"
             and not any(text in str(event["content"].get("body") or "") for text in PASSED_ON + INTERIM_ANSWERS)
-            and not self._out_of_date(event, waiting)
+            and not self._out_of_date(event)
         }
         # Who asked just now is still there, so that comes before what is hours old.
         recent = int(time.time() * 1000) - RECENT_MS
@@ -1110,7 +1107,7 @@ class Relay:
         events = first + then
         group: list[dict] = []
         for event in events:
-            if self._out_of_date(event, waiting):
+            if self._out_of_date(event):
                 log.info("leaving out %s, which is out of date by now", event["event_id"])
                 self.store.drop_waiting(event["event_id"])
             elif group and (

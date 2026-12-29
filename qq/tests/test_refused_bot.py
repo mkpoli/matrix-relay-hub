@@ -192,11 +192,20 @@ def test_what_is_out_of_date_is_left_out(relay):
         await hear(relay, post("$q", "a question", sender="@alice:example.org"))
         fish(relay).refused = True
         await hear(relay, post("$wait", "收到，大肥魚去查一下，馬上回來～ 🐳", ago=HOUR_MS // 2, reply_to="$q"),
-                   post("$chat", "said to nobody", ago=2 * HOUR_MS), post("$late", "late answer", ago=7 * HOUR_MS, reply_to="$q"),
-                   post("$answer", "answer", ago=2 * HOUR_MS, reply_to="$q"), by_agent("$old", "report", ago=20 * HOUR_MS))
+                   post("$unquoted", "unquoted answer", ago=5 * HOUR_MS),
+                   post("$issue", "記下了，已交給負責tangut.mkpo.li的夥伴：\n#247: https://github.com/mkpoli/tangut-input/issues/247", ago=4 * HOUR_MS),
+                   post("$late", "late answer", ago=25 * HOUR_MS, reply_to="$q"),
+                   post("$stale", "stale unquoted", ago=25 * HOUR_MS),
+                   post("$answer", "answer", ago=8 * HOUR_MS, reply_to="$q"),
+                   by_agent("$old", "report", ago=40 * HOUR_MS))
         fish(relay).refused = False
-        await release(relay, 6)
-        assert [text.splitlines()[-1] for text in said(relay)] == ["report", "answer"]
+        await release(relay, 8)
+        assert [text.splitlines()[-1] for text in said(relay)] == [
+            "report",
+            "answer",
+            "unquoted answer",
+            "#247: https://github.com/mkpoli/tangut-input/issues/247",
+        ]
         assert waits(relay) == []
     asyncio.run(go())
 
@@ -255,7 +264,7 @@ def test_an_answer_counts_only_when_it_goes_out_and_is_remembered(relay):
         note = "收到，已經轉告負責這件事的夥伴啦～ 🐳"
         await hear(relay, *(post(q, "a question", sender="@alice:example.org") for q in ("$q", "$p")))
         fish(relay).refused = True
-        await hear(relay, post("$late", "too late", ago=7 * HOUR_MS, reply_to="$q"), by_agent("$n", note, ago=HOUR_MS, reply_to="$q"),
+        await hear(relay, post("$late", "too late", ago=25 * HOUR_MS, reply_to="$q"), by_agent("$n", note, ago=HOUR_MS, reply_to="$q"),
                    by_agent("$between", "a report", ago=5 * HOUR_MS), by_agent("$m", note, ago=2 * HOUR_MS, reply_to="$p"),
                    by_agent("$a", "the answer", reply_to="$p"))
         fish(relay).refused = False

@@ -1435,3 +1435,91 @@ def format_discord_forward(body: str, formatted_body: str = "") -> str:
         return "↷ 转发"
     quoted = [f"▎ {line}" if line.strip() else "▎" for line in inner]
     return "↷ 转发\n" + "\n".join(quoted)
+
+
+_TELEGRAM_FORWARD_RE = re.compile(
+    r"^Forwarded message from ([^\r\n]+?)(?:\r?\n(?:\r?\n)?([\s\S]*))?$"
+)
+_SYSTEMIC_EXACT_PATTERNS: tuple[tuple[re.Pattern[str], str, bool], ...] = (
+    (re.compile(r"^pinned a message$", re.IGNORECASE), "置顶了一条消息", False),
+    (re.compile(r'^pinned\s+"(.+)"$', re.IGNORECASE | re.DOTALL), r"置顶了消息：\1", True),
+    (re.compile(r"^unpinned a message$", re.IGNORECASE), "取消置顶了一条消息", False),
+    (re.compile(r"^unpinned all messages$", re.IGNORECASE), "取消置顶了所有消息", False),
+    (re.compile(r"^changed the (?:room|group) (?:name|title) to (.+)$", re.IGNORECASE), r"将群名改为 \1", False),
+    (re.compile(r"^changed the (?:room|group) (?:avatar|photo)$", re.IGNORECASE), "更换了群头像", False),
+    (re.compile(r"^removed the (?:room|group) (?:avatar|photo)$", re.IGNORECASE), "移除了群头像", False),
+    (re.compile(r"^joined the (?:room|group)$", re.IGNORECASE), "加入了群聊", False),
+    (re.compile(r"^left the (?:room|group)$", re.IGNORECASE), "退出了群聊", False),
+    (re.compile(r"^started a (?:voice chat|call|group call)$", re.IGNORECASE), "发起了语音通话", False),
+    (re.compile(r"^ended the (?:voice chat|call|group call)$", re.IGNORECASE), "结束了语音通话", False),
+    (re.compile(r"^created a poll:\s*(.+)$", re.IGNORECASE | re.DOTALL), r"发起了投票：\1", True),
+    (re.compile(r"^created a poll$", re.IGNORECASE), "发起了投票", False),
+)
+
+
+def _strip_quote_prefix(text: str) -> str:
+    """Strip Markdown `> ` quote prefixes from forwarded message body lines."""
+    out: list[str] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith(">"):
+            after = stripped[1:]
+            out.append(after[1:] if after.startswith(" ") else after)
+        else:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def localize_systemic_message(
+    body: str,
+    formatted_body: str = "",
+    *,
+    msgtype: str = "",
+    sender: str = "",
+    from_html: bool = False,
+) -> tuple[str, str, bool]:
+    """Localize bridge-generated English systemic messages directly to Chinese for QQ.
+
+    Returns ``(localized_body, translatable_body, is_systemic)``. When ``is_systemic`` is True,
+    ``translatable_body`` contains only the user-authored payload (if any), so systemic wrappers
+    like ``Forwarded message from NGWU YOH`` or ``pinned a message`` are never sent to translation.
+    """
+    if not body:
+        return body, body, False
+
+    normalized = body.replace("\r\n", "\n")
+    m = _TELEGRAM_FORWARD_RE.match(normalized)
+    if m and (
+        "data-telegram-forward" in formatted_body
+        or sender.startswith("@telegram_")
+        or "\n>" in normalized
+        or (not sender and normalized.startswith("Forwarded message from "))
+    ):
+        origin = m.group(1).strip()
+        raw_rest = m.group(2) or ""
+        rest_lines = [line.rstrip() for line in raw_rest.split("\n")]
+        if not from_html:
+            while rest_lines and rest_lines[-1] in ("", ">"):
+                rest_lines.pop()
+        else:
+            while rest_lines and not rest_lines[-1]:
+                rest_lines.pop()
+        while rest_lines and not rest_lines[0]:
+            rest_lines.pop(0)
+        rest = "\n".join(rest_lines).strip()
+        header = f"转发自 {origin} 的消息"
+        if not rest:
+            return header, "", True
+        payload = rest if from_html else _strip_quote_prefix(rest)
+        return f"{header}\n\n{rest}", payload, True
+
+    if msgtype in ("", "m.notice", "m.emote"):
+        stripped = normalized.strip()
+        for pattern, replacement, translate_group1 in _SYSTEMIC_EXACT_PATTERNS:
+            match = pattern.match(stripped)
+            if match:
+                localized = pattern.sub(replacement, stripped)
+                translatable = match.group(1).strip() if translate_group1 and match.lastindex else ""
+                return localized, translatable, True
+
+    return body, body, False

@@ -46,6 +46,7 @@ from .formatting import (
     extract_forwarded_attachments,
     extract_qq_faces,
     format_discord_forward,
+    localize_systemic_message,
     format_reaction_key,
     has_plain_at_mention,
     is_trusted_qq_avatar_url,
@@ -324,31 +325,37 @@ def _extract_message_emojis_with_remainder(
     return extract_custom_emojis_with_remainder(formatted)
 
 
-def _media_caption(content: dict) -> str:
-    """Return the MSC2530 caption carried by a media event, or '' when body is just the filename."""
+def _media_caption_parts(content: dict, *, sender: str = "") -> tuple[str, str]:
+    """Return ``(display_caption, translatable_caption)`` for a Matrix media event.
+
+    Bridge-generated systemic wrappers (such as mautrix-telegram's
+    ``Forwarded message from Name``) are localized directly to Chinese and stripped
+    from ``translatable_caption`` so they are never sent to translation.
+    """
     filename = str(content.get("filename") or "").strip()
     if not filename:
-        return ""
+        return "", ""
     plain_body = strip_reply_fallback(str(content.get("body") or "")).strip()
     html_body, custom_emojis, _ = _extract_message_emojis(content)
-    if custom_emojis and (
-        not plain_body or any(e.shortcode not in plain_body for e in custom_emojis)
-    ):
-        body = html_body.strip()
-    else:
-        body = plain_body
+    used_html = bool(
+        custom_emojis
+        and (not plain_body or any(e.shortcode not in plain_body for e in custom_emojis))
+    )
+    body = html_body.strip() if used_html else plain_body
     if not body or body == filename:
-        return ""
-    # mautrix-telegram emits `Forwarded message from Name\n\n> ` for captionless forwarded media.
+        return "", ""
     formatted = str(content.get("formatted_body") or "")
-    if body.startswith("Forwarded message from ") or "data-telegram-forward" in formatted:
-        lines = [line.rstrip() for line in body.splitlines()]
-        while lines and lines[-1] == ">":
-            lines.pop()
-        while lines and not lines[-1]:
-            lines.pop()
-        return "\n".join(lines).strip()
-    return body
+    localized, translatable, is_systemic = localize_systemic_message(
+        body, formatted, sender=sender, from_html=used_html
+    )
+    if is_systemic:
+        return localized, translatable
+    return body, body
+
+
+def _media_caption(content: dict, *, sender: str = "") -> str:
+    """Return the MSC2530 caption carried by a media event, localized for QQ."""
+    return _media_caption_parts(content, sender=sender)[0]
 
 
 def _transient(exc: QQError) -> bool:
@@ -1607,7 +1614,13 @@ class Relay:
                     for line in body.splitlines()[1:]
                 ).strip()
             else:
-                translate_body = body
+                body, translate_body, _ = localize_systemic_message(
+                    body,
+                    formatted_html,
+                    msgtype=msgtype,
+                    sender=sender,
+                    from_html=bool(raw_custom_emojis),
+                )
             if not body.strip():
                 return
             collapsed_multilingual = bool(content.get(SAID_IN_CHINESE))
@@ -1796,8 +1809,10 @@ class Relay:
                 }
             )
             if not sticker and event_id:
-                caption = _media_caption(content)
-                if caption and self._wants_translation(caption, room_id, sender, content):
+                _, translate_caption = _media_caption_parts(content, sender=sender)
+                if translate_caption and self._wants_translation(
+                    translate_caption, room_id, sender, content
+                ):
                     name = await self._display_name(room_id, sender)
                     self._queue_translate(
                         {
@@ -1807,7 +1822,7 @@ class Relay:
                             "event_id": event_id,
                             "sender": sender,
                             "sender_name": name,
-                            "text": caption,
+                            "text": translate_caption,
                         }
                     )
 
@@ -2436,13 +2451,13 @@ class Relay:
             log.debug("ignoring no-op or embed-only edit %s of %s", edit_id, target)
             self.store.mark_edit_done(edit_id, target, 0)
             return
-        reformatted_edit = format_discord_forward(
-            raw_body,
+        edit_formatted_html = (
             new.get("formatted_body")
             if new.get("format") == "org.matrix.custom.html"
             and isinstance(new.get("formatted_body"), str)
-            else "",
+            else ""
         )
+        reformatted_edit = format_discord_forward(raw_body, edit_formatted_html)
         if reformatted_edit != raw_body:
             body = reformatted_edit
             translate_body = "\n".join(
@@ -2450,8 +2465,9 @@ class Relay:
                 for line in body.splitlines()[1:]
             ).strip()
         else:
-            body = raw_body
-            translate_body = body
+            body, translate_body, _ = localize_systemic_message(
+                raw_body, edit_formatted_html, msgtype=msgtype, sender=sender
+            )
         collapsed_multilingual = False
         if self.cfg.chinese_only_announcements:
             collapsed_body = multilingual.collapse_multilingual_to_chinese(body)

@@ -3105,7 +3105,7 @@ def test_telegram_forwarded_image_preserves_forwarder_and_quote_caption(tmp_path
     relay.incoming.put_nowait((seq, ev))
     asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
     assert qq.order == [
-        ("text", f"[T] Alice: {body}", None),
+        ("text", "[T] Alice: 转发自 Kit Tsang 的消息\n\n> 這是產出來的字", None),
         ("media", "FILEINFO", None, None),
     ]
     store.close()
@@ -3131,7 +3131,7 @@ def test_telegram_forwarded_image_without_caption_strips_empty_quote_marker(tmp_
     relay.incoming.put_nowait((seq, ev))
     asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
     assert qq.order == [
-        ("text", "[T] Alice: Forwarded message from Kit Tsang", None),
+        ("text", "[T] Alice: 转发自 Kit Tsang 的消息", None),
         ("media", "FILEINFO", None, None),
     ]
     store.close()
@@ -3215,10 +3215,10 @@ def test_long_media_caption_and_audio_caption_are_sent_as_text(tmp_path):
     assert qq.media_contents == [None, None]
     assert len(qq.sent) == 3
     assert qq.order[0][0] == "text"
-    assert qq.order[0][1].startswith("[T] Alice: Forwarded message from Kit Tsang")
+    assert qq.order[0][1].startswith("[T] Alice: 转发自 Kit Tsang 的消息")
     assert qq.order[1][0] == "text"
     assert qq.order[2] == ("media", "FILEINFO", None, None)
-    assert qq.order[3] == ("text", "[T] Alice: Forwarded message from Kit Tsang\n\n> voice note", None)
+    assert qq.order[3] == ("text", "[T] Alice: 转发自 Kit Tsang 的消息\n\n> voice note", None)
     assert qq.order[4] == ("media", "FILEINFO", None, None)
     store.close()
 
@@ -3251,7 +3251,7 @@ def test_forwarded_image_keeps_quote_when_media_download_fails(tmp_path):
     assert qq.sent == [
         (
             "G",
-            "[T] Alice: Forwarded message from Kit Tsang\n\n> 這是產出來的字\n[image “image.jpg” (JPG): not accepted by QQ]",
+            "[T] Alice: 转发自 Kit Tsang 的消息\n\n> 這是產出來的字\n[image “image.jpg” (JPG): not accepted by QQ]",
             None,
         )
     ]
@@ -3282,7 +3282,7 @@ def test_audio_media_resumes_after_restart_without_duplicating_sent_caption(tmp_
     relay1.incoming.put_nowait((seq, ev))
     asyncio.run(_run_media_loops(relay1, lambda: bool(qq1.sent) and not relay1._outstanding))
     assert qq1.sent == [
-        ("G", "[T] Alice: Forwarded message from Kit Tsang\n\n> voice note", None)
+        ("G", "[T] Alice: 转发自 Kit Tsang 的消息\n\n> voice note", None)
     ]
     assert qq1.media == [] and _pending(store)
 
@@ -3337,7 +3337,7 @@ def test_forwarded_caption_with_emoji_preserves_quote_and_literal_gt_caption_kep
     relay.incoming.put_nowait((seqs[1], gt_ev))
     asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
     assert qq.order == [
-        ("text", f"[T] Alice: {fwd_body}", None),
+        ("text", "[T] Alice: 转发自 Kit Tsang 的消息\n\n> hi :wave:", None),
         ("media", "FILEINFO", None, None),
         ("text", "[D] Alice: >", None),
         ("media", "FILEINFO", None, None),
@@ -3380,7 +3380,7 @@ def test_captioned_media_fallback_retries_transient_bare_media_send(tmp_path):
     relay.incoming.put_nowait((seq, ev))
     asyncio.run(_run_media_loops(relay, lambda: not _pending(store)))
     assert qq.order == [
-        ("text", "[T] Alice: Forwarded message from Kit Tsang\n\n> 這是產出來的字", None),
+        ("text", "[T] Alice: 转发自 Kit Tsang 的消息\n\n> 這是產出來的字", None),
         ("media", "FILEINFO", None, None),
     ]
     assert qq.bare_attempts == 2
@@ -9073,4 +9073,103 @@ def test_discord_forward_translation_excludes_localized_label(tmp_path):
     assert job["text"] == "[D] Alice: ↷ 转发\n▎ Hello world"
     tjob = relay._translate.get_nowait()
     assert tjob["text"] == "Hello world"
+    store.close()
+
+
+def test_telegram_forward_and_systemic_messages_localized_without_translation(tmp_path):
+    from dataclasses import replace
+
+    from qq_bridge.config import TranslateConfig
+
+    qq = FakeQQ()
+    relay, store = make_relay(tmp_path, qq)
+    relay.cfg = replace(
+        relay.cfg,
+        ignore_notices=False,
+        translate=TranslateConfig(
+            enabled=True,
+            url="http://127.0.0.1:29340/translate",
+            token="tok",
+            label="大肥魚譯",
+        ),
+    )
+
+    # 1. Captionless forwarded Telegram media -> localized Chinese, NO translation queued
+    media_ev = {
+        "room_id": ROOM,
+        "sender": "@telegram_1:example.org",
+        "type": "m.room.message",
+        "event_id": "$tg-fwd-media",
+        "content": {
+            "msgtype": "m.image",
+            "url": "mxc://example.org/img",
+            "filename": "photo.jpg",
+            "body": "Forwarded message from NGWU YOH\n\n> ",
+            "info": {"mimetype": "image/jpeg"},
+        },
+    }
+    asyncio.run(relay.handle_matrix_event(media_ev))
+    media_job = relay._queue.get_nowait()
+    assert media_job["kind"] == "media"
+    assert relay._translate.empty()
+
+    # 2. Standalone forwarded header text -> localized Chinese, NO translation queued
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$tg-fwd-only",
+                sender="@telegram_1:example.org",
+                body="Forwarded message from NGWU YOH",
+            )
+        )
+    )
+    job = relay._queue.get_nowait()
+    assert job["text"] == "[T] Alice: 转发自 NGWU YOH 的消息"
+    assert relay._translate.empty()
+
+    # 3. Forwarded Telegram message with English body -> header localized, ONLY body translated
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$tg-fwd-en",
+                sender="@telegram_1:example.org",
+                body="Forwarded message from NGWU YOH\n\n> Hello from Telegram",
+            )
+        )
+    )
+    job_en = relay._queue.get_nowait()
+    assert job_en["text"] == "[T] Alice: 转发自 NGWU YOH 的消息\n\n> Hello from Telegram"
+    tjob = relay._translate.get_nowait()
+    assert tjob["text"] == "Hello from Telegram"
+    assert relay._translate.empty()
+
+    # 4. Systemic emote ("pinned a message") -> localized Chinese, NO translation queued
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$sys-pin",
+                sender="@telegram_1:example.org",
+                body="pinned a message",
+                msgtype="m.emote",
+            )
+        )
+    )
+    job_pin = relay._queue.get_nowait()
+    assert job_pin["text"] == "[T] * Alice 置顶了一条消息"
+    assert relay._translate.empty()
+
+    # 5. Plain m.text from Matrix user saying "pinned a message" stays untouched
+    asyncio.run(
+        relay.handle_matrix_event(
+            text_event(
+                event_id="$plain-pin",
+                sender="@alice:example.org",
+                body="pinned a message",
+                msgtype="m.text",
+            )
+        )
+    )
+    job_plain = relay._queue.get_nowait()
+    assert job_plain["text"] == "[M] Alice: pinned a message"
+    assert relay._translate.get_nowait()["text"] == "pinned a message"
     store.close()

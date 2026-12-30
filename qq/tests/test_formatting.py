@@ -991,3 +991,79 @@ def test_format_discord_forward_reformats_mautrix_discord_blockquotes():
         "<p>https://example.org/post • 2026-12-23 01:15 UTC</p>"
     )
     assert format_discord_forward(unrelated, unrelated_html) == unrelated
+
+
+def test_localize_systemic_message():
+    from qq_bridge.formatting import localize_systemic_message
+
+    # Captionless Telegram forward -> Chinese only, nothing to translate
+    assert localize_systemic_message("Forwarded message from NGWU YOH\n\n> ") == (
+        "转发自 NGWU YOH 的消息",
+        "",
+        True,
+    )
+    assert localize_systemic_message("Forwarded message from NGWU YOH") == (
+        "转发自 NGWU YOH 的消息",
+        "",
+        True,
+    )
+    # Telegram forward with Chinese body
+    assert localize_systemic_message("Forwarded message from Kit Tsang\n\n> 這是產出來的字") == (
+        "转发自 Kit Tsang 的消息\n\n> 這是產出來的字",
+        "這是產出來的字",
+        True,
+    )
+    # Telegram forward with English body -> header localized, only body translatable
+    assert localize_systemic_message("Forwarded message from Kit Tsang\n\n> Hello world") == (
+        "转发自 Kit Tsang 的消息\n\n> Hello world",
+        "Hello world",
+        True,
+    )
+    # Systemic bridge notices
+    assert localize_systemic_message("pinned a message") == ("置顶了一条消息", "", True)
+    assert localize_systemic_message('pinned "important notice"') == (
+        "置顶了消息：important notice",
+        "important notice",
+        True,
+    )
+    assert localize_systemic_message("pinned a message", msgtype="m.text") == (
+        "pinned a message",
+        "pinned a message",
+        False,
+    )
+    assert localize_systemic_message(
+        "created a poll: Which dictionary?\nOption A\nOption B",
+        msgtype="m.notice",
+    ) == (
+        "发起了投票：Which dictionary?\nOption A\nOption B",
+        "Which dictionary?\nOption A\nOption B",
+        True,
+    )
+    assert localize_systemic_message(
+        "Forwarded message from Alice\n\n> 10 people :wave:",
+        sender="@telegram_1:example.org",
+        from_html=True,
+    ) == (
+        "转发自 Alice 的消息\n\n> 10 people :wave:",
+        "> 10 people :wave:",
+        True,
+    )
+    assert localize_systemic_message("unpinned a message") == ("取消置顶了一条消息", "", True)
+    assert localize_systemic_message("changed the group title to Tangut Study") == (
+        "将群名改为 Tangut Study",
+        "",
+        True,
+    )
+    assert localize_systemic_message("joined the group") == ("加入了群聊", "", True)
+    assert localize_systemic_message("left the group") == ("退出了群聊", "", True)
+    assert localize_systemic_message("created a poll: Best dictionary?") == (
+        "发起了投票：Best dictionary?",
+        "Best dictionary?",
+        True,
+    )
+    # Ordinary user chat stays untouched
+    assert localize_systemic_message("he pinned a message yesterday") == (
+        "he pinned a message yesterday",
+        "he pinned a message yesterday",
+        False,
+    )
